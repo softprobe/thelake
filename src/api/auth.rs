@@ -575,7 +575,8 @@ mod tests {
             "workspace-scoped ingest assertion must not read sessions"
         );
 
-        let ownerless_agent_name = signed_assertion(TEST_SECRET, TEST_WORKSPACE, Some("   "), Some(&["ingest"]));
+        let ownerless_agent_name =
+            signed_assertion(TEST_SECRET, TEST_WORKSPACE, Some("   "), Some(&["ingest"]));
         assert_eq!(
             response_status(
                 app.clone(),

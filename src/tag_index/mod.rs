@@ -125,7 +125,11 @@ pub fn fold_tag_entries(batches: &[Vec<Span>]) -> Vec<TagEntry> {
         if !span.app_id.is_empty() {
             record_tag(&mut map, "service.name", ts_ns, TAG_SOURCE_SPAN_OR_RESOURCE);
         }
-        if span.agent_name.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+        if span
+            .agent_name
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
             record_tag(&mut map, "agent.name", ts_ns, TAG_SOURCE_SPAN_OR_RESOURCE);
         }
         for event in &span.events {

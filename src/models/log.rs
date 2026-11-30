@@ -126,7 +126,12 @@ impl Log {
         let attributes = crate::models::key_values_to_map(&log_record.attributes);
         let agent_name = crate::models::attr_keys::AGENT_NAME_PRECEDENCE
             .iter()
-            .find_map(|key| attributes.get(*key).map(|v| v.trim()).filter(|v| !v.is_empty()))
+            .find_map(|key| {
+                attributes
+                    .get(*key)
+                    .map(|v| v.trim())
+                    .filter(|v| !v.is_empty())
+            })
             .or_else(|| {
                 crate::models::attr_keys::AGENT_NAME_PRECEDENCE
                     .iter()
