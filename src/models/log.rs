@@ -124,6 +124,20 @@ impl Log {
         let body = Self::extract_log_body(&log_record).unwrap_or_default();
 
         let attributes = crate::models::key_values_to_map(&log_record.attributes);
+        let agent_name = crate::models::attr_keys::AGENT_NAME_PRECEDENCE
+            .iter()
+            .find_map(|key| attributes.get(*key).map(|v| v.trim()).filter(|v| !v.is_empty()))
+            .or_else(|| {
+                crate::models::attr_keys::AGENT_NAME_PRECEDENCE
+                    .iter()
+                    .find_map(|key| {
+                        resource_attributes
+                            .get(*key)
+                            .map(|v| v.trim())
+                            .filter(|v| !v.is_empty())
+                    })
+            })
+            .map(str::to_owned);
 
         // Extract trace context
         let trace_id = if !log_record.trace_id.is_empty() {
@@ -151,7 +165,7 @@ impl Log {
             span_id,
             workspace_id: None,
             agent_id: None,
-            agent_name: None,
+            agent_name,
         })
     }
 

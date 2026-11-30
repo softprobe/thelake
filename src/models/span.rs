@@ -181,8 +181,11 @@ impl Span {
             );
         }
         let mut attributes = crate::models::key_values_to_map(&otlp_span.attributes);
-        let canonical =
-            canonicalize_multi_standard_llm_attributes(&otlp_span.name, &mut attributes);
+        let canonical = canonicalize_multi_standard_llm_attributes(
+            &otlp_span.name,
+            &mut attributes,
+            resource_attributes,
+        );
 
         let events = otlp_span
             .events
@@ -490,6 +493,7 @@ fn derive_canonical_observation_type(
 fn canonicalize_multi_standard_llm_attributes(
     span_name: &str,
     attrs: &mut HashMap<String, String>,
+    resource_attributes: &HashMap<String, String>,
 ) -> CanonicalIngestFields {
     use crate::models::attr_keys::{
         sp, traceloop, AGENT_NAME_PRECEDENCE, INPUT_TOKENS_PRECEDENCE, MODEL_NAME_PRECEDENCE,
@@ -520,6 +524,7 @@ fn canonicalize_multi_standard_llm_attributes(
     populate_int64_if_absent(attrs, TOTAL_TOKENS_PRECEDENCE);
 
     let agent_name = first_non_empty(attrs, AGENT_NAME_PRECEDENCE)
+        .or_else(|| first_non_empty(resource_attributes, AGENT_NAME_PRECEDENCE))
         .map(str::to_owned)
         .or_else(|| {
             if resolved_obs_type.as_deref() == Some("agent") {
@@ -871,6 +876,66 @@ mod tests {
         assert_eq!(
             Span::from_otlp(otlp, &resource).expect("from_otlp").app_id,
             "from-resource"
+        );
+    }
+
+    #[test]
+    fn from_otlp_extracts_agent_name_from_attributes_and_resource_attributes() {
+        use opentelemetry_proto::tonic::common::v1::any_value;
+        use opentelemetry_proto::tonic::trace::v1::Span as OtlpSpan;
+
+        let mut resource = HashMap::new();
+        resource.insert("service.name".to_string(), "travel-ota".to_string());
+        resource.insert("agent.name".to_string(), "resource-agent".to_string());
+
+        let span_from_res = Span::from_otlp(
+            OtlpSpan {
+                trace_id: vec![1; 16],
+                span_id: vec![2; 8],
+                start_time_unix_nano: 1_000_000_000,
+                end_time_unix_nano: 2_000_000_000,
+                ..Default::default()
+            },
+            &resource,
+        )
+        .expect("from_otlp");
+        assert_eq!(span_from_res.agent_name.as_deref(), Some("resource-agent"));
+        assert_eq!(span_from_res.app_id, "travel-ota");
+
+        let span_prefers_otel_agent_name = Span::from_otlp(
+            OtlpSpan {
+                trace_id: vec![1; 16],
+                span_id: vec![3; 8],
+                start_time_unix_nano: 1_000_000_000,
+                end_time_unix_nano: 2_000_000_000,
+                attributes: vec![
+                    KeyValue {
+                        key: "sp.agent.name".into(),
+                        value: Some(AnyValue {
+                            value: Some(any_value::Value::StringValue("legacy-sp-agent".into())),
+                        }),
+                    },
+                    KeyValue {
+                        key: "gen_ai.agent.name".into(),
+                        value: Some(AnyValue {
+                            value: Some(any_value::Value::StringValue("genai-agent".into())),
+                        }),
+                    },
+                    KeyValue {
+                        key: "agent.name".into(),
+                        value: Some(AnyValue {
+                            value: Some(any_value::Value::StringValue("span-agent".into())),
+                        }),
+                    },
+                ],
+                ..Default::default()
+            },
+            &HashMap::new(),
+        )
+        .expect("from_otlp");
+        assert_eq!(
+            span_prefers_otel_agent_name.agent_name.as_deref(),
+            Some("span-agent")
         );
     }
 

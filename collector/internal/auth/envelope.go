@@ -389,11 +389,11 @@ func authorizeClaims(claims *rawClaims) (TenantScopeKey, int64, error) {
 	var agentID string
 	if claims.AgentID != nil {
 		agentID = strings.TrimSpace(*claims.AgentID)
+		if agentID == "" {
+			return TenantScopeKey{}, 0, status.Error(codes.PermissionDenied, "agent assertion has empty agent_id")
+		}
 	}
 	if hasAgentClaim {
-		if agentID == "" {
-			return TenantScopeKey{}, 0, status.Error(codes.PermissionDenied, "agent assertion missing agent_id")
-		}
 		caps := claims.Capabilities
 		if caps == nil {
 			caps = claims.Cap
@@ -408,7 +408,7 @@ func authorizeClaims(claims *rawClaims) (TenantScopeKey, int64, error) {
 			}
 		}
 		if !hasIngest {
-			return TenantScopeKey{}, 0, status.Error(codes.PermissionDenied, "agent assertion lacks ingest capability")
+			return TenantScopeKey{}, 0, status.Error(codes.PermissionDenied, "ingestion assertion lacks ingest capability")
 		}
 	}
 

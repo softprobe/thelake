@@ -15,17 +15,17 @@ pub(crate) fn authorize_agent_assertion_request(
     method: &Method,
     path: &str,
 ) -> Result<(), StatusCode> {
-    let has_agent_owner = claims
+    let has_blank_agent_id = claims
         .agent_id
         .as_deref()
-        .is_some_and(|agent_id| !agent_id.trim().is_empty());
+        .is_some_and(|agent_id| agent_id.trim().is_empty());
 
     let has_agent_claim =
         claims.agent_id.is_some() || claims.agent_name.is_some() || claims.capabilities.is_some();
     if !has_agent_claim {
         return Ok(());
     }
-    if !has_agent_owner {
+    if has_blank_agent_id {
         return Err(StatusCode::FORBIDDEN);
     }
 
@@ -388,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_agent_identity_claims_do_not_keep_workspace_user_access() {
+    fn workspace_ingest_assertions_succeed_on_ingest_while_partial_agent_claims_fail_closed() {
         let mut agent_name_only = agent_assertion(None, None);
         agent_name_only.agent_name = Some("Capture Agent".to_string());
         assert_eq!(
@@ -396,9 +396,26 @@ mod tests {
             Err(StatusCode::FORBIDDEN)
         );
 
-        let capability_only = agent_assertion(None, Some(vec!["ingest"]));
+        let blank_agent_id = agent_assertion(Some("   "), Some(vec!["ingest"]));
         assert_eq!(
-            authorize_agent_assertion_request(&capability_only, &Method::POST, "/v1/traces"),
+            authorize_agent_assertion_request(&blank_agent_id, &Method::POST, "/v1/traces"),
+            Err(StatusCode::FORBIDDEN)
+        );
+
+        let workspace_ingest = agent_assertion(None, Some(vec!["ingest"]));
+        for path in ["/v1/traces", "/v1/logs", "/v1/scores"] {
+            assert_eq!(
+                authorize_agent_assertion_request(&workspace_ingest, &Method::POST, path),
+                Ok(()),
+                "Workspace ingest capability should allow POST {path}"
+            );
+        }
+        assert_eq!(
+            authorize_agent_assertion_request(
+                &workspace_ingest,
+                &Method::POST,
+                "/v1/sessions/search"
+            ),
             Err(StatusCode::FORBIDDEN)
         );
     }
@@ -525,7 +542,7 @@ mod tests {
             "ordinary workspace-user reads must remain available"
         );
 
-        let ownerless_capability =
+        let workspace_ingest =
             signed_assertion(TEST_SECRET, TEST_WORKSPACE, None, Some(&["ingest"]));
         assert_eq!(
             response_status(
@@ -534,13 +551,45 @@ mod tests {
                 "/v1/traces",
                 &[(
                     crate::softprobe_assertion::ASSERTION_HEADER,
-                    &ownerless_capability
+                    &workspace_ingest
+                )],
+                None,
+            )
+            .await,
+            StatusCode::NO_CONTENT,
+            "workspace-scoped ingest assertion must be allowed on /v1/traces"
+        );
+        assert_eq!(
+            response_status(
+                app.clone(),
+                Method::POST,
+                "/v1/sessions/search",
+                &[(
+                    crate::softprobe_assertion::ASSERTION_HEADER,
+                    &workspace_ingest
                 )],
                 None,
             )
             .await,
             StatusCode::FORBIDDEN,
-            "capability-bearing assertion without Agent owner must fail closed"
+            "workspace-scoped ingest assertion must not read sessions"
+        );
+
+        let ownerless_agent_name = signed_assertion(TEST_SECRET, TEST_WORKSPACE, Some("   "), Some(&["ingest"]));
+        assert_eq!(
+            response_status(
+                app.clone(),
+                Method::POST,
+                "/v1/traces",
+                &[(
+                    crate::softprobe_assertion::ASSERTION_HEADER,
+                    &ownerless_agent_name
+                )],
+                None,
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+            "blank agent_id claim must fail closed"
         );
 
         let bad_workspace_agent = signed_assertion(

@@ -368,7 +368,9 @@ async fn process_logs_inner(
     let agent_name = tenant.as_ref().and_then(|t| t.agent_name.clone());
     for log in &mut logs {
         log.agent_id = agent_id.clone();
-        log.agent_name = agent_name.clone();
+        if let Some(ref stamped_agent_name) = agent_name {
+            log.agent_name = Some(stamped_agent_name.clone());
+        }
     }
     let mut codex_spans = crate::models::codex::synthesize_codex_spans_from_logs(
         &logs,
