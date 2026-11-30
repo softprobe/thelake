@@ -94,6 +94,49 @@ func TestParseInboundAuthContracts(t *testing.T) {
 		}
 	})
 
+	t.Run("allows workspace-scoped ingest assertion without agent_id", func(t *testing.T) {
+		wsIngest := mintJWT(t, testSecret, map[string]any{
+			"iss":          "softprobe-edge",
+			"aud":          "sp-backend",
+			"sub":          "workspace-key",
+			"workspace_id": testWS1,
+			"capabilities": []string{"ingest"},
+			"exp":          now.Unix() + 60,
+		})
+		env, err := ParseInbound(client.NewMetadata(map[string][]string{HeaderAssertion: {wsIngest}}), verifier, now)
+		if err != nil {
+			t.Fatalf("workspace ingest assertion err: %v", err)
+		}
+		if env.Scope.Kind != ScopeAssertion || env.Scope.WorkspaceID != testWS1 || env.Scope.AgentID != "" {
+			t.Fatalf("unexpected scope for workspace key: %+v", env.Scope)
+		}
+
+		noCap := mintJWT(t, testSecret, map[string]any{
+			"iss":          "softprobe-edge",
+			"aud":          "sp-backend",
+			"sub":          "workspace-key",
+			"workspace_id": testWS1,
+			"capabilities": []string{"query"},
+			"exp":          now.Unix() + 60,
+		})
+		if _, err := ParseInbound(client.NewMetadata(map[string][]string{HeaderAssertion: {noCap}}), verifier, now); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("expected PermissionDenied when ingest capability missing, got %v", err)
+		}
+
+		blankAgent := mintJWT(t, testSecret, map[string]any{
+			"iss":          "softprobe-edge",
+			"aud":          "sp-backend",
+			"sub":          "agent-key",
+			"workspace_id": testWS1,
+			"agent_id":     "   ",
+			"capabilities": []string{"ingest"},
+			"exp":          now.Unix() + 60,
+		})
+		if _, err := ParseInbound(client.NewMetadata(map[string][]string{HeaderAssertion: {blankAgent}}), verifier, now); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("expected PermissionDenied for blank agent_id, got %v", err)
+		}
+	})
+
 	t.Run("enforces agent ingest capability and workspace UUID", func(t *testing.T) {
 		noIngest := mintJWT(t, testSecret, map[string]any{
 			"iss":          "softprobe-edge",

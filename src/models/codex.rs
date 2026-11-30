@@ -200,6 +200,24 @@ pub fn synthesize_codex_spans_from_logs(
             _ => continue,
         };
 
+        let resolved_agent_name = agent_name
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .or_else(|| log.agent_name.clone())
+            .or_else(|| {
+                crate::models::attr_keys::AGENT_NAME_PRECEDENCE
+                    .iter()
+                    .find_map(|key| {
+                        log.attributes
+                            .get(*key)
+                            .or_else(|| log.resource_attributes.get(*key))
+                            .map(|v| v.trim())
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_owned)
+                    })
+            });
+
         spans.push(Span {
             session_id: conversation_id.to_string(),
             trace_id,
@@ -209,7 +227,7 @@ pub fn synthesize_codex_spans_from_logs(
             organization_id: None,
             workspace_id: Some(workspace_id.to_string()),
             agent_id: agent_id.map(str::to_string),
-            agent_name: agent_name.map(str::to_string),
+            agent_name: resolved_agent_name,
             message_type,
             span_kind: Some("INTERNAL".to_string()),
             timestamp: start_ts,
@@ -368,5 +386,16 @@ mod tests {
         assert_eq!(spans[2].status_code.as_deref(), Some("ERROR"));
         assert_eq!(spans[2].workspace_id.as_deref(), Some("ws-1"));
         assert_eq!(spans[2].agent_id.as_deref(), Some("agent-1"));
+    }
+
+    #[test]
+    fn synthesizes_codex_spans_with_otel_agent_name_without_auth_agent() {
+        let mut log = codex_log("codex.user_prompt", &[("prompt", "Hello")]);
+        log.resource_attributes
+            .insert("agent.name".into(), "codex".into());
+        let spans = synthesize_codex_spans_from_logs(&[log], "ws-1", None, None);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].agent_id, None);
+        assert_eq!(spans[0].agent_name.as_deref(), Some("codex"));
     }
 }

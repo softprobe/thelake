@@ -629,31 +629,38 @@ fn parse_rows(result: &QueryResult) -> Result<Vec<TraceSpan>, CompatError> {
                         value: aid,
                     });
                 }
-                if let Some(aname) = agent_name_col
-                    .and_then(|idx| row.get(idx))
-                    .and_then(cell_string)
-                    .filter(|v| !v.is_empty())
-                {
-                    if !resource_attributes.iter().any(|a| a.key == "sp.agent.name") {
-                        resource_attributes.push(TraceAttribute {
-                            key: "sp.agent.name".into(),
-                            value: aname,
-                        });
-                    }
-                }
-                resource_attributes.sort_by(|left, right| left.key.cmp(&right.key));
-
-                let stored_session = (!row_session_id.is_empty())
-                    .then_some(row_session_id)
-                    .or_else(|| {
-                        session_attr_col
-                            .and_then(|idx| row.get(idx))
-                            .and_then(cell_string)
-                            .filter(|v| !v.is_empty())
+            }
+            if let Some(aname) = agent_name_col
+                .and_then(|idx| row.get(idx))
+                .and_then(cell_string)
+                .filter(|v| !v.is_empty())
+            {
+                if !resource_attributes.iter().any(|a| a.key == "agent.name") {
+                    resource_attributes.push(TraceAttribute {
+                        key: "agent.name".into(),
+                        value: aname.clone(),
                     });
-                if let Some(sid) = stored_session {
-                    upsert_attribute(&mut attributes, "sp.session.id", sid);
                 }
+                if !resource_attributes.iter().any(|a| a.key == "sp.agent.name") {
+                    resource_attributes.push(TraceAttribute {
+                        key: "sp.agent.name".into(),
+                        value: aname,
+                    });
+                }
+            }
+            if !resource_attributes.is_empty() {
+                resource_attributes.sort_by(|left, right| left.key.cmp(&right.key));
+            }
+            let stored_session = (!row_session_id.is_empty())
+                .then_some(row_session_id)
+                .or_else(|| {
+                    session_attr_col
+                        .and_then(|idx| row.get(idx))
+                        .and_then(cell_string)
+                        .filter(|v| !v.is_empty())
+                });
+            if let Some(sid) = stored_session {
+                upsert_attribute(&mut attributes, "sp.session.id", sid);
             }
             Ok(TraceSpan {
                 trace_id,
@@ -1565,6 +1572,74 @@ mod tests {
         };
         assert_eq!(err.code, CompatErrorCode::BadRequest);
         assert!(err.message.contains("start_time_unix_nano"));
+    }
+
+    #[test]
+    fn parse_rows_synthesizes_agent_name_and_session_id_without_agent_id() {
+        let result = QueryResult {
+            columns: vec![
+                "trace_id".into(),
+                "span_id".into(),
+                "parent_span_id".into(),
+                "message_type".into(),
+                "span_kind".into(),
+                "app_id".into(),
+                "start_time_unix_nano".into(),
+                "end_time_unix_nano".into(),
+                "attributes".into(),
+                "resource_attributes".into(),
+                "instrumentation_scope".into(),
+                "links".into(),
+                "status_code".into(),
+                "status_message".into(),
+                "events".into(),
+                "agent_id".into(),
+                "agent_name".into(),
+                "session_id".into(),
+                "session_attr_id".into(),
+            ],
+            rows: vec![vec![
+                Value::String("trace".into()),
+                Value::String("span".into()),
+                Value::Null,
+                Value::String("root".into()),
+                Value::Null,
+                Value::String("api".into()),
+                Value::Number(10.into()),
+                Value::Number(20.into()),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::String(String::new()),
+                Value::String("planner-agent".into()),
+                Value::String("ses-ws-1".into()),
+                Value::Null,
+            ]],
+            row_count: 1,
+        };
+
+        let span = parse_rows(&result)
+            .expect("workspace-key row")
+            .pop()
+            .expect("span");
+        assert!(
+            span.resource_attributes
+                .iter()
+                .any(|a| a.key == "agent.name" && a.value == "planner-agent"),
+            "missing agent.name in resource_attributes: {:?}",
+            span.resource_attributes
+        );
+        assert!(
+            span.attributes
+                .iter()
+                .any(|a| a.key == "sp.session.id" && a.value == "ses-ws-1"),
+            "missing sp.session.id in attributes: {:?}",
+            span.attributes
+        );
     }
 
     #[tokio::test]
