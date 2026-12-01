@@ -385,6 +385,20 @@ fn build_promoted_columns_for_spans(
             // Auth-stamped Softprobe agent identity — never trust client attributes.
             "agent_id" => spans.iter().map(|span| span.agent_id.clone()).collect(),
             "agent_name" => spans.iter().map(|span| span.agent_name.clone()).collect(),
+            "service_name" => spans
+                .iter()
+                .map(|span| {
+                    span.attributes
+                        .get("service_name")
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            let app_id = span.app_id.trim();
+                            (!app_id.is_empty() && app_id != "unknown").then(|| app_id.to_owned())
+                        })
+                })
+                .collect(),
             _ => spans
                 .iter()
                 .map(|span| span.attributes.get(field_name.as_str()).cloned())
@@ -855,6 +869,7 @@ pub fn logs_to_record_batch(logs: &[Log], schema: &Schema) -> Result<RecordBatch
 
     let agent_ids: Vec<Option<String>> = logs.iter().map(|l| l.agent_id.clone()).collect();
     let agent_names: Vec<Option<String>> = logs.iter().map(|l| l.agent_name.clone()).collect();
+    let service_names: Vec<Option<String>> = logs.iter().map(resolve_log_service_name).collect();
     let attr_maps: Vec<&HashMap<String, String>> = logs.iter().map(|l| &l.attributes).collect();
     let promoted_arrays = build_promoted_columns_from_attribute_maps_with_overrides(
         &attr_maps,
@@ -863,6 +878,7 @@ pub fn logs_to_record_batch(logs: &[Log], schema: &Schema) -> Result<RecordBatch
         &[
             ("agent_id", agent_ids.as_slice()),
             ("agent_name", agent_names.as_slice()),
+            ("service_name", service_names.as_slice()),
         ],
     );
 
@@ -888,6 +904,25 @@ pub fn logs_to_record_batch(logs: &[Log], schema: &Schema) -> Result<RecordBatch
         record_batch.num_rows()
     );
     Ok(record_batch)
+}
+
+fn resolve_log_service_name(log: &Log) -> Option<String> {
+    let pick = |map: &HashMap<String, String>, key: &str| {
+        map.get(key)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    pick(&log.attributes, "service_name")
+        .or_else(|| pick(&log.resource_attributes, "service.name"))
+        .or_else(|| pick(&log.resource_attributes, "service_name"))
+        .or_else(|| pick(&log.attributes, "service.name"))
+        .or_else(|| pick(&log.attributes, "sp.app.id"))
+        .or_else(|| pick(&log.resource_attributes, "sp.app.id"))
+        .or_else(|| pick(&log.attributes, "appId"))
+        .or_else(|| pick(&log.resource_attributes, "appId"))
+        .or_else(|| pick(&log.attributes, "app_id"))
+        .or_else(|| pick(&log.resource_attributes, "app_id"))
 }
 
 /// Build a MAP(VARCHAR, VARCHAR) array for log attribute columns.
@@ -1090,6 +1125,50 @@ mod tests {
             .expect("log timestamp column must use nanoseconds");
 
         assert_eq!(timestamps.values(), &[first_ns, second_ns]);
+    }
+
+    #[test]
+    fn traces_and_logs_populate_promoted_service_name_from_service_name_and_legacy_app_id() {
+        let mut trace_legacy = span_at(1_700_000_000_000_000_001, 1_700_000_000_000_000_002);
+        trace_legacy.app_id = "legacy-app".into();
+        trace_legacy.resource_attributes.clear();
+
+        let trace_batch = spans_to_record_batch(
+            &[
+                span_at(1_700_000_000_000_000_001, 1_700_000_000_000_000_002),
+                trace_legacy,
+            ],
+            &crate::storage::schema::tables::TraceTable::schema(),
+        )
+        .unwrap();
+        let trace_svcs = trace_batch
+            .column_by_name("service_name")
+            .expect("traces schema must have service_name")
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(trace_svcs.value(0), "api");
+        assert_eq!(trace_svcs.value(1), "legacy-app");
+
+        let mut log_otel = log_at(1_700_000_000_000_000_001, None, "otel");
+        log_otel
+            .resource_attributes
+            .insert("service.name".into(), "svc-otel".into());
+        let mut log_legacy = log_at(1_700_000_000_000_000_002, None, "legacy");
+        log_legacy
+            .resource_attributes
+            .insert("appId".into(), "svc-legacy".into());
+
+        let log_batch =
+            logs_to_record_batch(&[log_otel, log_legacy], &OtlpLogsTable::schema()).unwrap();
+        let log_svcs = log_batch
+            .column_by_name("service_name")
+            .expect("logs schema must have service_name")
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(log_svcs.value(0), "svc-otel");
+        assert_eq!(log_svcs.value(1), "svc-legacy");
     }
 
     #[test]

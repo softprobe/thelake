@@ -1061,6 +1061,87 @@ impl QueryEngine {
             .and_then(|r| ScoreConfig::from_json_row(r)))
     }
 
+    pub async fn logs_by_trace(
+        &self,
+        trace_id: &str,
+        time_window: QueryWindow,
+    ) -> Result<QueryResult> {
+        let query =
+            crate::sql::lake_reads::logs_by_trace(trace_id, time_window).map_err(|e| anyhow!(e))?;
+        self.execute_trusted(query).await
+    }
+
+    pub async fn logs_by_source(
+        &self,
+        source: &str,
+        time_window: QueryWindow,
+    ) -> Result<QueryResult> {
+        let query =
+            crate::sql::lake_reads::logs_by_source(source, time_window).map_err(|e| anyhow!(e))?;
+        self.execute_trusted(query).await
+    }
+
+    pub async fn metrics_by_name(
+        &self,
+        metric_name: &str,
+        time_window: QueryWindow,
+    ) -> Result<QueryResult> {
+        let query = crate::sql::lake_reads::metrics_by_name(metric_name, time_window)
+            .map_err(|e| anyhow!(e))?;
+        self.execute_trusted(query).await
+    }
+
+    pub async fn observed_attribute_keys(
+        &self,
+        is_metrics: bool,
+        time_window: QueryWindow,
+    ) -> Result<QueryResult> {
+        let query = crate::sql::lake_reads::observed_attribute_keys(is_metrics, time_window)
+            .map_err(|e| anyhow!(e))?;
+        self.execute_trusted(query).await
+    }
+
+    pub async fn mockers_by_trace(
+        &self,
+        trace_id: &str,
+        service_name: Option<&str>,
+        time_window: QueryWindow,
+    ) -> Result<QueryResult> {
+        let query = crate::sql::lake_reads::mockers_by_trace(trace_id, service_name, time_window)
+            .map_err(|e| anyhow!(e))?;
+        self.execute_trusted(query).await
+    }
+
+    pub async fn mocker_by_span(
+        &self,
+        span_id: &str,
+        time_window: QueryWindow,
+    ) -> Result<QueryResult> {
+        let query =
+            crate::sql::lake_reads::mocker_by_span(span_id, time_window).map_err(|e| anyhow!(e))?;
+        self.execute_trusted(query).await
+    }
+
+    pub async fn mocker_dep_ops(
+        &self,
+        app_id: &str,
+        time_window: QueryWindow,
+    ) -> Result<QueryResult> {
+        let query =
+            crate::sql::lake_reads::mocker_dep_ops(app_id, time_window).map_err(|e| anyhow!(e))?;
+        self.execute_trusted(query).await
+    }
+
+    pub async fn session_traces(
+        &self,
+        session_id: &str,
+        time_window: QueryWindow,
+    ) -> Result<QueryResult> {
+        let query = crate::sql::lake_reads::session_traces(session_id, time_window)
+            .map_err(|e| anyhow!(e))?;
+        self.execute_trusted(query).await
+    }
+
     fn ensure_raw_sql_allowed(&self) -> Result<()> {
         if self.workspace_scope_mode() == WorkspaceScopeMode::Shared {
             return Err(anyhow!(SharedScopeError::new(
