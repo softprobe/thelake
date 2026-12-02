@@ -232,16 +232,25 @@ impl Span {
             None
         };
 
-        // Explicit Softprobe app identity before generic OTEL `service.name`.
-        // Resource `sp.app.id` / `sp_app_id` (backend), then span-wire `sp_app_id` /
-        // `sp.app.id` (agent), then `service.name` as last-resort fallback.
-        let app_id = resource_attributes
-            .get("sp.app.id")
-            .or_else(|| resource_attributes.get("sp_app_id"))
-            .or_else(|| attributes.get("sp_app_id"))
-            .or_else(|| attributes.get("sp.app.id"))
-            .or_else(|| resource_attributes.get("service.name"))
-            .cloned()
+        // Explicit Softprobe app identity before generic OTEL `service.name`, with
+        // legacy `appId` / `app_id` fallbacks mapped onto the same service field.
+        let non_empty = |v: Option<&String>| -> Option<String> {
+            v.map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let app_id = non_empty(resource_attributes.get("sp.app.id"))
+            .or_else(|| non_empty(resource_attributes.get("sp_app_id")))
+            .or_else(|| non_empty(attributes.get("sp_app_id")))
+            .or_else(|| non_empty(attributes.get("sp.app.id")))
+            .or_else(|| non_empty(resource_attributes.get("service.name")))
+            .or_else(|| non_empty(resource_attributes.get("service_name")))
+            .or_else(|| non_empty(attributes.get("service.name")))
+            .or_else(|| non_empty(attributes.get("service_name")))
+            .or_else(|| non_empty(resource_attributes.get("appId")))
+            .or_else(|| non_empty(resource_attributes.get("app_id")))
+            .or_else(|| non_empty(attributes.get("appId")))
+            .or_else(|| non_empty(attributes.get("app_id")))
             .unwrap_or_else(|| "unknown".to_string());
 
         let trace_id = hex::encode(&otlp_span.trace_id);
@@ -877,6 +886,28 @@ mod tests {
             Span::from_otlp(otlp, &resource).expect("from_otlp").app_id,
             "from-resource"
         );
+    }
+
+    #[test]
+    fn from_otlp_maps_legacy_app_id_when_service_name_missing() {
+        use opentelemetry_proto::tonic::common::v1::any_value;
+        use opentelemetry_proto::tonic::trace::v1::Span as OtlpSpan;
+
+        let otlp = OtlpSpan {
+            trace_id: vec![1; 16],
+            span_id: vec![2; 8],
+            start_time_unix_nano: 1_000_000_000,
+            end_time_unix_nano: 2_000_000_000,
+            attributes: vec![KeyValue {
+                key: "appId".into(),
+                value: Some(AnyValue {
+                    value: Some(any_value::Value::StringValue("legacy-orders".into())),
+                }),
+            }],
+            ..Default::default()
+        };
+        let span = Span::from_otlp(otlp, &HashMap::new()).expect("from_otlp");
+        assert_eq!(span.app_id, "legacy-orders");
     }
 
     #[test]

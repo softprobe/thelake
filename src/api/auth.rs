@@ -7,7 +7,11 @@ use axum::{
 };
 
 fn is_ingest_route(method: &Method, path: &str) -> bool {
-    *method == Method::POST && matches!(path, "/v1/traces" | "/v1/logs" | "/v1/scores")
+    *method == Method::POST
+        && matches!(
+            path,
+            "/v1/traces" | "/v1/logs" | "/v1/scores" | "/v1/metrics"
+        )
 }
 
 pub(crate) fn authorize_agent_assertion_request(
@@ -260,6 +264,7 @@ mod tests {
         Router::new()
             .route("/v1/traces", post(agent_scope_probe).options(probe))
             .route("/v1/logs", post(probe))
+            .route("/v1/metrics", post(probe))
             .route("/v1/scores", post(probe))
             .route("/v1/sessions/search", post(probe))
             .merge(crate::api::control::runtime_control_routes())
@@ -366,7 +371,7 @@ mod tests {
         );
 
         let ingest = agent_assertion(Some("agent-1"), Some(vec!["ingest"]));
-        for path in ["/v1/traces", "/v1/logs", "/v1/scores"] {
+        for path in ["/v1/traces", "/v1/logs", "/v1/metrics", "/v1/scores"] {
             assert_eq!(
                 authorize_agent_assertion_request(&ingest, &Method::POST, path),
                 Ok(()),
@@ -403,7 +408,7 @@ mod tests {
         );
 
         let workspace_ingest = agent_assertion(None, Some(vec!["ingest"]));
-        for path in ["/v1/traces", "/v1/logs", "/v1/scores"] {
+        for path in ["/v1/traces", "/v1/logs", "/v1/metrics", "/v1/scores"] {
             assert_eq!(
                 authorize_agent_assertion_request(&workspace_ingest, &Method::POST, path),
                 Ok(()),
@@ -459,7 +464,7 @@ mod tests {
             Some(&["ingest"]),
         );
 
-        for path in ["/v1/traces", "/v1/logs", "/v1/scores"] {
+        for path in ["/v1/traces", "/v1/logs", "/v1/metrics", "/v1/scores"] {
             assert_eq!(
                 response_status(
                     app.clone(),
@@ -877,6 +882,20 @@ mod tests {
             .unwrap();
         assert_eq!(resp2.status(), StatusCode::NO_CONTENT);
         assert_eq!(resp2.headers()["x-test-agent-id"], "agent-resolved");
+
+        let resp_metrics = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/metrics")
+                    .header("authorization", "Bearer spk_live_wiremock_valid")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_metrics.status(), StatusCode::NO_CONTENT);
 
         // Unknown spk_ -> 401 UNAUTHORIZED.
         assert_eq!(
