@@ -404,16 +404,8 @@ clean-cache:
 
 # ---- infra ----
 setup:
-	@echo "starting MinIO + DuckLake Postgres..."
-	@$(COMPOSE) up -d minio ducklake-postgres
-	@echo "waiting for MinIO..."
-	@i=0; \
-	until curl -sf http://localhost:9000/minio/health/live > /dev/null; do \
-		i=$$((i+1)); \
-		if [ $$i -ge 60 ]; then echo "MinIO not ready" >&2; exit 1; fi; \
-		sleep 1; \
-	done
-	@$(MAKE) --no-print-directory _minio-bucket
+	@echo "starting DuckLake Postgres..."
+	@$(COMPOSE) up -d ducklake-postgres
 	@echo "waiting for Postgres..."
 	@i=0; \
 	until docker exec ducklake-postgres pg_isready -U ducklake -d ducklake > /dev/null 2>&1; do \
@@ -427,27 +419,9 @@ teardown:
 	@$(COMPOSE) down
 	@echo "teardown ok"
 
-_minio-bucket:
-	@docker exec minio mc alias set local http://localhost:9000 minioadmin minioadmin > /dev/null 2>&1 || true
-	@docker exec minio mc mb local/warehouse > /dev/null 2>&1 || \
-		(docker exec minio mc ls local/warehouse > /dev/null 2>&1 && true) || \
-		(echo "failed to create warehouse bucket" && exit 1)
-
-# Internal: stress local EXIT trap — stop MinIO only (keep Postgres for other work).
-_teardown-minio:
-	@$(COMPOSE) stop minio > /dev/null 2>&1 || true
-	@$(COMPOSE) rm -f minio > /dev/null 2>&1 || true
-
 check-infra:
-	@curl -sf http://localhost:9000/minio/health/live > /dev/null || (echo "MinIO down — make setup" && exit 1)
 	@docker exec ducklake-postgres pg_isready -U ducklake -d ducklake > /dev/null 2>&1 || (echo "Postgres down — make setup" && exit 1)
 	@echo "check-infra ok"
-
-# Internal: MinIO AWS env for isolated e2e/perf.
-_export-minio-aws = \
-	export AWS_ACCESS_KEY_ID=$${AWS_ACCESS_KEY_ID:-minioadmin}; \
-	export AWS_SECRET_ACCESS_KEY=$${AWS_SECRET_ACCESS_KEY:-minioadmin}; \
-	export AWS_REGION=$${AWS_REGION:-us-east-1}
 
 # ---- tests ----
 ducklake-extension:
@@ -766,7 +740,6 @@ test-perf: ensure-cache ducklake-extension
 		*) echo "unknown PERF_SUITE=$(PERF_SUITE) (all|latency|concurrency)"; exit 1 ;; \
 	esac; \
 	$(MAKE) check-infra; \
-	$(_export-minio-aws); \
 	export SPLAKE_RESET_DUCKLAKE=1 E2E_BACKEND=local; \
 	./scripts/run-isolated-cargo-tests.sh $(CARGO_PROFILE_FLAG) $(INTEGRATION_E2E_FEATURE) --test integration_perf --tests $$tests; \
 	goal="$(PERF_GOAL_SECS)"; \
@@ -780,8 +753,7 @@ ci: ensure-cache
 	echo "PHASE=check-fmt start"; s=$$(date +%s); $(MAKE) check-fmt; echo "PHASE=check-fmt elapsed=$$(($$(date +%s) - $$s))s"; \
 	echo "PHASE=lint start"; s=$$(date +%s); $(MAKE) lint; echo "PHASE=lint elapsed=$$(($$(date +%s) - $$s))s"; \
 	echo "PHASE=test start"; s=$$(date +%s); $(MAKE) test; echo "PHASE=test elapsed=$$(($$(date +%s) - $$s))s"; \
-	if curl -sf http://localhost:9000/minio/health/live >/dev/null 2>&1 \
-		&& docker exec ducklake-postgres pg_isready -U ducklake -d ducklake >/dev/null 2>&1; then \
+	if docker exec ducklake-postgres pg_isready -U ducklake -d ducklake >/dev/null 2>&1; then \
 		echo "PHASE=test-e2e start"; s=$$(date +%s); $(MAKE) test-e2e; echo "PHASE=test-e2e elapsed=$$(($$(date +%s) - $$s))s"; \
 	else \
 		if [ "$${CI:-}" = "true" ]; then echo "infra missing in CI — run make setup"; exit 1; fi; \

@@ -37,40 +37,6 @@ services:
       - grafana-postgres-data:/var/lib/postgresql/data
     networks: [grafana_compat]
 
-  minio:
-    # Official MinIO images are no longer publicly pullable; pgsty fork drop-in.
-    # Digest of pgsty/minio:latest (immutable pin for compose contract).
-    image: pgsty/minio@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
-    environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
-    command: ["server", "/data", "--console-address", ":9001"]
-    ports:
-      - "${GRAFANA_MINIO_PORT:-19000}:9000"
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/minio/health/live"]
-      interval: 2s
-      timeout: 5s
-      retries: 30
-    volumes:
-      - grafana-minio-data:/data
-    networks: [grafana_compat]
-
-  minio-init:
-    # Digest of pgsty/mc:latest (immutable pin for compose contract).
-    image: pgsty/mc@sha256:cfc83108c3abb371f8fb84d99c1fdc88f8c237e022409b0081fb7c0a3be634dd
-    depends_on:
-      minio:
-        condition: service_healthy
-    entrypoint: ["/bin/sh", "-ec"]
-    # Single-element list so compose passes the whole script as one sh argument;
-    # a plain string is shell-lexed into separate args and `sh -ec mc` prints usage.
-    command:
-      - >-
-        mc alias set local http://minio:9000 minioadmin minioadmin;
-        mc mb --ignore-existing local/warehouse
-    networks: [grafana_compat]
-
   softprobe:
     image: ${SOFTPROBE_BUILDER_IMAGE:-rust@sha256:e51d0265072d2d9d5d320f6a44dde6b9ef13653b035098febd68cce8fa7c0bc4}
     depends_on:
@@ -78,15 +44,9 @@ services:
         condition: service_healthy
       postgres:
         condition: service_healthy
-      minio-init:
-        condition: service_completed_successfully
     environment:
       RUST_LOG: ${SOFTPROBE_LOG_LEVEL:-info}
       DUCKDB_DOWNLOAD_LIB: "1"
-      AWS_REGION: us-east-1
-      AWS_ACCESS_KEY_ID: minioadmin
-      AWS_SECRET_ACCESS_KEY: minioadmin
-      DUCKLAKE_METADATA_SCHEMA: softprobe
       SOFTPROBE_ADMIN_API_KEY: grafana-test-admin
       SOFTPROBE_AUTH_URL: http://auth-mock:8080/validate
       SOFTPROBE_LISTEN_ADDR: 0.0.0.0:8090
@@ -183,7 +143,6 @@ services:
 
 volumes:
   grafana-postgres-data:
-  grafana-minio-data:
   grafana-cargo-target:
 
 networks:
