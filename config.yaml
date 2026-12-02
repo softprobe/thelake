@@ -5,11 +5,10 @@ server:
   worker_threads: null
 
 # Non-secret object-store settings. Credentials come from the environment:
-#   AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY for s3:// (MinIO/R2/AWS)
+#   AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY for s3:// (R2/AWS)
 #   GCS_HMAC_ACCESS_KEY_ID / GCS_HMAC_SECRET for gs://
 object_store:
   region: "us-east-1"
-  endpoint: "http://localhost:9000"  # Local MinIO
 
 query:
   max_connections: 10

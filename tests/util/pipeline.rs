@@ -23,8 +23,9 @@ impl TestPipeline {
             let base = config.ducklake.data_path.trim_end_matches('/');
             config.ducklake.data_path = format!("{}/tests/{}/", base, run_id);
         } else {
-            // Default to object storage for integration tests to validate committed data persistence.
-            config.ducklake.data_path = format!("s3://warehouse/ducklake/tests/{}/", run_id);
+            let data_dir = cache_dir.path().join("ducklake_data");
+            std::fs::create_dir_all(&data_dir).expect("ducklake data dir");
+            config.ducklake.data_path = format!("{}/", data_dir.display());
         }
         let ingest = IngestEngine::bound_default(&config)
             .await
