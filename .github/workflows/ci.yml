@@ -48,12 +48,6 @@ jobs:
           cache: npm
           cache-dependency-path: packages/thelake-explorer/package-lock.json
 
-      - name: Set up Go for thelake-collector
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.25"
-          cache-dependency-path: collector/go.sum
-
       - name: Restore build cache
         uses: ./.github/actions/thelake-cache
 
@@ -257,12 +251,6 @@ jobs:
           cache: npm
           cache-dependency-path: packages/thelake-explorer/package-lock.json
 
-      - name: Set up Go for thelake-collector
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.25"
-          cache-dependency-path: collector/go.sum
-
       - name: Restore build cache
         uses: ./.github/actions/thelake-cache
         with:
@@ -310,19 +298,6 @@ jobs:
             type=ref,event=branch
             type=ref,event=pr
 
-      - name: Extract collector metadata
-        id: meta_collector
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}-collector
-          flavor: |
-            latest=false
-          tags: |
-            type=raw,value=sha-${{ steps.vars.outputs.target_sha }}
-            type=raw,value=sha-${{ steps.vars.outputs.short_sha }}
-            type=ref,event=branch
-            type=ref,event=pr
-
       - name: Build and push TheLake CI image to GHCR
         uses: docker/build-push-action@v6
         with:
@@ -335,27 +310,13 @@ jobs:
           cache-from: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache
           cache-to: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache,mode=max
 
-      - name: Build and push collector CI image to GHCR
-        uses: docker/build-push-action@v6
-        with:
-          context: ./collector
-          file: ./collector/Dockerfile
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta_collector.outputs.tags }}
-          labels: ${{ steps.meta_collector.outputs.labels }}
-          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}-collector:buildcache
-          cache-to: type=registry,ref=ghcr.io/${{ github.repository }}-collector:buildcache,mode=max
-
       - name: Verify public unauthenticated GHCR pull
         env:
           THELAKE_REF: ghcr.io/${{ github.repository }}:sha-${{ steps.vars.outputs.target_sha }}
-          COLLECTOR_REF: ghcr.io/${{ github.repository }}-collector:sha-${{ steps.vars.outputs.target_sha }}
         run: |
           tmp_docker_config="$(mktemp -d)"
           trap 'rm -rf "${tmp_docker_config}"' EXIT
           DOCKER_CONFIG="${tmp_docker_config}" docker manifest inspect "${THELAKE_REF}" >/dev/null
-          DOCKER_CONFIG="${tmp_docker_config}" docker manifest inspect "${COLLECTOR_REF}" >/dev/null
 
   dispatch-system-e2e:
     name: Pre-merge System E2E (local)

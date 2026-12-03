@@ -52,7 +52,7 @@ catalog password.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `flush_interval_seconds` | `0` | `0` = drain each batch immediately; `>0` = soft coalesce window |
+| `flush_interval_seconds` | `0` | `0` = flush ready spans immediately (unresolved non-recording traces still hold up to 2s for correlation); `>0` = soft coalesce window |
 | `buffer_size_mb` | `256` | Soft in-memory coalesce budget (MiB; absolute ceiling 256) |
 | `write_timeout_seconds` | `60` | Per-write wall clock; `0` disables (clamped to 3600) |
 

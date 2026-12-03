@@ -272,7 +272,7 @@ async fn stored_rows_for_trace(
 }
 
 #[tokio::test]
-async fn sibling_spans_without_session_id_are_never_correlated_inside_thelake() {
+async fn sibling_spans_and_baggage_correlate_across_batches_before_commit() {
     let secret = TEST_ASSERTION_SECRET;
     let (router, state, temp) = setup_router(secret, 0, WorkspaceScopeMode::Isolated).await;
     let ws_id = Uuid::new_v4().to_string();
@@ -362,13 +362,13 @@ async fn sibling_spans_without_session_id_are_never_correlated_inside_thelake() 
     );
     assert_eq!(
         by_span.get(&obi_same_hex).map(String::as_str),
-        Some(""),
-        "thelake must not parse HTTP baggage headers or correlate sibling spans in-process"
+        Some("sess-stateless-browser"),
+        "http.request.header.baggage must set session_id before Parquet commit"
     );
     assert_eq!(
         by_span.get(&obi_next_hex).map(String::as_str),
-        Some(""),
-        "thelake must not cache trace_id -> session_id across batches"
+        Some("sess-stateless-browser"),
+        "resolved trace cache must stamp subsequent sibling spans in the same workspace"
     );
 
     let from = (now - ChronoDuration::minutes(5)).to_rfc3339();
@@ -399,10 +399,9 @@ async fn sibling_spans_without_session_id_are_never_correlated_inside_thelake() 
     let detail_spans = details_body["spans"].as_array().expect("spans array");
     assert_eq!(
         detail_spans.len(),
-        1,
-        "session details must scan session_id directly with zero cross-span trace_id join: {details_body}"
+        3,
+        "session details must include all correlated trace spans: {details_body}"
     );
-    assert_eq!(detail_spans[0]["span_id"], json!(browser_hex));
 
     let v2_resp = router
         .clone()
@@ -445,10 +444,12 @@ async fn sibling_spans_without_session_id_are_never_correlated_inside_thelake() 
     );
     assert_eq!(
         session_attrs_by_span.get(&obi_same_hex),
-        Some(&None),
-        "Tempo v2 trace lookup must project each span's stored attributes without sibling backfill"
+        Some(&Some("sess-stateless-browser".to_string()))
     );
-    assert_eq!(session_attrs_by_span.get(&obi_next_hex), Some(&None));
+    assert_eq!(
+        session_attrs_by_span.get(&obi_next_hex),
+        Some(&Some("sess-stateless-browser".to_string()))
+    );
 
     let partial_search = router
         .clone()
@@ -483,6 +484,142 @@ async fn sibling_spans_without_session_id_are_never_correlated_inside_thelake() 
     assert_eq!(partial_rows.len(), 1, "{partial_body}");
     assert_eq!(partial_rows[0]["summary"]["spanCount"], json!(3));
     assert_eq!(partial_rows[0]["summary"]["errorCount"], json!(1));
+}
+
+#[tokio::test]
+async fn delayed_root_correlation_and_http_baggage_header_commit_without_stalling_post() {
+    let secret = TEST_ASSERTION_SECRET;
+    let (router, state, temp) = setup_router(secret, 0, WorkspaceScopeMode::Isolated).await;
+    let ws_id = Uuid::new_v4().to_string();
+    let schema = provision_workspace(&state, &temp, &ws_id).await;
+    state
+        .workspace_for_id(&ws_id)
+        .await
+        .expect("warm workspace before latency assertion");
+    let ingest_jwt = agent_token(secret, &ws_id, "agent-ota", "Travel OTA");
+    let now_ns = Utc::now().timestamp_nanos_opt().unwrap() as u64;
+
+    let delayed_trace = [0x51u8; 16];
+    let delayed_trace_hex = hex::encode(delayed_trace);
+    let first_resp = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        post_otlp(
+            &router,
+            &ingest_jwt,
+            make_request(
+                "demo-ota-api",
+                vec![Span {
+                    trace_id: delayed_trace.to_vec(),
+                    span_id: vec![0x61; 8],
+                    name: "SELECT flights".to_string(),
+                    start_time_unix_nano: now_ns,
+                    end_time_unix_nano: now_ns + 5_000_000,
+                    ..Default::default()
+                }],
+            ),
+        ),
+    )
+    .await
+    .expect("unresolved span POST must not stall for the 2s hold window");
+    assert_eq!(first_resp, StatusCode::OK);
+
+    let second_resp = post_otlp(
+        &router,
+        &ingest_jwt,
+        make_request(
+            "demo-ota-web",
+            vec![Span {
+                trace_id: delayed_trace.to_vec(),
+                span_id: vec![0x62; 8],
+                name: "GET /api/flights".to_string(),
+                start_time_unix_nano: now_ns + 1_000_000,
+                end_time_unix_nano: now_ns + 20_000_000,
+                attributes: vec![string_kv("session.id", "sess-delayed-win")],
+                ..Default::default()
+            }],
+        ),
+    )
+    .await;
+    assert_eq!(second_resp, StatusCode::OK);
+
+    let stored_delayed = stored_rows_for_trace(&state, &ws_id, &delayed_trace_hex).await;
+    assert_eq!(stored_delayed.len(), 2);
+    assert!(stored_delayed
+        .iter()
+        .all(|r| r.1 == "sess-delayed-win" && r.2.as_deref() == Some("sess-delayed-win")));
+    assert_eq!(pg_count(&state, &schema, DIRTY_COUNT_SQL).await, 1);
+
+    let hdr_trace = [0x52u8; 16];
+    let hdr_trace_hex = hex::encode(hdr_trace);
+    let mut buf = Vec::new();
+    make_request(
+        "demo-ota-api",
+        vec![Span {
+            trace_id: hdr_trace.to_vec(),
+            span_id: vec![0x63; 8],
+            name: "GET /baggage".to_string(),
+            start_time_unix_nano: now_ns,
+            end_time_unix_nano: now_ns + 5_000_000,
+            ..Default::default()
+        }],
+    )
+    .encode(&mut buf)
+    .unwrap();
+    let hdr_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/traces")
+                .header(header::CONTENT_TYPE, "application/x-protobuf")
+                .header(ASSERTION_HEADER, &ingest_jwt)
+                .header("baggage", "other=1,sp.session.id=sess-http-hdr;ttl=30")
+                .body(Body::from(buf))
+                .unwrap(),
+        )
+        .await
+        .expect("post with baggage");
+    assert_eq!(hdr_resp.status(), StatusCode::OK);
+    let stored_hdr = stored_rows_for_trace(&state, &ws_id, &hdr_trace_hex).await;
+    assert_eq!(stored_hdr.len(), 1);
+    assert_eq!(stored_hdr[0].1, "sess-http-hdr");
+    assert_eq!(pg_count(&state, &schema, DIRTY_COUNT_SQL).await, 2);
+
+    let orphan_trace = [0x53u8; 16];
+    let orphan_trace_hex = hex::encode(orphan_trace);
+    assert_eq!(
+        post_otlp(
+            &router,
+            &ingest_jwt,
+            make_request(
+                "demo-ota-api",
+                vec![Span {
+                    trace_id: orphan_trace.to_vec(),
+                    span_id: vec![0x64; 8],
+                    name: "GET /orphan".to_string(),
+                    start_time_unix_nano: now_ns,
+                    end_time_unix_nano: now_ns + 5_000_000,
+                    ..Default::default()
+                }],
+            ),
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert!(stored_rows_for_trace(&state, &ws_id, &orphan_trace_hex)
+        .await
+        .is_empty());
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    let stored_orphan = loop {
+        let rows = stored_rows_for_trace(&state, &ws_id, &orphan_trace_hex).await;
+        if !rows.is_empty() || tokio::time::Instant::now() >= deadline {
+            break rows;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    assert_eq!(stored_orphan.len(), 1);
+    assert_eq!(stored_orphan[0].1, "");
+    assert_eq!(stored_orphan[0].2, None);
 }
 
 #[tokio::test]

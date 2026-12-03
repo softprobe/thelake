@@ -185,6 +185,7 @@ async fn unassigned_and_assigned_sessions_preserve_parquet_row_group_locality_an
 
     pipeline.add_spans(wave1, 0).await.expect("ingest wave 1");
     pipeline.add_spans(wave2, 0).await.expect("ingest wave 2");
+    pipeline.force_flush_spans().await.expect("flush spans");
 
     let conn =
         softprobe_runtime::storage::ducklake::open_attached_from_config(&config.ducklake, Some(0));
