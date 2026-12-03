@@ -10,21 +10,20 @@ and the explorer **Web replay** tab plays them next to the conversation.
 softprobe-code SPA
   -> @softprobe/web-record
   -> POST {baseUrl}/v1/traces
-  -> thelake-collector
-  -> thelake DuckLake
+  -> thelake (in-process correlation + DuckLake)
   -> GET /v1/sessions/{session_id}/recording?from=&to=
-  -> sp-llm explorer WebReplayPane
+  -> explorer WebReplayPane
 ```
 
 OpenCode chat `ses_*` identifiers or browser journey identifiers map to `session.id` and `sp.session.id` on recording and browser HTTP spans. `@softprobe/web-record` uses the official OpenTelemetry browser SDK internally. It propagates W3C `traceparent` to all same-origin and configured `apiOrigins` requests regardless of `httpBodyCapture.routes`, and injects W3C `baggage` with `sp.session.id` on same-origin `fetch` and `XMLHttpRequest` calls. Recording spans stay excluded from LLM session list and detail aggregates, conversation traces, `POST /v1/traces/search`, and default Tempo `/api/search` queries. Call `GET /v1/sessions/{session_id}/recording` for DOM replay.
 
-Before OTLP spans reach **thelake**, `thelake-collector` handles external session correlation on `POST /v1/traces`:
+Inside the workspace ingest buffer, **thelake** handles session correlation on `POST /v1/traces` and OTLP/gRPC before Arrow and Parquet encoding:
 
-1. Explicit `session.id`, `sp.session.id`, or `gen_ai.conversation.id` attributes stamp `sp.session.id` and register `(workspace_id, agent_id, trace_id)` in a bounded in-memory table with a 10-minute TTL.
-2. W3C `baggage` in `http.request.header.baggage` or `http.request.headers` stamps `sp.session.id` directly when browser OTLP uploads fail.
-3. Unresolved backend spans wait up to 2 seconds in `thelake-collector` for a matching sibling span, then pass through unmodified if no session arrives.
+1. Explicit `session.id`, `sp.session.id`, or other supported session attributes stamp `sp.session.id` and register `trace_id` in a bounded 10-minute workspace table.
+2. W3C `baggage` in `http.request.header.baggage`, `http.request.headers`, `http.request` events, or request headers stamps `sp.session.id` directly when browser OTLP uploads arrive separately or fail.
+3. Unresolved non-recording backend spans wait up to 2 seconds for a sibling span sharing the same `trace_id`, then commit with `traces.session_id = ''` if no session arrives.
 
-**thelake** itself stays stateless on ingest and read. When a non-recording span arrives without a session attribute, **thelake** writes `traces.session_id = ''` directly to DuckLake and returns `null` for `session_id` on JSON trace reads while omitting `sp.session.id` in Tempo responses. OTLP fact tables sort by `'session_id, timestamp, trace_id'` so assigned sessions remain in contiguous Parquet row groups while unassigned rows preserve tight `timestamp` zone maps.
+When a non-recording span finishes without a resolved session, **thelake** writes `traces.session_id = ''` to DuckLake and returns `null` for `session_id` on JSON trace reads while omitting `sp.session.id` in Tempo responses. OTLP fact tables sort by `'session_id, timestamp, trace_id'` so assigned sessions remain in contiguous Parquet row groups while unassigned rows preserve tight `timestamp` zone maps.
 
 The package embeds the official OpenTelemetry browser SDK, Fetch/XHR
 instrumentation, and OTLP exporter. `RecordSdk.init()` configures those official

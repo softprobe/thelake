@@ -69,9 +69,10 @@ operational telemetry.
 - Customer OTLP metrics ingest, `metric_*` product tables as a live path,
   Prometheus HTTP API, or PromQL.
 - A second durable table format.
-- Maintaining a staged Parquet tier or application WAL. Optional soft coalesce
-  (`ingest.flush_interval_seconds` > 0; default 0 = flush-through) is allowed;
-  it is not a durable buffer.
+- Optional in-process bounded session correlation (`CoalesceBuf`, 2-second hold
+  window and 10-minute resolved `trace_id` cache) and optional soft coalesce
+  (`ingest.flush_interval_seconds` > 0; default 0 = flush-through for ready spans)
+  are allowed; neither is a durable buffer or a rewrite of committed Parquet files.
 - Hiding failed commits behind an application retry/fallback path.
 - Accepting arbitrary workspace identifiers in already workspace-bound
   operational APIs.

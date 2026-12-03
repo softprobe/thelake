@@ -43,17 +43,21 @@ every environment:
 ```text
 OTLP HTTP/gRPC
   -> workspace-bound runtime
+  -> W3C baggage extraction + bounded 2s trace session correlation
   -> Arrow + temporary Parquet
   -> DuckLake transaction
   -> PostgreSQL DuckLake catalog
   -> inlined rows or Parquet under data_path
 ```
 
-Ingest defaults to flush-through (`ingest.flush_interval_seconds: 0`): one OTLP
-request becomes one DuckLake commit. Set `flush_interval_seconds` > 0 for
-optional soft coalesce: OTLP acks as soon as rows are buffered; a background
-timer flushes to DuckLake. Acknowledged but unflushed rows live only in
-memory until commit (and may be lost on crash or post-ack write failure).
+Ingest defaults to flush-through for ready spans (`ingest.flush_interval_seconds: 0`):
+resolved spans, recording spans, and orphan spans commit to DuckLake. Non-recording
+spans arriving without a session attribute or W3C `baggage` wait up to 2 seconds in
+the workspace trace buffer to inherit `sp.session.id` from a sibling span sharing the
+same `trace_id` before Arrow and Parquet encoding. Set `flush_interval_seconds` > 0
+for optional soft coalesce: OTLP acks as soon as rows are buffered; a background timer
+flushes to DuckLake. Acknowledged but unflushed rows live only in memory until commit
+(and may be lost on crash or post-ack write failure).
 
 Customer product signals are traces and logs. Optional process self-monitoring
 can export OTLP metrics to an external collector; it does not add customer
@@ -99,7 +103,7 @@ GitHub Actions (Make-only; cache under `~/.cache/thelake` via
   `check-fmt` / `lint` / `test`, plus separate DuckLake E2E and Explorer UI
   jobs. Local pre-merge gate remains `make setup && make ci` (warm SLO ≤ 18m).
 - `.github/workflows/staging.yml` — after `CI` succeeds for a push to `main`,
-  publishes both Docker images with a `staging-<commit SHA>` tag and calls the
+  publishes the `softprobe/thelake` Docker image with a `staging-<commit SHA>` tag and calls the
   `deployment-k8s` GitOps repo to update the image pins, deploy staging, and
   dispatch and wait for the existing full Blackbox staging E2E in
   `softprobe/dev`.
@@ -221,13 +225,12 @@ Images push to public Docker Hub **`softprobe/thelake:<tag>`** (and `:latest`
 for non-prerelease). Auth: Actions secret `DOCKER_HUB_PASSWORD` (username
 `softprobe`).
 
-Staging path: successful `main` CI → `.github/workflows/staging.yml` → Docker
-Hub tags `staging-<commit SHA>` for both `softprobe/thelake` and
-`softprobe/thelake-collector` → GitOps update in `deployment-k8s`, rollout,
-then a workflow dispatch of the existing Blackbox staging E2E in
-`softprobe/dev`. The TheLake workflow waits for that exact run to finish. The
-Blackbox test suite remains in `products/blackbox/e2e`; TheLake does not keep a
-separate staging E2E. The workflow uses its existing `GH_PAT` secret to
+Staging path: successful `main` CI -> `.github/workflows/staging.yml` -> Docker
+Hub tag `staging-<commit SHA>` for `softprobe/thelake` -> GitOps update in
+`deployment-k8s`, rollout, then a workflow dispatch of the existing Blackbox
+staging E2E in `softprobe/dev`. The TheLake workflow waits for that exact run to
+finish. The Blackbox test suite remains in `products/blackbox/e2e`; TheLake does
+not keep a separate staging E2E. The workflow uses its existing `GH_PAT` secret to
 dispatch the private `softprobe/dev` workflow. This path does not move `latest`
 or require a manual image-pin change.
 

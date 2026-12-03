@@ -65,7 +65,7 @@ jobs:
           username: softprobe
           password: ${{ secrets.DOCKER_HUB_PASSWORD }}
 
-      - name: Promote verified GHCR CI images to Docker Hub
+      - name: Promote verified GHCR CI image to Docker Hub
         env:
           SOURCE_SHA: ${{ steps.image.outputs.source_sha }}
           IMAGE_TAG: ${{ steps.image.outputs.image_tag }}
@@ -73,15 +73,11 @@ jobs:
         run: |
           set -euo pipefail
           thelake_src="ghcr.io/${REPO}:sha-${SOURCE_SHA}"
-          collector_src="ghcr.io/${REPO}-collector:sha-${SOURCE_SHA}"
-          for src in "${thelake_src}" "${collector_src}"; do
-            if ! docker buildx imagetools inspect "${src}" >/dev/null 2>&1; then
-              echo "::error::Missing verified CI image ${src}. Run CI on main first."
-              exit 1
-            fi
-          done
+          if ! docker buildx imagetools inspect "${thelake_src}" >/dev/null 2>&1; then
+            echo "::error::Missing verified CI image ${thelake_src}. Run CI on main first."
+            exit 1
+          fi
           docker buildx imagetools create --tag "softprobe/thelake:${IMAGE_TAG}" "${thelake_src}"
-          docker buildx imagetools create --tag "softprobe/thelake-collector:${IMAGE_TAG}" "${collector_src}"
 
   deploy:
     name: Deploy to staging
@@ -120,25 +116,24 @@ jobs:
           path: thelake
           fetch-depth: 0
 
-      - name: Confirm both Docker Hub tags exist
+      - name: Confirm Docker Hub tag exists
         run: |
           set -euo pipefail
-          for image in softprobe/thelake softprobe/thelake-collector; do
-            url="https://hub.docker.com/v2/repositories/${image}/tags/${IMAGE_TAG}"
-            found=0
-            for attempt in $(seq 1 30); do
-              if curl -fsS --max-time 10 "${url}" >/dev/null 2>&1; then
-                found=1
-                break
-              fi
-              echo "Waiting for ${image}:${IMAGE_TAG} on Docker Hub (${attempt}/30)."
-              sleep 5
-            done
-            if [[ "${found}" != 1 ]]; then
-              echo "::error::Docker Hub does not have ${image}:${IMAGE_TAG}"
-              exit 1
+          image="softprobe/thelake"
+          url="https://hub.docker.com/v2/repositories/${image}/tags/${IMAGE_TAG}"
+          found=0
+          for attempt in $(seq 1 30); do
+            if curl -fsS --max-time 10 "${url}" >/dev/null 2>&1; then
+              found=1
+              break
             fi
+            echo "Waiting for ${image}:${IMAGE_TAG} on Docker Hub (${attempt}/30)."
+            sleep 5
           done
+          if [[ "${found}" != 1 ]]; then
+            echo "::error::Docker Hub does not have ${image}:${IMAGE_TAG}"
+            exit 1
+          fi
 
       - name: Skip an older image source
         id: freshness
@@ -148,9 +143,8 @@ jobs:
           set -euo pipefail
           manifest="deployment-k8s/gcp/staging/explorer/thelake.yaml"
           app_tag=$(sed -nE 's/^[[:space:]]*image:[[:space:]]*softprobe\/thelake:([^[:space:]#]+).*$/\1/p' "$manifest")
-          collector_tag=$(sed -nE 's/^[[:space:]]*image:[[:space:]]*softprobe\/thelake-collector:([^[:space:]#]+).*$/\1/p' "$manifest")
-          if [[ -z "${app_tag}" || "${app_tag}" != "${collector_tag}" ]]; then
-            echo "::error::TheLake staging image pins are missing or do not match"
+          if [[ -z "${app_tag}" ]]; then
+            echo "::error::TheLake staging image pin is missing"
             exit 1
           fi
 
@@ -217,14 +211,12 @@ jobs:
           kubectl -n staging delete deployment/thelake-collector service/thelake-collector --ignore-not-found
           kubectl -n staging rollout status deployment/thelake --timeout=5m
 
-      - name: Confirm the deployed image tags
+      - name: Confirm the deployed image tag
         if: steps.freshness.outputs.deployed == 'true'
         run: |
           set -euo pipefail
           app_image=$(kubectl -n staging get deployment/thelake -o jsonpath='{.spec.template.spec.containers[?(@.name=="thelake")].image}')
-          collector_image=$(kubectl -n staging get deployment/thelake -o jsonpath='{.spec.template.spec.containers[?(@.name=="thelake-collector")].image}')
           test "${app_image}" = "softprobe/thelake:${IMAGE_TAG}"
-          test "${collector_image}" = "softprobe/thelake-collector:${IMAGE_TAG}"
 
       - name: Commit the GitOps image pins after successful rollout
         if: steps.freshness.outputs.deployed == 'true'

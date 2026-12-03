@@ -4,6 +4,7 @@
 //! worker (`flush_interval_seconds` / eager depth). Enqueue never writes the lake.
 
 mod coalesce;
+pub mod correlation;
 pub mod post_commit;
 
 pub use post_commit::{CommitWrite, PostCommitHooks, SpanCommitHook};
@@ -140,7 +141,7 @@ impl IngestEngine {
             let writer = writer.clone();
             let resolver = resolver.clone();
             let tenant = workspace_id.clone();
-            CoalesceBuf::with_limits(
+            CoalesceBuf::with_limits_and_processor(
                 flush_interval_seconds,
                 max_pending,
                 eager_pending,
@@ -174,6 +175,7 @@ impl IngestEngine {
                         r
                     })
                 }),
+                Some(Box::new(correlation::TraceCorrelator::for_workspace())),
             )
         };
         Self {
@@ -191,9 +193,9 @@ impl IngestEngine {
         }
         self.bind_spans_to_workspace(&mut items);
         self.spans.enqueue(items, request_size).await?;
-        // Interval 0: callers expect drain before return (HTTP 200 ⇒ readable).
+        // Use flush_ready (not force_flush) so flush_interval_seconds == 0 does not bypass correlation hold windows.
         if self.flush_interval_seconds == 0 {
-            self.spans.force_flush().await?;
+            self.spans.flush_ready().await?;
         }
         Ok(())
     }

@@ -510,6 +510,10 @@ fn canonicalize_multi_standard_llm_attributes(
         TOTAL_TOKENS_PRECEDENCE, USER_ID_PRECEDENCE,
     };
 
+    let is_recording = first_non_empty(attrs, &[sp::OBSERVATION_TYPE])
+        .or_else(|| first_non_empty(resource_attributes, &[sp::OBSERVATION_TYPE]))
+        == Some("recording");
+
     let resolved_obs_type = match first_non_empty(attrs, &[sp::OBSERVATION_TYPE]) {
         Some(existing) => Some(existing.to_owned()),
         None => derive_canonical_observation_type(span_name, attrs).map(|derived| {
@@ -518,7 +522,19 @@ fn canonicalize_multi_standard_llm_attributes(
         }),
     };
 
-    let session_id = first_non_empty(attrs, SESSION_ID_PRECEDENCE).map(str::to_owned);
+    let session_id = if is_recording {
+        first_non_empty(
+            attrs,
+            &[
+                sp::SESSION_ID,
+                sp::SESSION_ID_UNDERSCORE,
+                crate::models::attr_keys::otel::SESSION_ID,
+            ],
+        )
+        .map(str::to_owned)
+    } else {
+        first_non_empty(attrs, SESSION_ID_PRECEDENCE).map(str::to_owned)
+    };
     if let Some(ref sid) = session_id {
         if first_non_empty(attrs, &[sp::SESSION_ID]).is_none() {
             attrs.insert(sp::SESSION_ID.to_string(), sid.clone());
@@ -596,10 +612,187 @@ fn strip_invalid_session_aliases(attrs: &mut std::collections::HashMap<String, S
     }
 }
 
-/// Spans without a valid explicit session ID keep `session_id = ""` and persist directly
-/// without any cross-span or in-memory correlation.
+pub fn stamp_span_session(span: &mut Span, sid: &str) {
+    use crate::models::attr_keys::{otel, sp};
+    if sid.is_empty() {
+        return;
+    }
+    span.session_id = sid.to_string();
+    span.attributes
+        .insert(sp::SESSION_ID.to_string(), sid.to_string());
+    let otel_missing = span
+        .attributes
+        .get(otel::SESSION_ID)
+        .is_none_or(|v| v.trim().is_empty());
+    if otel_missing {
+        span.attributes
+            .insert(otel::SESSION_ID.to_string(), sid.to_string());
+    }
+}
+
+fn percent_decode_strict(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn parse_baggage_header_pair(header: &str) -> (Option<String>, Option<String>) {
+    let mut fallback: Option<String> = None;
+    for member in header.split(',') {
+        let kv_part = member.split(';').next().unwrap_or("");
+        let Some((raw_k, raw_v)) = kv_part.split_once('=') else {
+            continue;
+        };
+        let key = raw_k.trim();
+        if key != "sp.session.id" && key != "session.id" {
+            continue;
+        }
+        let Some(decoded) = percent_decode_strict(raw_v.trim()) else {
+            continue;
+        };
+        if !is_valid_session_id(&decoded) {
+            continue;
+        }
+        let sid = decoded.trim().to_string();
+        if key == "sp.session.id" {
+            return (Some(sid), fallback);
+        }
+        if fallback.is_none() {
+            fallback = Some(sid);
+        }
+    }
+    (None, fallback)
+}
+
+pub fn extract_baggage_from_headers<'a, I>(headers: I) -> Option<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut fallback: Option<String> = None;
+    for header in headers {
+        let (preferred, candidate_fallback) = parse_baggage_header_pair(header);
+        if preferred.is_some() {
+            return preferred;
+        }
+        if fallback.is_none() {
+            fallback = candidate_fallback;
+        }
+    }
+    fallback
+}
+
+fn extract_baggage_from_raw_value(raw: &str) -> (Option<String>, Option<String>) {
+    let stripped = crate::models::strip_nested_json_prefix(raw).unwrap_or(raw);
+    if stripped.trim_start().starts_with('[') {
+        if let Ok(items) = serde_json::from_str::<Vec<String>>(stripped) {
+            let mut fallback: Option<String> = None;
+            for item in items {
+                let (preferred, candidate_fallback) = parse_baggage_header_pair(&item);
+                if preferred.is_some() {
+                    return (preferred, fallback);
+                }
+                if fallback.is_none() {
+                    fallback = candidate_fallback;
+                }
+            }
+            return (None, fallback);
+        }
+    }
+    parse_baggage_header_pair(stripped)
+}
+
+fn extract_baggage_from_map(attrs: &HashMap<String, String>) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    for key in ["http.request.header.baggage", "http.request.header.Baggage"] {
+        if let Some(raw) = attrs.get(key) {
+            let (preferred, candidate_fallback) = extract_baggage_from_raw_value(raw);
+            if preferred.is_some() {
+                return preferred;
+            }
+            if fallback.is_none() {
+                fallback = candidate_fallback;
+            }
+        }
+    }
+    if let Some(raw_headers) = attrs.get("http.request.headers") {
+        let stripped = crate::models::strip_nested_json_prefix(raw_headers).unwrap_or(raw_headers);
+        if let Ok(obj) = serde_json::from_str::<HashMap<String, serde_json::Value>>(stripped) {
+            for (k, v) in obj {
+                if !k.eq_ignore_ascii_case("baggage") {
+                    continue;
+                }
+                match v {
+                    serde_json::Value::String(s) => {
+                        let (preferred, candidate_fallback) = parse_baggage_header_pair(&s);
+                        if preferred.is_some() {
+                            return preferred;
+                        }
+                        if fallback.is_none() {
+                            fallback = candidate_fallback;
+                        }
+                    }
+                    serde_json::Value::Array(items) => {
+                        for item in items.into_iter().filter_map(|v| match v {
+                            serde_json::Value::String(s) => Some(s),
+                            _ => None,
+                        }) {
+                            let (preferred, candidate_fallback) = parse_baggage_header_pair(&item);
+                            if preferred.is_some() {
+                                return preferred;
+                            }
+                            if fallback.is_none() {
+                                fallback = candidate_fallback;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    fallback
+}
+
+fn extract_baggage_from_span(span: &Span) -> Option<String> {
+    if let Some(sid) = extract_baggage_from_map(&span.attributes) {
+        return Some(sid);
+    }
+    for event in &span.events {
+        if event.name == "http.request" {
+            if let Some(sid) = extract_baggage_from_map(&event.attributes) {
+                return Some(sid);
+            }
+        }
+    }
+    None
+}
+
 pub fn validate_and_normalize_ingest_batch(spans: &mut [Span]) -> Result<(), SpanValidationError> {
+    validate_and_normalize_ingest_batch_with_baggage(spans, &[])
+}
+
+pub fn validate_and_normalize_ingest_batch_with_baggage(
+    spans: &mut [Span],
+    request_baggage: &[String],
+) -> Result<(), SpanValidationError> {
     use crate::models::attr_keys::{sp, SESSION_ID_PRECEDENCE};
+
+    let header_baggage = extract_baggage_from_headers(request_baggage.iter().map(String::as_str));
 
     for span in spans.iter() {
         if !is_recording_span(span) {
@@ -643,9 +836,12 @@ pub fn validate_and_normalize_ingest_batch(spans: &mut [Span]) -> Result<(), Spa
         strip_invalid_session_aliases(&mut span.attributes);
         strip_invalid_session_aliases(&mut span.resource_attributes);
 
+        let resolved = resolved
+            .or_else(|| extract_baggage_from_span(span))
+            .or_else(|| header_baggage.clone());
+
         if let Some(sid) = resolved {
-            span.session_id = sid.clone();
-            span.attributes.insert(sp::SESSION_ID.to_string(), sid);
+            stamp_span_session(span, &sid);
         } else {
             span.session_id.clear();
             span.attributes.remove(sp::SESSION_ID);
@@ -1684,10 +1880,14 @@ mod tests {
     }
 
     #[test]
-    fn stateless_ingest_batch_validates_ascii_sessions_and_never_correlates_siblings() {
-        use super::{is_valid_session_id, validate_and_normalize_ingest_batch};
+    fn ingest_batch_normalizes_sessions_extracts_baggage_and_guards_recording() {
+        use super::{
+            is_valid_session_id, validate_and_normalize_ingest_batch,
+            validate_and_normalize_ingest_batch_with_baggage,
+        };
+        use chrono::Utc;
 
-        assert!(is_valid_session_id("sess-123_ABC:ok"));
+        assert!(is_valid_session_id("sess-123_ABC:ok+plus"));
         assert!(is_valid_session_id("  trimmed-ok  "));
         assert!(!is_valid_session_id(""));
         assert!(!is_valid_session_id("   "));
@@ -1696,48 +1896,96 @@ mod tests {
         assert!(!is_valid_session_id("non-ascii-é"));
         assert!(!is_valid_session_id(&"x".repeat(129)));
 
-        let mut browser = base_span();
-        browser.trace_id = "1111".to_string();
-        browser.span_id = "01".to_string();
-        browser
-            .attributes
-            .insert("session.id".to_string(), "sess-browser".to_string());
-
-        let mut sibling_without_session = base_span();
-        sibling_without_session.session_id.clear();
-        sibling_without_session.trace_id = "1111".to_string();
-        sibling_without_session.span_id = "02".to_string();
-        sibling_without_session.attributes.insert(
+        let mut slice_baggage_span = base_span();
+        slice_baggage_span.session_id.clear();
+        slice_baggage_span.trace_id = "1111".to_string();
+        slice_baggage_span.span_id = "02".to_string();
+        slice_baggage_span.attributes.insert(
             "http.request.header.baggage".to_string(),
-            "sp.session.id=sess-browser".to_string(),
+            r#"sp.json:["other=1","sp.session.id=sess%3Aslice+ok;ttl=30,session.id=fallback"]"#
+                .to_string(),
         );
 
-        let mut invalid_attr_span = base_span();
-        invalid_attr_span.trace_id = "2222".to_string();
-        invalid_attr_span.span_id = "03".to_string();
-        invalid_attr_span
+        let mut headers_baggage_span = base_span();
+        headers_baggage_span.session_id.clear();
+        headers_baggage_span.trace_id = "1111".to_string();
+        headers_baggage_span.span_id = "03".to_string();
+        headers_baggage_span.attributes.insert(
+            "http.request.headers".to_string(),
+            r#"sp.json:{"Baggage":["foo=bar","session.id=sess-from-json;p=1"]}"#.to_string(),
+        );
+
+        let mut event_baggage_span = base_span();
+        event_baggage_span.session_id.clear();
+        event_baggage_span.trace_id = "1111".to_string();
+        event_baggage_span.span_id = "04".to_string();
+        event_baggage_span.events.push(SpanEvent {
+            name: "http.request".to_string(),
+            timestamp: Utc::now(),
+            attributes: HashMap::from([(
+                "http.request.header.Baggage".to_string(),
+                "sp.session.id=sess-from-event".to_string(),
+            )]),
+        });
+
+        let mut invalid_attr_with_sibling_none = base_span();
+        invalid_attr_with_sibling_none.trace_id = "2222".to_string();
+        invalid_attr_with_sibling_none.span_id = "05".to_string();
+        invalid_attr_with_sibling_none
             .attributes
             .insert("sp.session.id".to_string(), "bad session id".to_string());
 
-        let mut batch = vec![browser, sibling_without_session, invalid_attr_span];
+        let mut batch = vec![
+            slice_baggage_span,
+            headers_baggage_span,
+            event_baggage_span,
+            invalid_attr_with_sibling_none,
+        ];
         validate_and_normalize_ingest_batch(&mut batch).expect("ordinary batch succeeds");
 
-        assert_eq!(batch[0].session_id, "sess-browser");
+        assert_eq!(batch[0].session_id, "sess:slice+ok");
         assert_eq!(
             batch[0].attributes.get("sp.session.id").map(String::as_str),
-            Some("sess-browser")
+            Some("sess:slice+ok")
         );
-        assert_eq!(batch[1].session_id, "");
-        assert!(!batch[1].attributes.contains_key("sp.session.id"));
-        assert_eq!(batch[2].session_id, "");
-        assert!(!batch[2].attributes.contains_key("sp.session.id"));
+        assert_eq!(
+            batch[0].attributes.get("session.id").map(String::as_str),
+            Some("sess:slice+ok")
+        );
+        assert_eq!(batch[1].session_id, "sess-from-json");
+        assert_eq!(batch[2].session_id, "sess-from-event");
+        assert_eq!(batch[3].session_id, "");
+        assert!(!batch[3].attributes.contains_key("sp.session.id"));
+
+        let mut req_fallback = base_span();
+        req_fallback.session_id.clear();
+        let headers = vec![
+            "other=1,session.id=sess-hdr-fallback".to_string(),
+            "sp.session.id=sess-hdr-primary".to_string(),
+        ];
+        validate_and_normalize_ingest_batch_with_baggage(
+            std::slice::from_mut(&mut req_fallback),
+            &headers,
+        )
+        .expect("header baggage");
+        assert_eq!(req_fallback.session_id, "sess-hdr-primary");
 
         let mut bad_recording = base_span();
         bad_recording.session_id.clear();
         bad_recording
             .attributes
             .insert("sp.observation.type".to_string(), "recording".to_string());
-        assert!(validate_and_normalize_ingest_batch(&mut [bad_recording]).is_err());
+        bad_recording
+            .attributes
+            .insert("gen_ai.conversation.id".to_string(), "conv-123".to_string());
+        bad_recording.attributes.insert(
+            "http.request.header.baggage".to_string(),
+            "sp.session.id=sess-from-baggage".to_string(),
+        );
+        assert!(
+            validate_and_normalize_ingest_batch_with_baggage(&mut [bad_recording], &headers)
+                .is_err()
+        );
 
         let mut good_recording = base_span();
         good_recording.session_id.clear();

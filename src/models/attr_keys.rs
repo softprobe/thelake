@@ -86,6 +86,7 @@ pub mod resource {
 /// OTel end-user identity.
 pub mod enduser {
     pub const ID: &str = "enduser.id";
+    pub const SESSION_ID: &str = "enduser.session.id";
 }
 
 /// Ordered attribute fallback keys for canonical `session_id` resolution.
@@ -97,6 +98,7 @@ pub const SESSION_ID_PRECEDENCE: &[&str] = &[
     vercel_ai::SESSION_ID,
     vercel_ai::CONVERSATION_ID,
     traceloop::SESSION_ID,
+    enduser::SESSION_ID,
 ];
 
 /// Ordered attribute fallback keys for canonical `user_id` resolution.
