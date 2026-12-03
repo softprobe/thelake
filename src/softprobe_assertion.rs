@@ -8,7 +8,7 @@ use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 
 pub const ASSERTION_HEADER: &str = "x-softprobe-assertion";
 pub const DEFAULT_ISS: &str = "softprobe-edge";
@@ -110,15 +110,7 @@ pub enum IngestionKeyResolveError {
     Upstream(String),
 }
 
-static INGESTION_KEY_CACHE: std::sync::OnceLock<
-    dashmap::DashMap<[u8; 32], (SoftprobeAssertionClaims, std::time::Instant)>,
-> = std::sync::OnceLock::new();
 static INGESTION_KEY_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-
-fn ingestion_key_cache(
-) -> &'static dashmap::DashMap<[u8; 32], (SoftprobeAssertionClaims, std::time::Instant)> {
-    INGESTION_KEY_CACHE.get_or_init(dashmap::DashMap::new)
-}
 
 fn ingestion_key_http_client() -> &'static reqwest::Client {
     INGESTION_KEY_HTTP_CLIENT.get_or_init(|| {
@@ -140,15 +132,7 @@ pub async fn resolve_ingestion_key(
     let resolve_url = ingestion_key_resolve_url().ok_or(IngestionKeyResolveError::Unconfigured)?;
     let secret = assertion_hmac_secret().ok_or(IngestionKeyResolveError::Unconfigured)?;
 
-    let cache_key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-    let now_instant = std::time::Instant::now();
     let now_sec = chrono::Utc::now().timestamp();
-    if let Some(entry) = ingestion_key_cache().get(&cache_key) {
-        if now_instant < entry.1 && entry.0.exp.is_none_or(|exp| exp >= now_sec) {
-            return Ok(entry.0.clone());
-        }
-    }
-
     let service_jwt = mint_resolve_ingestion_key_assertion(&secret, now_sec)
         .map_err(|e| IngestionKeyResolveError::Upstream(e.to_string()))?;
 
@@ -182,18 +166,6 @@ pub async fn resolve_ingestion_key(
 
     let claims = verify_softprobe_assertion(&payload.assertion, &secret, now_sec)
         .map_err(|_| IngestionKeyResolveError::Unauthorized)?;
-
-    let mut ttl = std::time::Duration::from_secs(60);
-    if let Some(exp) = claims.exp {
-        let remaining = exp.saturating_sub(now_sec);
-        if remaining <= 0 {
-            return Ok(claims);
-        }
-        ttl = ttl.min(std::time::Duration::from_secs(remaining as u64));
-    }
-    if !ttl.is_zero() {
-        ingestion_key_cache().insert(cache_key, (claims.clone(), std::time::Instant::now() + ttl));
-    }
 
     Ok(claims)
 }
