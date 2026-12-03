@@ -807,7 +807,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn middleware_resolves_spk_via_explorer_with_cache_and_enforces_ingest_routes() {
+    async fn middleware_resolves_spk_via_explorer_without_cache_and_enforces_ingest_routes() {
         let _env_lock = crate::softprobe_assertion::AUTH_ENV_TEST_LOCK.lock().await;
         let _env = configure_auth_environment();
 
@@ -821,7 +821,7 @@ mod tests {
             Some(&["ingest"]),
         );
 
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
+        let valid_mock = wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path(
                 "/api/internal/ingestion-key/resolve",
             ))
@@ -833,8 +833,8 @@ mod tests {
                 wiremock::ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({ "assertion": resolved_jwt })),
             )
-            .expect(1)
-            .mount(&server)
+            .expect(2)
+            .mount_as_scoped(&server)
             .await;
 
         wiremock::Mock::given(wiremock::matchers::method("POST"))
@@ -867,22 +867,6 @@ mod tests {
         assert_eq!(resp1.status(), StatusCode::NO_CONTENT);
         assert_eq!(resp1.headers()["x-test-agent-id"], "agent-resolved");
 
-        // Second POST /v1/traces hits the 60s TTL cache (wiremock expect(1) verifies no second HTTP call).
-        let resp2 = app
-            .clone()
-            .oneshot(
-                axum::http::Request::builder()
-                    .method(Method::POST)
-                    .uri("/v1/traces")
-                    .header("authorization", "Bearer spk_live_wiremock_valid")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp2.status(), StatusCode::NO_CONTENT);
-        assert_eq!(resp2.headers()["x-test-agent-id"], "agent-resolved");
-
         let resp_metrics = app
             .clone()
             .oneshot(
@@ -910,10 +894,10 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
 
-        // Non-ingest route with spk_ -> 403 FORBIDDEN.
+        // Non-ingest route with spk_ -> 403 FORBIDDEN before resolving against Explorer.
         assert_eq!(
             response_status(
-                app,
+                app.clone(),
                 Method::POST,
                 "/v1/sessions/search",
                 &[("authorization", "Bearer spk_live_wiremock_valid")],
@@ -921,6 +905,33 @@ mod tests {
             )
             .await,
             StatusCode::FORBIDDEN
+        );
+
+        drop(valid_mock);
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/api/internal/ingestion-key/resolve",
+            ))
+            .and(wiremock::matchers::header_exists("x-softprobe-assertion"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "ingestionKey": "spk_live_wiremock_valid"
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Once Explorer rotates/revokes spk_live_wiremock_valid (next call returns 401), ingest is rejected immediately.
+        assert_eq!(
+            response_status(
+                app,
+                Method::POST,
+                "/v1/traces",
+                &[("authorization", "Bearer spk_live_wiremock_valid")],
+                None,
+            )
+            .await,
+            StatusCode::UNAUTHORIZED
         );
     }
 }
