@@ -12,12 +12,12 @@
   <a href="https://thelake.softprobe.ai/">thelake.softprobe.ai</a>
 </p>
 
-> **End-to-end session tracing with full payloads on DuckDB.** thelake preserves
-> complete production AI and application sessions — every trace, span, prompt,
-> tool call, and HTTP body — as customer-controlled Parquet data assets in
-> DuckLake.
+> **A storage engine optimized for end-to-end session tracing with full payloads.**
+> thelake preserves complete production AI and application sessions, including
+> every trace, span, prompt, tool call, and HTTP body, as customer-controlled
+> Parquet data assets in DuckLake.
 
-Rust service for authenticated OTLP ingestion, workspace-scoped DuckLake
+Rust storage engine for authenticated OTLP ingestion, workspace-scoped DuckLake
 storage, DuckDB queries, and telemetry search. Softprobe builds hosted
 products on thelake; this repository is the open-source runtime.
 

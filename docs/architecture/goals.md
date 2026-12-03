@@ -4,12 +4,16 @@
 
 ## Product goal
 
-Preserve production AI traces and application recordings as durable,
-customer-controlled evidence that can be reused across investigation,
-evaluation, regression, governance, and continuous-improvement workflows.
-Keep the original business context directly queryable with SQL so engineers
-and AI agents can build those workflows on open data rather than short-lived
-operational telemetry.
+`thelake` is a **storage engine optimized for end-to-end session tracing with
+full payloads**. Its single most important goal is to capture and store complete
+production AI and application sessions, including every trace, span, prompt,
+tool call, and HTTP body, as durable, customer-controlled Parquet data in
+DuckLake.
+
+Keeping complete session payloads directly queryable with SQL lets engineers
+and AI agents reuse production recordings across investigation, evaluation,
+regression testing, governance, and continuous-improvement workflows rather than
+relying on sampled, short-lived operational telemetry.
 
 ## Current technical goals
 
