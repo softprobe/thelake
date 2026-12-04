@@ -665,15 +665,15 @@ columns:
             shared_schema.clone(),
             config.ducklake.data_inlining_row_limit,
         );
-        conn.query_row(
-            &format!(
-                "SELECT shared_scope_test_column FROM softprobe.{}.logs WHERE trace_id = ? LIMIT 1",
-                shared_schema
-            ),
-            [trace_id],
-            |row| row.get(0),
-        )
-        .expect("query promoted log column")
+        let now = Utc::now();
+        let from = (now - chrono::Duration::days(1)).format("%Y-%m-%d %H:%M:%S");
+        let to = (now + chrono::Duration::days(1)).format("%Y-%m-%d %H:%M:%S");
+        let sql = include_str!("sql/shared_scope_promoted_log_column.sql")
+            .replace("{{schema}}", &shared_schema)
+            .replace("{{from}}", &from.to_string())
+            .replace("{{to}}", &to.to_string());
+        conn.query_row(&sql, [trace_id], |row| row.get(0))
+            .expect("query promoted log column")
     };
 
     let (promoted_status_a, promoted_details_a) =
