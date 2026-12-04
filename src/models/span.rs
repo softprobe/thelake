@@ -8,6 +8,7 @@ pub const INSTRUMENTATION_SCOPE_ATTRIBUTE: &str = "__softprobe.instrumentation_s
 pub const LINKS_ATTRIBUTE: &str = "__softprobe.links";
 /// Namespace prefix reserved for internal carriers; client telemetry must not use it.
 pub const RESERVED_ATTRIBUTE_PREFIX: &str = "__softprobe.";
+pub const RESERVED_PROMOTED_ATTRIBUTE_PREFIX: &str = "__softprobe.promoted.";
 
 pub fn encode_instrumentation_scope(
     scope: &opentelemetry_proto::tonic::common::v1::InstrumentationScope,

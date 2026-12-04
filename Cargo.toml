@@ -47,7 +47,10 @@ serde_yaml = "0.9"
 
 # Same Arrow major as the duckdb crate (arrow 60). A second major compiles the whole stack twice.
 arrow = "60"
-parquet = { version = "60", features = ["zstd"] }
+parquet = { version = "60", features = ["zstd", "variant_experimental"] }
+parquet-variant = "60"
+parquet-variant-compute = "60"
+object_store = { version = "0.14", features = ["aws"] }
 
 # Compression
 zstd = "0.14"
