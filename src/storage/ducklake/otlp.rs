@@ -1,3 +1,4 @@
+use crate::models::span::RESERVED_PROMOTED_ATTRIBUTE_PREFIX;
 use crate::models::{Log, Span};
 use crate::promotion::{
     extract_telemetry_promoted_value, PromotionColumn, TelemetryColumnsManifest,
@@ -55,7 +56,10 @@ impl DuckLakeWriter {
             let mut promoted = Vec::new();
             for column in columns {
                 if let Some(value) = extract_telemetry_promoted_value(&row, column)? {
-                    promoted.push((column.name.clone(), value));
+                    promoted.push((
+                        format!("{RESERVED_PROMOTED_ATTRIBUTE_PREFIX}{}", column.name),
+                        value,
+                    ));
                 }
             }
             span.attributes.extend(promoted);
@@ -78,7 +82,10 @@ impl DuckLakeWriter {
             let mut promoted = Vec::new();
             for column in columns {
                 if let Some(value) = extract_telemetry_promoted_value(&row, column)? {
-                    promoted.push((column.name.clone(), value));
+                    promoted.push((
+                        format!("{RESERVED_PROMOTED_ATTRIBUTE_PREFIX}{}", column.name),
+                        value,
+                    ));
                 }
             }
             log.attributes.extend(promoted);
@@ -142,5 +149,79 @@ impl DuckLakeWriter {
             None,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::promotion::{PromotionDataType, PromotionSource};
+    use crate::session_summary::test_span::span_at;
+    use ::arrow::array::{Array, StringArray};
+    use std::collections::HashMap;
+
+    #[test]
+    fn promoted_columns_are_not_duplicated_in_attributes_json() {
+        let mut attrs = HashMap::new();
+        attrs.insert("sp.user.id".to_string(), "user-42".to_string());
+        attrs.insert("keep.me".to_string(), "yes".to_string());
+
+        let mut span = span_at("sess-1", 1_764_790_000);
+        span.attributes = attrs;
+        span.http_request_body = Some(r#"{"prompt":"hello world"}"#.to_string());
+
+        let columns = vec![
+            PromotionColumn {
+                name: "promoted_user".to_string(),
+                data_type: PromotionDataType::String,
+                nullable: true,
+                source: PromotionSource::Attribute {
+                    key: "sp.user.id".to_string(),
+                },
+            },
+            PromotionColumn {
+                name: "promoted_prompt".to_string(),
+                data_type: PromotionDataType::String,
+                nullable: true,
+                source: PromotionSource::HttpRequestBody {
+                    json_path: "$.prompt".to_string(),
+                },
+            },
+        ];
+
+        let mut spans = vec![span];
+        DuckLakeWriter::apply_span_promotions(&mut spans, &columns).unwrap();
+        let schema = Arc::new(TraceTable::schema_with_promoted_columns(&columns));
+        let batches = Span::to_record_batches_by_date(spans, schema.as_ref()).unwrap();
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+
+        let user_col = batch
+            .column_by_name("promoted_user")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(user_col.value(0), "user-42");
+
+        let prompt_col = batch
+            .column_by_name("promoted_prompt")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(prompt_col.value(0), "hello world");
+
+        let attrs_col = batch
+            .column_by_name("attributes")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let attrs_json: serde_json::Value = serde_json::from_str(attrs_col.value(0)).unwrap();
+        let obj = attrs_json.as_object().unwrap();
+        assert_eq!(obj.get("keep.me").and_then(|v| v.as_str()), Some("yes"));
+        assert!(!obj.contains_key("promoted_user"));
+        assert!(!obj.contains_key("promoted_prompt"));
     }
 }

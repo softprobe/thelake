@@ -201,6 +201,16 @@ pub const SEARCH_FIELDS: &[FieldSpec] = &[
         ops: STRING_OPS,
     },
     FieldSpec {
+        key: "agent.name",
+        sql: "agent_name",
+        value_type: "string",
+        entity: "trace",
+        filterable: true,
+        sortable: true,
+        projectable: true,
+        ops: STRING_OPS,
+    },
+    FieldSpec {
         key: "agent_id",
         sql: "agent_id",
         value_type: "string",
@@ -873,7 +883,7 @@ mod tests {
             filter: Some(TelemetryFilterExpr::And {
                 and: vec![
                     TelemetryFilterExpr::Predicate(TelemetryFilter {
-                        field: "agent_name".into(),
+                        field: "agent.name".into(),
                         op: "eq".into(),
                         value: Some(json!("checkout-web")),
                     }),

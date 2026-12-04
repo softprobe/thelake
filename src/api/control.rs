@@ -34,7 +34,7 @@ struct WorkspaceProvisionHttpRequest {
     storage_hints: Option<WorkspaceStorageHintsBody>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WorkspaceStorageHintsBody {
     ducklake_metadata_schema: Option<String>,
@@ -96,15 +96,23 @@ async fn v1_provision_scope(
 
     let workspaces = &state.workspaces;
 
-    let hints = body.storage_hints.ok_or_else(|| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": {"code": "invalid_request", "message": "storageHints is required"}})),
-        )
-    })?;
-    let metadata_schema = hints.ducklake_metadata_schema.clone().unwrap_or_default();
-    let data_path = hints.ducklake_data_path.clone().unwrap_or_default();
-    if metadata_schema.trim().is_empty() || data_path.trim().is_empty() {
+    let default_ducklake = &workspaces.config().ducklake;
+    let hints = body.storage_hints.unwrap_or_default();
+    let metadata_schema = hints
+        .ducklake_metadata_schema
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_ducklake.metadata_schema)
+        .to_string();
+    let data_path = hints
+        .ducklake_data_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_ducklake.data_path)
+        .to_string();
+    if metadata_schema.is_empty() || data_path.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(

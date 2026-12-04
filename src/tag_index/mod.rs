@@ -125,6 +125,13 @@ pub fn fold_tag_entries(batches: &[Vec<Span>]) -> Vec<TagEntry> {
         if !span.app_id.is_empty() {
             record_tag(&mut map, "service.name", ts_ns, TAG_SOURCE_SPAN_OR_RESOURCE);
         }
+        if span
+            .agent_name
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            record_tag(&mut map, "agent.name", ts_ns, TAG_SOURCE_SPAN_OR_RESOURCE);
+        }
         for event in &span.events {
             for key in event.attributes.keys() {
                 record_tag(&mut map, key, ts_ns, TAG_SOURCE_EVENT_OR_LINK);
@@ -382,6 +389,7 @@ mod tests {
     #[test]
     fn fold_tag_entries_extracts_attributes_resources_service_events_and_links() {
         let mut s1 = span_at("s1", 10);
+        s1.agent_name = Some("planner-agent".into());
         s1.attributes.insert("http.method".into(), "GET".into());
         s1.attributes.insert("".into(), "ignored".into());
         s1.attributes
@@ -425,6 +433,7 @@ mod tests {
             Some(10_000_000_000)
         );
         assert_eq!(map.get("service.name").copied(), Some(10_000_000_000));
+        assert_eq!(map.get("agent.name").copied(), Some(10_000_000_000));
         assert_eq!(map.get("exception.type").copied(), Some(10_000_000_000));
         assert_eq!(map.get("link.peer.service").copied(), Some(10_000_000_000));
         assert!(!map.contains_key(""));

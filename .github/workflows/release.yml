@@ -42,12 +42,6 @@ jobs:
           cache: npm
           cache-dependency-path: packages/thelake-explorer/package-lock.json
 
-      - name: Set up Go for thelake-collector
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.25"
-          cache-dependency-path: collector/go.sum
-
       - name: Publish versioned thelake Explorer package
         working-directory: packages/thelake-explorer
         env:
@@ -95,24 +89,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Promote verified GHCR images or fall back to source build
+      - name: Promote verified GHCR image or fall back to source build
         env:
           SOURCE_SHA: ${{ github.sha }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           thelake_src="ghcr.io/${REPO}:sha-${SOURCE_SHA}"
-          collector_src="ghcr.io/${REPO}-collector:sha-${SOURCE_SHA}"
-          if docker buildx imagetools inspect "${thelake_src}" >/dev/null 2>&1 && \
-             docker buildx imagetools inspect "${collector_src}" >/dev/null 2>&1; then
+          if docker buildx imagetools inspect "${thelake_src}" >/dev/null 2>&1; then
             thelake_tags=(--tag "softprobe/thelake:${IMAGE_TAG}")
-            collector_tags=(--tag "softprobe/thelake-collector:${IMAGE_TAG}")
             if [[ "${{ github.event.release.prerelease }}" != "true" ]]; then
               thelake_tags+=(--tag "softprobe/thelake:latest")
-              collector_tags+=(--tag "softprobe/thelake-collector:latest")
             fi
             docker buildx imagetools create "${thelake_tags[@]}" "${thelake_src}"
-            docker buildx imagetools create "${collector_tags[@]}" "${collector_src}"
             exit 0
           fi
 

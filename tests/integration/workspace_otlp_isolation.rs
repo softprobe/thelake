@@ -268,17 +268,16 @@ async fn grpc_otlp_and_http_export_share_bearer_resolved_tenant_ducklake_scope()
     let temp = TempDir::new().expect("tempdir");
     let suffix = Uuid::new_v4().to_string().replace('-', "_");
     let registry_schema = format!("softprobe_grpc_it_{suffix}");
-    let mut config = postgres_registry_config(&temp, registry_schema.clone());
-
-    std::env::set_var("AWS_ACCESS_KEY_ID", "minioadmin");
-    std::env::set_var("AWS_SECRET_ACCESS_KEY", "minioadmin");
-    std::env::set_var("AWS_REGION", "us-east-1");
-    config.object_store.endpoint = Some("http://localhost:9000".to_string());
-    config.object_store.region = "us-east-1".to_string();
+    let config = postgres_registry_config(&temp, registry_schema.clone());
 
     let workspace_id = Uuid::new_v4().to_string();
     let tenant_schema = format!("softprobe_grpc_it_data_{suffix}");
-    let tenant_data_path = format!("s3://warehouse/grpc_it/{}/", suffix);
+    let tenant_data_path = temp
+        .path()
+        .join("tenant_data")
+        .to_string_lossy()
+        .into_owned()
+        + "/";
 
     let manager = WorkspaceManager::connect(Arc::new(config.clone()), None)
         .await

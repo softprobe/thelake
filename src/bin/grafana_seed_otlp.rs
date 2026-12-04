@@ -205,8 +205,7 @@ fn provision_tenant(
         "workspaceId": workspace_id,
         "storageHints": {
             "ducklakeMetadataSchema": format!("grafana_test_{index}"),
-            "ducklakeDataPath": format!("s3://warehouse/grafana_test_{index}/"),
-            "gcsBucket": "warehouse"
+            "ducklakeDataPath": format!("/tmp/thelake-grafana-data/grafana_test_{index}/")
         }
     });
     let response = client

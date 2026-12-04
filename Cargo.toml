@@ -37,20 +37,23 @@ tonic = { version = "0.12", features = ["gzip"] }
 # Do NOT enable `bundled`/static linking here; this repo expects libduckdb artifacts
 # (e.g. Dockerfile copies `libduckdb.so`) and local builds use DUCKDB_DOWNLOAD_LIB=1.
 #
-# Floor is 1.20000.2 (DuckDB 2.0.0), matching the DuckLake 1.1 extension.
+# Floor is 1.20001.0 (DuckDB 2.0.1), matching the official DuckLake extension.
 # Note: DuckDB 1.5.2 previously crashed on empty-array VARIANT values (fixed in
-# 1.5.6+); DuckDB 2.0.0 is the LTS release required for DuckLake 1.1.
-duckdb = { version = "1.20000.2" }
+# 1.5.6+); DuckDB 2.0.x is the LTS release required for DuckLake 1.1.
+duckdb = { version = "1.20001.0" }
 
 # Configuration YAML
 serde_yaml = "0.9"
 
-# Arrow and Parquet
-arrow = "57"
-parquet = { version = "57", features = ["zstd"] }
+# Same Arrow major as the duckdb crate (arrow 60). A second major compiles the whole stack twice.
+arrow = "60"
+parquet = { version = "60", features = ["zstd", "variant_experimental"] }
+parquet-variant = "60"
+parquet-variant-compute = "60"
+object_store = { version = "0.14", features = ["aws"] }
 
 # Compression
-zstd = "0.13"
+zstd = "0.14"
 
 # Configuration
 config = "0.14"
@@ -108,7 +111,6 @@ serde_json = "1.0"
 tower = "0.5"
 hyper = "1.0"
 wiremock = "0.6"
-tokio-tungstenite = "0.26"
 
 [lib]
 name = "softprobe_runtime"

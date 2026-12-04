@@ -27,10 +27,11 @@ pub mod gen_ai {
     pub const USAGE_TOTAL_TOKENS: &str = "gen_ai.usage.total_tokens";
 }
 
-/// Standard OpenTelemetry session and user semantic conventions.
+/// Standard OpenTelemetry session, user, and agent semantic conventions.
 pub mod otel {
     pub const SESSION_ID: &str = "session.id";
     pub const USER_ID: &str = "user.id";
+    pub const AGENT_NAME: &str = "agent.name";
 }
 
 /// Arize OpenInference semantic conventions for `openinference.*` and `llm.*`.
@@ -85,6 +86,7 @@ pub mod resource {
 /// OTel end-user identity.
 pub mod enduser {
     pub const ID: &str = "enduser.id";
+    pub const SESSION_ID: &str = "enduser.session.id";
 }
 
 /// Ordered attribute fallback keys for canonical `session_id` resolution.
@@ -96,6 +98,7 @@ pub const SESSION_ID_PRECEDENCE: &[&str] = &[
     vercel_ai::SESSION_ID,
     vercel_ai::CONVERSATION_ID,
     traceloop::SESSION_ID,
+    enduser::SESSION_ID,
 ];
 
 /// Ordered attribute fallback keys for canonical `user_id` resolution.
@@ -108,7 +111,7 @@ pub const USER_ID_PRECEDENCE: &[&str] = &[
 ];
 
 /// Ordered attribute fallback keys for explicit `agent_name` resolution.
-pub const AGENT_NAME_PRECEDENCE: &[&str] = &[gen_ai::AGENT_NAME, sp::AGENT_NAME];
+pub const AGENT_NAME_PRECEDENCE: &[&str] = &[otel::AGENT_NAME, gen_ai::AGENT_NAME, sp::AGENT_NAME];
 
 /// Ordered attribute fallback keys for canonical `model_name` resolution.
 pub const MODEL_NAME_PRECEDENCE: &[&str] = &[

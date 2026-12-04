@@ -14,9 +14,13 @@
 - schema promotion
 - optional process self-monitoring (Meter instruments → standard OTLP metrics export)
 
-DuckLake is the only durable telemetry backend. Optional soft coalesce
-(`ingest.flush_interval_seconds` > 0) holds rows in memory briefly before a
-DuckLake write; default `0` is flush-through.
+DuckLake is the only durable telemetry backend. Inside each workspace ingest
+pipeline, the span buffer normalizes explicit session attributes, extracts W3C
+`baggage` session identifiers, and holds unresolved non-recording spans for up to
+2 seconds (with a 10-minute bounded resolved trace cache) so out-of-order sibling
+spans inherit `sp.session.id` before Arrow and Parquet encoding. Optional soft
+coalesce (`ingest.flush_interval_seconds` > 0) holds ready rows in memory briefly
+before a DuckLake write; default `0` flushes ready spans through immediately.
 
 Customer data signals are traces and logs. Process self-monitoring can export
 OTLP metrics to an external collector when enabled; it does not add customer
@@ -31,7 +35,10 @@ OTLP HTTP/gRPC request
 authenticate and bind workspace
         |
         v
-decode OTLP -> Span / Log
+decode OTLP -> Span / Log (with request baggage extraction)
+        |
+        v
+workspace span buffer (2s trace correlation + 10m resolved trace cache)
         |
         +---- flush_interval_seconds == 0 (default) ----+
         |                                               |
@@ -57,9 +64,11 @@ DuckLake
 DuckDB query workers ATTACH the same workspace scope
 ```
 
-**Default** (`ingest.flush_interval_seconds: 0`): each OTLP request is written
-through immediately; upstream OpenTelemetry collectors own batching. Exhausted
-DuckLake write retries surface as HTTP `503` so exporters can retry.
+**Default** (`ingest.flush_interval_seconds: 0`): ready spans (resolved, recording,
+and expired or overflowed traces) flush through immediately; unresolved
+non-recording spans remain held up to 2 seconds awaiting a sibling span on the
+same `trace_id`. Exhausted DuckLake write retries surface as HTTP `503` so
+exporters can retry.
 
 **Soft coalesce** (`flush_interval_seconds` > 0): OTLP returns after enqueue; a
 background timer flushes coalesced batches. Post-ack write failures are logged

@@ -4,6 +4,14 @@ pub fn add_column_sql(table: &str, column: &str, duck_type: &str) -> String {
     format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {duck_type};")
 }
 
+pub fn add_data_files_sql(catalog: &str, schema: &str, table: &str, file_uri: &str) -> String {
+    include_str!("add_data_files.sql")
+        .replace("{{catalog}}", catalog)
+        .replace("{{schema}}", schema)
+        .replace("{{table}}", table)
+        .replace("{{file_uri}}", file_uri)
+}
+
 pub fn insert_batch_sql(table: &str, select: &str, path: Option<&str>, order: &str) -> String {
     match path {
         Some(path) => {

@@ -52,6 +52,14 @@ pub(crate) fn record_ingest_decode_failure(
     }
 }
 
+fn extract_http_baggage(headers: &HeaderMap) -> Vec<String> {
+    headers
+        .get_all("baggage")
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(str::to_owned))
+        .collect()
+}
+
 /// Unified OTLP /v1/traces handler that switches on Content-Type
 pub async fn ingest_traces(
     State(state): State<AppState>,
@@ -62,6 +70,7 @@ pub async fn ingest_traces(
     let start = Instant::now();
     let body_size = body.len();
     let tenant_info = tenant.map(|t| t.0);
+    let baggage_headers = extract_http_baggage(&headers);
     let content_type = headers
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -71,8 +80,14 @@ pub async fn ingest_traces(
     if content_type.contains("protobuf") || content_type.contains("application/x-protobuf") {
         match prost::Message::decode(body.as_ref()) {
             Ok(request) => {
-                match process_traces_with_capture(state, request, body_size, tenant_info.clone())
-                    .await
+                match process_traces_with_capture(
+                    state,
+                    request,
+                    body_size,
+                    tenant_info.clone(),
+                    &baggage_headers,
+                )
+                .await
                 {
                     Ok(count) => Json(IngestResponse {
                         success: true,
@@ -100,8 +115,14 @@ pub async fn ingest_traces(
     } else {
         match decode_otlp_traces_json(&body) {
             Ok(request) => {
-                match process_traces_with_capture(state, request, body_size, tenant_info.clone())
-                    .await
+                match process_traces_with_capture(
+                    state,
+                    request,
+                    body_size,
+                    tenant_info.clone(),
+                    &baggage_headers,
+                )
+                .await
                 {
                     Ok(count) => Json(IngestResponse {
                         success: true,
@@ -198,7 +219,17 @@ pub async fn process_traces(
     body_size: usize,
     auth_tenant: Option<WorkspaceAuth>,
 ) -> Result<usize> {
-    process_traces_with_capture(state, request, body_size, auth_tenant).await
+    process_traces_with_baggage(state, request, body_size, auth_tenant, &[]).await
+}
+
+pub async fn process_traces_with_baggage(
+    state: AppState,
+    request: ExportTraceServiceRequest,
+    body_size: usize,
+    auth_tenant: Option<WorkspaceAuth>,
+    baggage_headers: &[String],
+) -> Result<usize> {
+    process_traces_with_capture(state, request, body_size, auth_tenant, baggage_headers).await
 }
 
 async fn process_traces_with_capture(
@@ -206,13 +237,15 @@ async fn process_traces_with_capture(
     request: ExportTraceServiceRequest,
     body_size: usize,
     auth_tenant: Option<WorkspaceAuth>,
+    baggage_headers: &[String],
 ) -> Result<usize> {
     let start = std::time::Instant::now();
     let tid_hint = auth_tenant
         .as_ref()
         .map(|t| t.workspace_id.clone())
         .unwrap_or_default();
-    let result = process_traces_inner(state, request, body_size, auth_tenant).await;
+    let result =
+        process_traces_inner(state, request, body_size, auth_tenant, baggage_headers).await;
     if crate::self_monitoring::instrument_customer_workspace(&tid_hint) {
         let (ok, app) = match &result {
             Ok((_, app)) => (true, app.clone()),
@@ -235,6 +268,7 @@ async fn process_traces_inner(
     request: ExportTraceServiceRequest,
     body_size: usize,
     auth_tenant: Option<WorkspaceAuth>,
+    baggage_headers: &[String],
 ) -> Result<(usize, Option<String>)> {
     let mut spans = Vec::new();
     let mut app: Option<String> = None;
@@ -287,7 +321,10 @@ async fn process_traces_inner(
         }
     }
 
-    crate::models::span::validate_and_normalize_ingest_batch(&mut spans)?;
+    crate::models::span::validate_and_normalize_ingest_batch_with_baggage(
+        &mut spans,
+        baggage_headers,
+    )?;
 
     let span_count = spans.len();
 
@@ -368,11 +405,23 @@ async fn process_logs_inner(
     let agent_name = tenant.as_ref().and_then(|t| t.agent_name.clone());
     for log in &mut logs {
         log.agent_id = agent_id.clone();
-        log.agent_name = agent_name.clone();
+        if let Some(ref stamped_agent_name) = agent_name {
+            log.agent_name = Some(stamped_agent_name.clone());
+        }
     }
+    let mut codex_spans = crate::models::codex::synthesize_codex_spans_from_logs(
+        &logs,
+        &workspace_id,
+        agent_id.as_deref(),
+        agent_name.as_deref(),
+    );
     let ws = state.workspace_for_id(&workspace_id).await?;
     let write_start = std::time::Instant::now();
     ws.ingest().add_logs(logs, body_size).await?;
+    if !codex_spans.is_empty() {
+        crate::models::span::validate_and_normalize_ingest_batch(&mut codex_spans)?;
+        ws.ingest().add_spans(codex_spans, 0).await?;
+    }
     if crate::self_monitoring::instrument_customer_workspace(&workspace_id) {
         crate::self_monitoring::record_write(
             &workspace_id,

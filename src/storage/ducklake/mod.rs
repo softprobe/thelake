@@ -7,6 +7,7 @@
 
 mod attach;
 mod catalog_pool;
+mod direct_parquet;
 pub(crate) mod layout;
 mod object_store;
 mod otlp;

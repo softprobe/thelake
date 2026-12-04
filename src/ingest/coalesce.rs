@@ -47,8 +47,33 @@ pub(crate) fn resolve_byte_limits(buffer_size_mb: u64) -> (usize, usize) {
 }
 
 enum Msg<T> {
-    Data { items: Vec<T>, bytes: usize },
-    Flush(oneshot::Sender<Result<()>>),
+    Data {
+        items: Vec<T>,
+        bytes: usize,
+    },
+    Flush {
+        all: bool,
+        ack: oneshot::Sender<Result<()>>,
+    },
+}
+
+pub struct WeightedItem<T> {
+    pub item: T,
+    pub bytes: usize,
+    pub batch_count: usize,
+}
+
+pub trait BatchProcessor<T>: Send + 'static {
+    fn ingest(
+        &mut self,
+        now: Instant,
+        items: Vec<WeightedItem<T>>,
+        ready: &mut Vec<WeightedItem<T>>,
+    );
+    fn drain_expired(&mut self, now: Instant, ready: &mut Vec<WeightedItem<T>>);
+    fn drain_all(&mut self, ready: &mut Vec<WeightedItem<T>>);
+    fn next_expiry(&mut self) -> Option<Instant>;
+    fn held_bytes(&self) -> usize;
 }
 
 /// Per-signal soft coalesce queue (logs / spans / metrics).
@@ -80,6 +105,22 @@ impl<T: Send + 'static> CoalesceBuf<T> {
         eager_pending_bytes: usize,
         write: WriteFn<T>,
     ) -> Arc<Self> {
+        Self::with_limits_and_processor(
+            interval_secs,
+            max_pending_bytes,
+            eager_pending_bytes,
+            write,
+            None,
+        )
+    }
+
+    pub fn with_limits_and_processor(
+        interval_secs: u64,
+        max_pending_bytes: usize,
+        eager_pending_bytes: usize,
+        write: WriteFn<T>,
+        processor: Option<Box<dyn BatchProcessor<T>>>,
+    ) -> Arc<Self> {
         let max_pending_bytes = max_pending_bytes.clamp(1, ABSOLUTE_MAX_PENDING_BYTES);
         let eager_cap = ABSOLUTE_EAGER_PENDING_BYTES.min(max_pending_bytes).max(1);
         let eager_pending_bytes = eager_pending_bytes.clamp(1, eager_cap);
@@ -99,6 +140,7 @@ impl<T: Send + 'static> CoalesceBuf<T> {
             pending_bytes,
             capacity,
             eager_pending_bytes,
+            processor,
         );
         this
     }
@@ -130,12 +172,31 @@ impl<T: Send + 'static> CoalesceBuf<T> {
         Ok(())
     }
 
-    /// Ask the worker to drain and wait until empty (tests / explicit flush).
+    /// Flush ready items without draining items held by the `BatchProcessor`.
+    pub async fn flush_ready(&self) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(Msg::Flush {
+                all: false,
+                ack: tx,
+            })
+            .is_err()
+        {
+            return Err(anyhow!("coalesce worker gone"));
+        }
+        match rx.await {
+            Ok(res) => res,
+            Err(_) => Err(anyhow!("coalesce flush waiter dropped")),
+        }
+    }
+
+    /// Drain all buffered items, including held `BatchProcessor` items, until empty.
     pub async fn force_flush(&self) -> Result<()> {
         let mut first_err: Option<anyhow::Error> = None;
         loop {
             let (tx, rx) = oneshot::channel();
-            if self.tx.send(Msg::Flush(tx)).is_err() {
+            if self.tx.send(Msg::Flush { all: true, ack: tx }).is_err() {
                 return Err(first_err.unwrap_or_else(|| anyhow!("coalesce worker gone")));
             }
             match rx.await {
@@ -186,6 +247,145 @@ async fn wait_for_capacity<T>(
     }
 }
 
+struct WorkerState<T: 'static> {
+    ready: Vec<WeightedItem<T>>,
+    ready_bytes: usize,
+    ready_batches: usize,
+    deadline: Option<Instant>,
+    force_all: bool,
+    flush_ready_requested: bool,
+    flush_acks: Vec<oneshot::Sender<Result<()>>>,
+    processor: Option<Box<dyn BatchProcessor<T>>>,
+}
+
+impl<T: 'static> WorkerState<T> {
+    fn new(processor: Option<Box<dyn BatchProcessor<T>>>) -> Self {
+        Self {
+            ready: Vec::new(),
+            ready_bytes: 0,
+            ready_batches: 0,
+            deadline: None,
+            force_all: false,
+            flush_ready_requested: false,
+            flush_acks: Vec::new(),
+            processor,
+        }
+    }
+
+    fn ingest_data(&mut self, now: Instant, items: Vec<T>, bytes: usize, interval: Duration) {
+        let n = items.len();
+        if n == 0 {
+            return;
+        }
+        let per = bytes / n;
+        let rem = bytes % n;
+        let weighted: Vec<WeightedItem<T>> = items
+            .into_iter()
+            .enumerate()
+            .map(|(idx, item)| WeightedItem {
+                item,
+                bytes: if idx == 0 { per + rem } else { per },
+                batch_count: usize::from(idx == 0),
+            })
+            .collect();
+
+        let prev_len = self.ready.len();
+        let was_empty = self.ready.is_empty();
+        if let Some(proc) = &mut self.processor {
+            proc.ingest(now, weighted, &mut self.ready);
+        } else {
+            self.ready.extend(weighted);
+        }
+        for w in &self.ready[prev_len..] {
+            self.ready_bytes = self.ready_bytes.saturating_add(w.bytes);
+            self.ready_batches = self.ready_batches.saturating_add(w.batch_count);
+        }
+        if was_empty && !self.ready.is_empty() && !interval.is_zero() {
+            self.deadline = Some(now + interval);
+        }
+    }
+
+    fn drain_expired(&mut self, now: Instant) {
+        let Some(proc) = &mut self.processor else {
+            return;
+        };
+        let prev_len = self.ready.len();
+        proc.drain_expired(now, &mut self.ready);
+        if self.ready.len() > prev_len {
+            for w in &self.ready[prev_len..] {
+                self.ready_bytes = self.ready_bytes.saturating_add(w.bytes);
+                self.ready_batches = self.ready_batches.saturating_add(w.batch_count);
+            }
+            self.deadline = Some(now);
+        }
+    }
+
+    fn drain_all_from_processor(&mut self, now: Instant, interval: Duration) {
+        let Some(proc) = &mut self.processor else {
+            return;
+        };
+        let prev_len = self.ready.len();
+        let was_empty = self.ready.is_empty();
+        proc.drain_all(&mut self.ready);
+        for w in &self.ready[prev_len..] {
+            self.ready_bytes = self.ready_bytes.saturating_add(w.bytes);
+            self.ready_batches = self.ready_batches.saturating_add(w.batch_count);
+        }
+        if was_empty && !self.ready.is_empty() && !interval.is_zero() && self.deadline.is_none() {
+            self.deadline = Some(now);
+        }
+    }
+
+    fn handle_msg(&mut self, now: Instant, msg: Msg<T>, interval: Duration) {
+        match msg {
+            Msg::Data { items, bytes } => self.ingest_data(now, items, bytes, interval),
+            Msg::Flush { all, ack } => {
+                if all {
+                    self.force_all = true;
+                } else {
+                    self.flush_ready_requested = true;
+                }
+                self.flush_acks.push(ack);
+            }
+        }
+    }
+
+    fn ingest_available(&mut self, rx: &mut mpsc::UnboundedReceiver<Msg<T>>, interval: Duration) {
+        let now = Instant::now();
+        while let Ok(msg) = rx.try_recv() {
+            self.handle_msg(now, msg, interval);
+        }
+    }
+
+    fn total_buffered_bytes(&self) -> usize {
+        self.ready_bytes + self.processor.as_ref().map_or(0, |p| p.held_bytes())
+    }
+
+    fn should_flush_now(&self, interval: Duration, eager_pending_bytes: usize) -> bool {
+        if self.ready.is_empty() {
+            return false;
+        }
+        self.force_all
+            || self.flush_ready_requested
+            || interval.is_zero()
+            || self.total_buffered_bytes() >= eager_pending_bytes
+            || self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+
+    fn next_timer(&mut self, interval: Duration) -> Option<Instant> {
+        let coalesce_timer = self
+            .deadline
+            .filter(|_| !self.ready.is_empty() && !interval.is_zero());
+        let proc_timer = self.processor.as_mut().and_then(|p| p.next_expiry());
+        match (coalesce_timer, proc_timer) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+}
+
 fn spawn_worker<T: Send + 'static>(
     mut rx: mpsc::UnboundedReceiver<Msg<T>>,
     write: WriteFn<T>,
@@ -193,58 +393,33 @@ fn spawn_worker<T: Send + 'static>(
     pending_bytes: Arc<AtomicUsize>,
     capacity: Arc<Notify>,
     eager_pending_bytes: usize,
+    processor: Option<Box<dyn BatchProcessor<T>>>,
 ) {
     tokio::spawn(async move {
-        let mut pending: Vec<Vec<T>> = Vec::new();
-        let mut local_bytes: usize = 0;
-        let mut deadline: Option<Instant> = None;
-        let mut flush_acks: Vec<oneshot::Sender<Result<()>>> = Vec::new();
+        let mut state = WorkerState::new(processor);
 
         loop {
-            // Last CoalesceBuf dropped: drain channel + local pending without writing.
             if rx.is_closed() {
-                discard_on_shutdown(
-                    &mut rx,
-                    &mut pending,
-                    &mut local_bytes,
-                    &pending_bytes,
-                    &capacity,
-                    &mut flush_acks,
-                );
+                discard_on_shutdown(&mut rx, &mut state, &pending_bytes, &capacity);
                 return;
             }
 
-            ingest_ready(
-                &mut rx,
-                &mut pending,
-                &mut local_bytes,
-                &mut deadline,
-                interval,
-                &mut flush_acks,
-            );
+            state.ingest_available(&mut rx, interval);
+            let now = Instant::now();
+            state.drain_expired(now);
+            if state.force_all {
+                state.drain_all_from_processor(now, interval);
+            }
 
-            if should_flush_now(
-                &pending,
-                local_bytes,
-                deadline,
-                interval,
-                !flush_acks.is_empty(),
-                eager_pending_bytes,
-            ) {
-                let result = flush_pending(
-                    &mut pending,
-                    &mut local_bytes,
-                    &mut deadline,
-                    &pending_bytes,
-                    &capacity,
-                    &write,
-                )
-                .await;
+            if state.should_flush_now(interval, eager_pending_bytes) {
+                let result = flush_ready(&mut state, &pending_bytes, &capacity, &write).await;
                 if let Err(e) = &result {
                     crate::self_monitoring::record_job_error("ingest_coalesce", "flush");
                     warn!("coalesce background flush failed after OTLP ack: {e}");
                 }
-                for ack in flush_acks.drain(..) {
+                state.force_all = false;
+                state.flush_ready_requested = false;
+                for ack in state.flush_acks.drain(..) {
                     let _ = ack.send(match &result {
                         Ok(()) => Ok(()),
                         Err(e) => Err(anyhow!("{e}")),
@@ -253,39 +428,27 @@ fn spawn_worker<T: Send + 'static>(
                 continue;
             }
 
-            if !flush_acks.is_empty() && pending.is_empty() {
-                for ack in flush_acks.drain(..) {
+            if !state.flush_acks.is_empty() && state.ready.is_empty() {
+                state.force_all = false;
+                state.flush_ready_requested = false;
+                for ack in state.flush_acks.drain(..) {
                     let _ = ack.send(Ok(()));
                 }
-                deadline = None;
+                state.deadline = None;
                 continue;
             }
 
-            let timer = deadline.filter(|_| !pending.is_empty() && !interval.is_zero());
+            let timer = state.next_timer(interval);
             tokio::select! {
                 biased;
                 msg = rx.recv() => {
                     match msg {
                         None => {
-                            discard_on_shutdown(
-                                &mut rx,
-                                &mut pending,
-                                &mut local_bytes,
-                                &pending_bytes,
-                                &capacity,
-                                &mut flush_acks,
-                            );
+                            discard_on_shutdown(&mut rx, &mut state, &pending_bytes, &capacity);
                             return;
                         }
                         Some(msg) => {
-                            handle_msg(
-                                msg,
-                                &mut pending,
-                                &mut local_bytes,
-                                &mut deadline,
-                                interval,
-                                &mut flush_acks,
-                            );
+                            state.handle_msg(Instant::now(), msg, interval);
                         }
                     }
                 }
@@ -297,80 +460,30 @@ fn spawn_worker<T: Send + 'static>(
                         std::future::pending::<()>().await;
                     }
                 }, if timer.is_some() => {
-                    // Deadline reached; next loop iteration flushes.
                 }
             }
         }
     });
 }
 
-fn ingest_ready<T>(
-    rx: &mut mpsc::UnboundedReceiver<Msg<T>>,
-    pending: &mut Vec<Vec<T>>,
-    local_bytes: &mut usize,
-    deadline: &mut Option<Instant>,
-    interval: Duration,
-    flush_acks: &mut Vec<oneshot::Sender<Result<()>>>,
-) {
-    while let Ok(msg) = rx.try_recv() {
-        handle_msg(msg, pending, local_bytes, deadline, interval, flush_acks);
-    }
-}
-
-fn handle_msg<T>(
-    msg: Msg<T>,
-    pending: &mut Vec<Vec<T>>,
-    local_bytes: &mut usize,
-    deadline: &mut Option<Instant>,
-    interval: Duration,
-    flush_acks: &mut Vec<oneshot::Sender<Result<()>>>,
-) {
-    match msg {
-        Msg::Data { items, bytes } => {
-            if pending.is_empty() && !interval.is_zero() {
-                *deadline = Some(Instant::now() + interval);
-            }
-            *local_bytes = local_bytes.saturating_add(bytes);
-            pending.push(items);
-        }
-        Msg::Flush(ack) => flush_acks.push(ack),
-    }
-}
-
-fn should_flush_now<T>(
-    pending: &[Vec<T>],
-    local_bytes: usize,
-    deadline: Option<Instant>,
-    interval: Duration,
-    force: bool,
-    eager_pending_bytes: usize,
-) -> bool {
-    if pending.is_empty() {
-        return false;
-    }
-    force
-        || interval.is_zero()
-        || local_bytes >= eager_pending_bytes
-        || deadline.map(|d| Instant::now() >= d).unwrap_or(false)
-}
-
-async fn flush_pending<T>(
-    pending: &mut Vec<Vec<T>>,
-    local_bytes: &mut usize,
-    deadline: &mut Option<Instant>,
+async fn flush_ready<T>(
+    state: &mut WorkerState<T>,
     pending_bytes: &AtomicUsize,
     capacity: &Notify,
     write: &WriteFn<T>,
 ) -> Result<()> {
-    if pending.is_empty() {
+    if state.ready.is_empty() {
         return Ok(());
     }
-    let batches = std::mem::take(pending);
-    let bytes = std::mem::take(local_bytes);
-    *deadline = None;
-    let n = batches.len();
-    release_budget(pending_bytes, capacity, bytes, n);
-    (write)(batches).await
+    let items: Vec<T> = std::mem::take(&mut state.ready)
+        .into_iter()
+        .map(|w| w.item)
+        .collect();
+    let bytes = std::mem::take(&mut state.ready_bytes);
+    let batches = std::mem::take(&mut state.ready_batches);
+    state.deadline = None;
+    release_budget(pending_bytes, capacity, bytes, batches);
+    (write)(vec![items]).await
 }
 
 fn release_budget(pending_bytes: &AtomicUsize, capacity: &Notify, bytes: usize, batches: usize) {
@@ -387,39 +500,29 @@ fn release_budget(pending_bytes: &AtomicUsize, capacity: &Notify, bytes: usize, 
     }
 }
 
-fn discard_pending<T>(
-    pending: &mut Vec<Vec<T>>,
-    local_bytes: &mut usize,
-    pending_bytes: &AtomicUsize,
-    capacity: &Notify,
-) {
-    let n = pending.len();
-    let bytes = std::mem::take(local_bytes);
-    pending.clear();
-    release_budget(pending_bytes, capacity, bytes, n);
-}
-
 fn discard_on_shutdown<T>(
     rx: &mut mpsc::UnboundedReceiver<Msg<T>>,
-    pending: &mut Vec<Vec<T>>,
-    local_bytes: &mut usize,
+    state: &mut WorkerState<T>,
     pending_bytes: &AtomicUsize,
     capacity: &Notify,
-    flush_acks: &mut Vec<oneshot::Sender<Result<()>>>,
 ) {
     loop {
         match rx.try_recv() {
             Ok(Msg::Data { bytes, .. }) => {
                 release_budget(pending_bytes, capacity, bytes, 1);
             }
-            Ok(Msg::Flush(ack)) => {
+            Ok(Msg::Flush { ack, .. }) => {
                 let _ = ack.send(Err(anyhow!("coalesce worker shutting down")));
             }
             Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
         }
     }
-    discard_pending(pending, local_bytes, pending_bytes, capacity);
-    for ack in flush_acks.drain(..) {
+    state.drain_all_from_processor(Instant::now(), Duration::ZERO);
+    let bytes = std::mem::take(&mut state.ready_bytes);
+    let batches = std::mem::take(&mut state.ready_batches);
+    state.ready.clear();
+    release_budget(pending_bytes, capacity, bytes, batches);
+    for ack in state.flush_acks.drain(..) {
         let _ = ack.send(Err(anyhow!("coalesce worker shutting down")));
     }
 }
@@ -1096,5 +1199,219 @@ mod tests {
             .expect("join");
         flush.await.unwrap().unwrap();
         buf.force_flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn processor_holds_and_releases_on_resolution_with_exact_pending_bytes() {
+        use crate::ingest::correlation::{
+            CorrelationConfig, GlobalCorrelationBudgets, TraceCorrelator,
+        };
+        use crate::models::Span;
+        use std::collections::HashMap;
+
+        fn mk_span(trace_id: &str, span_id: &str, sid: &str) -> Span {
+            let mut attributes = HashMap::new();
+            if !sid.is_empty() {
+                attributes.insert("sp.session.id".to_string(), sid.to_string());
+            }
+            Span {
+                session_id: sid.to_string(),
+                trace_id: trace_id.to_string(),
+                span_id: span_id.to_string(),
+                parent_span_id: None,
+                app_id: "app".to_string(),
+                organization_id: None,
+                workspace_id: None,
+                agent_id: None,
+                agent_name: None,
+                message_type: "op".to_string(),
+                span_kind: None,
+                timestamp: chrono::Utc::now(),
+                end_timestamp: None,
+                attributes,
+                resource_attributes: HashMap::new(),
+                events: Vec::new(),
+                status_code: None,
+                status_message: None,
+                http_request_method: None,
+                http_request_path: None,
+                http_request_headers: None,
+                http_request_body: None,
+                http_response_status_code: None,
+                http_response_headers: None,
+                http_response_body: None,
+            }
+        }
+
+        let written = StdArc::new(TokioMutex::new(Vec::<Span>::new()));
+        let calls = StdArc::new(AtomicUsize::new(0));
+        let write: WriteFn<Span> = {
+            let written = written.clone();
+            let calls = calls.clone();
+            Arc::new(move |batches: Vec<Vec<Span>>| {
+                let written = written.clone();
+                let calls = calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let mut guard = written.lock().await;
+                    for b in batches {
+                        guard.extend(b);
+                    }
+                    Ok(())
+                })
+            })
+        };
+
+        let global = Arc::new(GlobalCorrelationBudgets::new(100, 100));
+        let correlator = TraceCorrelator::new(
+            CorrelationConfig {
+                pending_window: Duration::from_secs(2),
+                ..CorrelationConfig::default()
+            },
+            global.clone(),
+        );
+        let buf = CoalesceBuf::with_limits_and_processor(
+            0,
+            ABSOLUTE_MAX_PENDING_BYTES,
+            ABSOLUTE_EAGER_PENDING_BYTES,
+            write,
+            Some(Box::new(correlator)),
+        );
+
+        buf.enqueue(vec![mk_span("tr-1", "sp-obi", "")], 120)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(200), buf.flush_ready())
+            .await
+            .expect("flush_ready must not stall on held span")
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(buf.pending_bytes.load(Ordering::Acquire), 120);
+        assert_eq!(global.pending_spans(), 1);
+
+        buf.enqueue(vec![mk_span("tr-1", "sp-web", "sess-correlated")], 80)
+            .await
+            .unwrap();
+        buf.flush_ready().await.unwrap();
+
+        assert_eq!(buf.pending_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(global.pending_spans(), 0);
+        let committed = written.lock().await;
+        assert_eq!(committed.len(), 2);
+        assert!(committed.iter().all(|s| s.session_id == "sess-correlated"));
+    }
+
+    #[tokio::test]
+    async fn processor_expires_held_span_on_window_and_drop_releases_global_budgets() {
+        use crate::ingest::correlation::{
+            CorrelationConfig, GlobalCorrelationBudgets, TraceCorrelator,
+        };
+        use crate::models::Span;
+        use std::collections::HashMap;
+
+        fn mk_span(trace_id: &str, span_id: &str) -> Span {
+            Span {
+                session_id: String::new(),
+                trace_id: trace_id.to_string(),
+                span_id: span_id.to_string(),
+                parent_span_id: None,
+                app_id: "app".to_string(),
+                organization_id: None,
+                workspace_id: None,
+                agent_id: None,
+                agent_name: None,
+                message_type: "op".to_string(),
+                span_kind: None,
+                timestamp: chrono::Utc::now(),
+                end_timestamp: None,
+                attributes: HashMap::new(),
+                resource_attributes: HashMap::new(),
+                events: Vec::new(),
+                status_code: None,
+                status_message: None,
+                http_request_method: None,
+                http_request_path: None,
+                http_request_headers: None,
+                http_request_body: None,
+                http_response_status_code: None,
+                http_response_headers: None,
+                http_response_body: None,
+            }
+        }
+
+        let written = StdArc::new(TokioMutex::new(Vec::<Span>::new()));
+        let calls = StdArc::new(AtomicUsize::new(0));
+        let write: WriteFn<Span> = {
+            let written = written.clone();
+            let calls = calls.clone();
+            Arc::new(move |batches: Vec<Vec<Span>>| {
+                let written = written.clone();
+                let calls = calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let mut guard = written.lock().await;
+                    for b in batches {
+                        guard.extend(b);
+                    }
+                    Ok(())
+                })
+            })
+        };
+
+        let global = Arc::new(GlobalCorrelationBudgets::new(100, 100));
+        let correlator = TraceCorrelator::new(
+            CorrelationConfig {
+                pending_window: Duration::from_millis(80),
+                ..CorrelationConfig::default()
+            },
+            global.clone(),
+        );
+        let buf = CoalesceBuf::with_limits_and_processor(
+            60,
+            ABSOLUTE_MAX_PENDING_BYTES,
+            ABSOLUTE_EAGER_PENDING_BYTES,
+            write.clone(),
+            Some(Box::new(correlator)),
+        );
+        buf.enqueue(vec![mk_span("tr-exp", "sp-1")], 64)
+            .await
+            .unwrap();
+        wait_calls(&calls, 1).await;
+        assert_eq!(buf.pending_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(global.pending_spans(), 0);
+        assert_eq!(written.lock().await[0].session_id, "");
+
+        let correlator2 = TraceCorrelator::new(
+            CorrelationConfig {
+                pending_window: Duration::from_secs(30),
+                ..CorrelationConfig::default()
+            },
+            global.clone(),
+        );
+        let buf2 = CoalesceBuf::with_limits_and_processor(
+            60,
+            ABSOLUTE_MAX_PENDING_BYTES,
+            ABSOLUTE_EAGER_PENDING_BYTES,
+            write,
+            Some(Box::new(correlator2)),
+        );
+        buf2.enqueue(vec![mk_span("tr-drop", "sp-2")], 32)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while global.pending_spans() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker ingested held span");
+        drop(buf2);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while global.pending_spans() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker drop must release global correlation budgets");
     }
 }

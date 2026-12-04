@@ -7,7 +7,11 @@ use axum::{
 };
 
 fn is_ingest_route(method: &Method, path: &str) -> bool {
-    *method == Method::POST && matches!(path, "/v1/traces" | "/v1/logs" | "/v1/scores")
+    *method == Method::POST
+        && matches!(
+            path,
+            "/v1/traces" | "/v1/logs" | "/v1/scores" | "/v1/metrics"
+        )
 }
 
 pub(crate) fn authorize_agent_assertion_request(
@@ -15,17 +19,17 @@ pub(crate) fn authorize_agent_assertion_request(
     method: &Method,
     path: &str,
 ) -> Result<(), StatusCode> {
-    let has_agent_owner = claims
+    let has_blank_agent_id = claims
         .agent_id
         .as_deref()
-        .is_some_and(|agent_id| !agent_id.trim().is_empty());
+        .is_some_and(|agent_id| agent_id.trim().is_empty());
 
     let has_agent_claim =
         claims.agent_id.is_some() || claims.agent_name.is_some() || claims.capabilities.is_some();
     if !has_agent_claim {
         return Ok(());
     }
-    if !has_agent_owner {
+    if has_blank_agent_id {
         return Err(StatusCode::FORBIDDEN);
     }
 
@@ -260,6 +264,7 @@ mod tests {
         Router::new()
             .route("/v1/traces", post(agent_scope_probe).options(probe))
             .route("/v1/logs", post(probe))
+            .route("/v1/metrics", post(probe))
             .route("/v1/scores", post(probe))
             .route("/v1/sessions/search", post(probe))
             .merge(crate::api::control::runtime_control_routes())
@@ -366,7 +371,7 @@ mod tests {
         );
 
         let ingest = agent_assertion(Some("agent-1"), Some(vec!["ingest"]));
-        for path in ["/v1/traces", "/v1/logs", "/v1/scores"] {
+        for path in ["/v1/traces", "/v1/logs", "/v1/metrics", "/v1/scores"] {
             assert_eq!(
                 authorize_agent_assertion_request(&ingest, &Method::POST, path),
                 Ok(()),
@@ -388,7 +393,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_agent_identity_claims_do_not_keep_workspace_user_access() {
+    fn workspace_ingest_assertions_succeed_on_ingest_while_partial_agent_claims_fail_closed() {
         let mut agent_name_only = agent_assertion(None, None);
         agent_name_only.agent_name = Some("Capture Agent".to_string());
         assert_eq!(
@@ -396,9 +401,26 @@ mod tests {
             Err(StatusCode::FORBIDDEN)
         );
 
-        let capability_only = agent_assertion(None, Some(vec!["ingest"]));
+        let blank_agent_id = agent_assertion(Some("   "), Some(vec!["ingest"]));
         assert_eq!(
-            authorize_agent_assertion_request(&capability_only, &Method::POST, "/v1/traces"),
+            authorize_agent_assertion_request(&blank_agent_id, &Method::POST, "/v1/traces"),
+            Err(StatusCode::FORBIDDEN)
+        );
+
+        let workspace_ingest = agent_assertion(None, Some(vec!["ingest"]));
+        for path in ["/v1/traces", "/v1/logs", "/v1/metrics", "/v1/scores"] {
+            assert_eq!(
+                authorize_agent_assertion_request(&workspace_ingest, &Method::POST, path),
+                Ok(()),
+                "Workspace ingest capability should allow POST {path}"
+            );
+        }
+        assert_eq!(
+            authorize_agent_assertion_request(
+                &workspace_ingest,
+                &Method::POST,
+                "/v1/sessions/search"
+            ),
             Err(StatusCode::FORBIDDEN)
         );
     }
@@ -442,7 +464,7 @@ mod tests {
             Some(&["ingest"]),
         );
 
-        for path in ["/v1/traces", "/v1/logs", "/v1/scores"] {
+        for path in ["/v1/traces", "/v1/logs", "/v1/metrics", "/v1/scores"] {
             assert_eq!(
                 response_status(
                     app.clone(),
@@ -525,7 +547,7 @@ mod tests {
             "ordinary workspace-user reads must remain available"
         );
 
-        let ownerless_capability =
+        let workspace_ingest =
             signed_assertion(TEST_SECRET, TEST_WORKSPACE, None, Some(&["ingest"]));
         assert_eq!(
             response_status(
@@ -534,13 +556,46 @@ mod tests {
                 "/v1/traces",
                 &[(
                     crate::softprobe_assertion::ASSERTION_HEADER,
-                    &ownerless_capability
+                    &workspace_ingest
+                )],
+                None,
+            )
+            .await,
+            StatusCode::NO_CONTENT,
+            "workspace-scoped ingest assertion must be allowed on /v1/traces"
+        );
+        assert_eq!(
+            response_status(
+                app.clone(),
+                Method::POST,
+                "/v1/sessions/search",
+                &[(
+                    crate::softprobe_assertion::ASSERTION_HEADER,
+                    &workspace_ingest
                 )],
                 None,
             )
             .await,
             StatusCode::FORBIDDEN,
-            "capability-bearing assertion without Agent owner must fail closed"
+            "workspace-scoped ingest assertion must not read sessions"
+        );
+
+        let ownerless_agent_name =
+            signed_assertion(TEST_SECRET, TEST_WORKSPACE, Some("   "), Some(&["ingest"]));
+        assert_eq!(
+            response_status(
+                app.clone(),
+                Method::POST,
+                "/v1/traces",
+                &[(
+                    crate::softprobe_assertion::ASSERTION_HEADER,
+                    &ownerless_agent_name
+                )],
+                None,
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+            "blank agent_id claim must fail closed"
         );
 
         let bad_workspace_agent = signed_assertion(
@@ -752,7 +807,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn middleware_resolves_spk_via_explorer_with_cache_and_enforces_ingest_routes() {
+    async fn middleware_resolves_spk_via_explorer_without_cache_and_enforces_ingest_routes() {
         let _env_lock = crate::softprobe_assertion::AUTH_ENV_TEST_LOCK.lock().await;
         let _env = configure_auth_environment();
 
@@ -766,7 +821,7 @@ mod tests {
             Some(&["ingest"]),
         );
 
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
+        let valid_mock = wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path(
                 "/api/internal/ingestion-key/resolve",
             ))
@@ -778,8 +833,8 @@ mod tests {
                 wiremock::ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({ "assertion": resolved_jwt })),
             )
-            .expect(1)
-            .mount(&server)
+            .expect(2)
+            .mount_as_scoped(&server)
             .await;
 
         wiremock::Mock::given(wiremock::matchers::method("POST"))
@@ -812,21 +867,19 @@ mod tests {
         assert_eq!(resp1.status(), StatusCode::NO_CONTENT);
         assert_eq!(resp1.headers()["x-test-agent-id"], "agent-resolved");
 
-        // Second POST /v1/traces hits the 60s TTL cache (wiremock expect(1) verifies no second HTTP call).
-        let resp2 = app
+        let resp_metrics = app
             .clone()
             .oneshot(
                 axum::http::Request::builder()
                     .method(Method::POST)
-                    .uri("/v1/traces")
+                    .uri("/v1/metrics")
                     .header("authorization", "Bearer spk_live_wiremock_valid")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(resp2.status(), StatusCode::NO_CONTENT);
-        assert_eq!(resp2.headers()["x-test-agent-id"], "agent-resolved");
+        assert_eq!(resp_metrics.status(), StatusCode::NO_CONTENT);
 
         // Unknown spk_ -> 401 UNAUTHORIZED.
         assert_eq!(
@@ -841,10 +894,10 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
 
-        // Non-ingest route with spk_ -> 403 FORBIDDEN.
+        // Non-ingest route with spk_ -> 403 FORBIDDEN before resolving against Explorer.
         assert_eq!(
             response_status(
-                app,
+                app.clone(),
                 Method::POST,
                 "/v1/sessions/search",
                 &[("authorization", "Bearer spk_live_wiremock_valid")],
@@ -852,6 +905,33 @@ mod tests {
             )
             .await,
             StatusCode::FORBIDDEN
+        );
+
+        drop(valid_mock);
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/api/internal/ingestion-key/resolve",
+            ))
+            .and(wiremock::matchers::header_exists("x-softprobe-assertion"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "ingestionKey": "spk_live_wiremock_valid"
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Once Explorer rotates/revokes spk_live_wiremock_valid (next call returns 401), ingest is rejected immediately.
+        assert_eq!(
+            response_status(
+                app,
+                Method::POST,
+                "/v1/traces",
+                &[("authorization", "Bearer spk_live_wiremock_valid")],
+                None,
+            )
+            .await,
+            StatusCode::UNAUTHORIZED
         );
     }
 }

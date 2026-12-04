@@ -4,12 +4,16 @@
 
 ## Product goal
 
-Preserve production AI traces and application recordings as durable,
-customer-controlled evidence that can be reused across investigation,
-evaluation, regression, governance, and continuous-improvement workflows.
-Keep the original business context directly queryable with SQL so engineers
-and AI agents can build those workflows on open data rather than short-lived
-operational telemetry.
+`thelake` is a **storage engine optimized for end-to-end session tracing with
+full payloads**. Its single most important goal is to capture and store complete
+production AI and application sessions, including every trace, span, prompt,
+tool call, and HTTP body, as durable, customer-controlled Parquet data in
+DuckLake.
+
+Keeping complete session payloads directly queryable with SQL lets engineers
+and AI agents reuse production recordings across investigation, evaluation,
+regression testing, governance, and continuous-improvement workflows rather than
+relying on sampled, short-lived operational telemetry.
 
 ## Current technical goals
 
@@ -69,9 +73,10 @@ operational telemetry.
 - Customer OTLP metrics ingest, `metric_*` product tables as a live path,
   Prometheus HTTP API, or PromQL.
 - A second durable table format.
-- Maintaining a staged Parquet tier or application WAL. Optional soft coalesce
-  (`ingest.flush_interval_seconds` > 0; default 0 = flush-through) is allowed;
-  it is not a durable buffer.
+- Optional in-process bounded session correlation (`CoalesceBuf`, 2-second hold
+  window and 10-minute resolved `trace_id` cache) and optional soft coalesce
+  (`ingest.flush_interval_seconds` > 0; default 0 = flush-through for ready spans)
+  are allowed; neither is a durable buffer or a rewrite of committed Parquet files.
 - Hiding failed commits behind an application retry/fallback path.
 - Accepting arbitrary workspace identifiers in already workspace-bound
   operational APIs.

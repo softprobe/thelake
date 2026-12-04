@@ -349,6 +349,7 @@ fn is_allowlisted_ducklake_call(upper: &str) -> bool {
         .next()
         .unwrap_or_default();
     [
+        "DUCKLAKE_ADD_DATA_FILES",
         "DUCKLAKE_MERGE_ADJACENT_FILES",
         "DUCKLAKE_EXPIRE_SNAPSHOTS",
         "DUCKLAKE_CLEANUP_OLD_FILES",

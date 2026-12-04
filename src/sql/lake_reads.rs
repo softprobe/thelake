@@ -156,6 +156,133 @@ pub(crate) fn get_score_config(config_id: &str) -> Result<TrustedSql, TrustedSql
     )
 }
 
+const LOGS_BY_TRACE_SQL: &str = include_str!("lake_reads/logs_by_trace.sql");
+const LOGS_BY_SOURCE_SQL: &str = include_str!("lake_reads/logs_by_source.sql");
+const METRICS_BY_NAME_SQL: &str = include_str!("lake_reads/metrics_by_name.sql");
+const OBSERVED_KEYS_LOGS_SQL: &str = include_str!("lake_reads/observed_keys_logs.sql");
+const OBSERVED_KEYS_METRICS_SQL: &str = include_str!("lake_reads/observed_keys_metrics.sql");
+const MOCKER_BY_TRACE_SQL: &str = include_str!("lake_reads/mocker_by_trace.sql");
+const MOCKER_BY_SPAN_SQL: &str = include_str!("lake_reads/mocker_by_span.sql");
+const MOCKER_DEP_OPS_SQL: &str = include_str!("lake_reads/mocker_dep_ops.sql");
+const SESSION_TRACES_SQL: &str = include_str!("lake_reads/session_traces.sql");
+
+pub(crate) fn logs_by_trace(
+    trace_id: &str,
+    time_window: QueryWindow,
+) -> Result<TrustedSql, TrustedSqlError> {
+    let sql = time_window.scan_with_timestamp_filter("", |timestamp_filter| {
+        LOGS_BY_TRACE_SQL
+            .trim()
+            .replace("{{timestamp_filter}}", timestamp_filter)
+            .replace("{{trace_id}}", &sql_string_literal(trace_id))
+    });
+    approved_query(sql.into_sql())
+}
+
+pub(crate) fn logs_by_source(
+    source: &str,
+    time_window: QueryWindow,
+) -> Result<TrustedSql, TrustedSqlError> {
+    let sql = time_window.scan_with_timestamp_filter("", |timestamp_filter| {
+        LOGS_BY_SOURCE_SQL
+            .trim()
+            .replace("{{timestamp_filter}}", timestamp_filter)
+            .replace("{{source}}", &sql_string_literal(source))
+    });
+    approved_query(sql.into_sql())
+}
+
+pub(crate) fn metrics_by_name(
+    metric_name: &str,
+    time_window: QueryWindow,
+) -> Result<TrustedSql, TrustedSqlError> {
+    let sql = time_window.scan_with_timestamp_filter("", |timestamp_filter| {
+        METRICS_BY_NAME_SQL
+            .trim()
+            .replace("{{timestamp_filter}}", timestamp_filter)
+            .replace("{{metric_name}}", &sql_string_literal(metric_name))
+    });
+    approved_query(sql.into_sql())
+}
+
+pub(crate) fn observed_attribute_keys(
+    is_metrics: bool,
+    time_window: QueryWindow,
+) -> Result<TrustedSql, TrustedSqlError> {
+    let tmpl = if is_metrics {
+        OBSERVED_KEYS_METRICS_SQL
+    } else {
+        OBSERVED_KEYS_LOGS_SQL
+    };
+    let sql = time_window.scan_with_timestamp_filter("", |timestamp_filter| {
+        tmpl.trim()
+            .replace("{{timestamp_filter}}", timestamp_filter)
+    });
+    approved_query(sql.into_sql())
+}
+
+pub(crate) fn mockers_by_trace(
+    trace_id: &str,
+    service_name: Option<&str>,
+    time_window: QueryWindow,
+) -> Result<TrustedSql, TrustedSqlError> {
+    let service_filter = service_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|svc| {
+            let quoted = sql_string_literal(svc);
+            format!("AND (service_name = {quoted} OR app_id = {quoted})")
+        })
+        .unwrap_or_default();
+    let sql = time_window.scan_with_timestamp_filter("", |timestamp_filter| {
+        MOCKER_BY_TRACE_SQL
+            .trim()
+            .replace("{{trace_id}}", &sql_string_literal(trace_id))
+            .replace("{{service_filter}}", &service_filter)
+            .replace("{{timestamp_filter}}", timestamp_filter)
+    });
+    approved_query(sql.into_sql())
+}
+
+pub(crate) fn mocker_by_span(
+    span_id: &str,
+    time_window: QueryWindow,
+) -> Result<TrustedSql, TrustedSqlError> {
+    let sql = time_window.scan_with_timestamp_filter("", |timestamp_filter| {
+        MOCKER_BY_SPAN_SQL
+            .trim()
+            .replace("{{span_id}}", &sql_string_literal(span_id))
+            .replace("{{timestamp_filter}}", timestamp_filter)
+    });
+    approved_query(sql.into_sql())
+}
+
+pub(crate) fn mocker_dep_ops(
+    app_id: &str,
+    time_window: QueryWindow,
+) -> Result<TrustedSql, TrustedSqlError> {
+    let sql = time_window.scan_with_timestamp_filter("", |timestamp_filter| {
+        MOCKER_DEP_OPS_SQL
+            .trim()
+            .replace("{{app_id}}", &sql_string_literal(app_id))
+            .replace("{{timestamp_filter}}", timestamp_filter)
+    });
+    approved_query(sql.into_sql())
+}
+
+pub(crate) fn session_traces(
+    session_id: &str,
+    time_window: QueryWindow,
+) -> Result<TrustedSql, TrustedSqlError> {
+    let sql = time_window.scan_with_timestamp_filter("", |timestamp_filter| {
+        SESSION_TRACES_SQL
+            .trim()
+            .replace("{{session_id}}", &sql_string_literal(session_id))
+            .replace("{{timestamp_filter}}", timestamp_filter)
+    });
+    approved_query(sql.into_sql())
+}
+
 fn count_rows(table: &str, predicates: &[String]) -> Result<TrustedSql, TrustedSqlError> {
     approved_query(count_rows_sql(table, &predicates.join(" AND ")))
 }
@@ -317,5 +444,34 @@ mod tests {
                 && get.contains("WHERE config_id = 'cfg-1'")
                 && get.contains("LIMIT 1")
         );
+    }
+
+    #[test]
+    fn telemetry_and_mocker_recipes_render_bounded_trusted_sql() {
+        let w = sample_window();
+        for sql in [
+            logs_by_trace("tr'1", w).expect("logs_by_trace"),
+            logs_by_source("ap'p", w).expect("logs_by_source"),
+            metrics_by_name("http.server.requests", w).expect("metrics_by_name"),
+            observed_attribute_keys(false, w).expect("observed_logs"),
+            observed_attribute_keys(true, w).expect("observed_metrics"),
+            mockers_by_trace("tr1", Some("svc'1"), w).expect("mockers_by_trace filtered"),
+            mockers_by_trace("tr1", None, w).expect("mockers_by_trace unfiltered"),
+            mocker_by_span("sp1", w).expect("mocker_by_span"),
+            mocker_dep_ops("svc'1", w).expect("mocker_dep_ops"),
+            session_traces("ses'1", w).expect("session_traces"),
+        ] {
+            assert_bare_timestamp_bounds(sql.as_str());
+        }
+        let mbt = mockers_by_trace("tr1", Some("svc'1"), w)
+            .unwrap()
+            .as_str()
+            .to_string();
+        assert!(mbt.contains("service_name = 'svc''1'"));
+        let unfilt = mockers_by_trace("tr1", None, w)
+            .unwrap()
+            .as_str()
+            .to_string();
+        assert!(!unfilt.contains("AND (service_name ="));
     }
 }

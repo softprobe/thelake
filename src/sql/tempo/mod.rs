@@ -531,8 +531,12 @@ fn promoted_attr_expr(key: &str) -> Option<String> {
             attribute_map_varchar("attributes", "sp.agent.id"),
             attribute_map_varchar("resource_attributes", "sp.agent.id")
         )),
-        "sp.agent.name" => Some(format!(
-            "COALESCE(NULLIF(agent_name, ''), {}, {})",
+        "agent.name" | "gen_ai.agent.name" | "sp.agent.name" => Some(format!(
+            "COALESCE(NULLIF(agent_name, ''), {}, {}, {}, {}, {}, {})",
+            attribute_map_varchar("attributes", "agent.name"),
+            attribute_map_varchar("resource_attributes", "agent.name"),
+            attribute_map_varchar("attributes", "gen_ai.agent.name"),
+            attribute_map_varchar("resource_attributes", "gen_ai.agent.name"),
             attribute_map_varchar("attributes", "sp.agent.name"),
             attribute_map_varchar("resource_attributes", "sp.agent.name")
         )),
@@ -555,8 +559,10 @@ fn resource_attribute_value(key: &str) -> String {
             "COALESCE(NULLIF(agent_id, ''), {})",
             attribute_map_varchar("resource_attributes", "sp.agent.id")
         ),
-        "sp.agent.name" => format!(
-            "COALESCE(NULLIF(agent_name, ''), {})",
+        "agent.name" | "gen_ai.agent.name" | "sp.agent.name" => format!(
+            "COALESCE(NULLIF(agent_name, ''), {}, {}, {})",
+            attribute_map_varchar("resource_attributes", "agent.name"),
+            attribute_map_varchar("resource_attributes", "gen_ai.agent.name"),
             attribute_map_varchar("resource_attributes", "sp.agent.name")
         ),
         _ => attribute_map_varchar("resource_attributes", key),
@@ -590,6 +596,9 @@ fn tag_value_sql(key: &str) -> String {
         "kind" => "span_kind".to_string(),
         "status" => "status_code".to_string(),
         "service.name" => promoted_attr_expr("service.name").expect("service.name mapping"),
+        "agent.name" | "gen_ai.agent.name" | "sp.agent.name" => {
+            promoted_attr_expr(key).expect("agent.name mapping")
+        }
         _ => span_attribute_value(key),
     }
 }
@@ -1121,7 +1130,7 @@ mod tests {
         assert!(!filter_head.contains("events"));
 
         let promo_sel = crate::compat::tempo::traceql::parse_traceql(
-            r#"{ span.sp.observation.type = "llm" && span.gen_ai.request.model = "gpt-4o" && span.gen_ai.provider.name = "openai" && span.sp.user.id = "u1" && span.sp.session.id = "s1" && .gen_ai.request.model = "gpt-4o" && .gen_ai.provider.name = "openai" && .sp.user.id = "u1" && .sp.agent.id = "a1" && .sp.agent.name = "bot" && resource.sp.agent.id = "a1" && resource.sp.agent.name = "bot" }"#,
+            r#"{ span.sp.observation.type = "llm" && span.gen_ai.request.model = "gpt-4o" && span.gen_ai.provider.name = "openai" && span.sp.user.id = "u1" && span.sp.session.id = "s1" && .gen_ai.request.model = "gpt-4o" && .gen_ai.provider.name = "openai" && .sp.user.id = "u1" && .sp.agent.id = "a1" && .sp.agent.name = "bot" && .agent.name = "bot" && resource.sp.agent.id = "a1" && resource.sp.agent.name = "bot" && resource.agent.name = "bot" }"#,
         )
         .unwrap();
         let promo_sql = trace_scan_sql(windowed(&empty, Some(&promo_sel), None, None, 5), None)
@@ -1131,6 +1140,14 @@ mod tests {
         assert!(promo_sql.as_str().contains("agent_id"));
         assert!(promo_sql.as_str().contains("agent_name"));
         assert!(!promo_sql.as_str().contains("json_extract_string"));
+
+        let agent_vals_sql =
+            tag_values_sql("agent.name", Some(START_NS), Some(END_NS), 50).expect("agent values");
+        assert!(
+            agent_vals_sql.as_str().contains("agent_name"),
+            "agent.name tag values must query promoted agent_name: {}",
+            agent_vals_sql.as_str()
+        );
 
         let inst_cmp = crate::compat::tempo::traceql::parse_traceql(
             r#"{ instrumentation.version != "0" && instrumentation.version > "1" && instrumentation.version < "9" }"#,

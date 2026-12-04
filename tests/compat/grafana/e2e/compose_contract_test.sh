@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 COMPOSE_FILE="$ROOT_DIR/tests/compat/grafana/docker-compose.ci.yml"
 
-for service in auth-mock postgres minio softprobe grafana-seed grafana; do
+for service in auth-mock postgres softprobe grafana-seed grafana; do
   grep -Eq "^  ${service}:$" "$COMPOSE_FILE" || {
     echo "missing self-contained Grafana service: $service" >&2
     exit 1

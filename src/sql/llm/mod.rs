@@ -761,10 +761,11 @@ fn expr_agent_name_attr() -> String {
     use crate::models::attr_keys::{traceloop, AGENT_NAME_PRECEDENCE};
     let obs = expr_observation_type();
     let entity = non_empty_attr("attributes", traceloop::ENTITY_NAME);
-    let mut exprs = Vec::with_capacity(AGENT_NAME_PRECEDENCE.len() + 2);
+    let mut exprs = Vec::with_capacity(AGENT_NAME_PRECEDENCE.len() * 2 + 2);
     exprs.push(non_empty_col("agent_name"));
     for key in AGENT_NAME_PRECEDENCE {
         exprs.push(non_empty_attr("attributes", key));
+        exprs.push(non_empty_attr("resource_attributes", key));
     }
     exprs.push(format!(
         "CASE WHEN COALESCE({obs}, '') = 'agent' THEN {entity} ELSE NULL END"
@@ -1232,5 +1233,46 @@ mod tests {
             })
             .expect("trace row");
         assert_eq!(trace_row, (3, 1, Some(200), Some(50), Some(270)));
+    }
+
+    #[test]
+    fn session_search_resolves_resource_agent_name_without_agent_id_column() {
+        let conn = open_duckdb_with_traces_and_scores();
+        conn.execute_batch(
+            r#"INSERT INTO traces (
+               session_id, trace_id, span_id, parent_span_id, app_id, message_type, span_kind,
+               timestamp, end_timestamp, attributes, resource_attributes, events, status_code, status_message
+             ) VALUES (
+               'ses_res_agent', 'tr_res_agent', 'sp_1', NULL, 'demo-ota', 'HTTP POST', 'Server',
+               TIMESTAMP_NS '2026-07-18 12:00:00', TIMESTAMP_NS '2026-07-18 12:00:01',
+               JSON '{}'::VARIANT,
+               JSON '{"service.name": "demo-ota", "agent.name": "concierge-agent"}'::VARIANT,
+               JSON '[]'::VARIANT, 'OK', NULL
+             )"#,
+        )
+        .expect("insert");
+        let from = Utc.with_ymd_and_hms(2026, 7, 18, 0, 0, 0).unwrap();
+        let to = Utc.with_ymd_and_hms(2026, 7, 19, 0, 0, 0).unwrap();
+        let sql = compile_session_search_sql(
+            &SessionSearchRequest {
+                from,
+                to,
+                user_id: None,
+                agent_name: Some("concierge-agent".into()),
+                model_name: None,
+                has_errors: None,
+                roots_only: false,
+                order_by: SessionOrderBy::StartTime,
+                order: SortDirection::Desc,
+                limit: Some(10),
+                cursor: None,
+            },
+            10,
+        )
+        .expect("search sql");
+        let got: Option<String> = conn
+            .query_row(&sql, [], |row| row.get("agent_name"))
+            .expect("query row");
+        assert_eq!(got.as_deref(), Some("concierge-agent"));
     }
 }
