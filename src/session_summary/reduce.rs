@@ -504,14 +504,23 @@ fn filter_still_owned(
     claims: &[DirtyClaim],
     rows: &[SummaryRow],
 ) -> (Vec<DirtyClaim>, Vec<SummaryRow>) {
+    let still_owned_ids: std::collections::HashSet<String> = claims
+        .iter()
+        .filter(|claim| {
+            owned_generations
+                .get(&claim.session_id)
+                .is_some_and(|generation| *generation == claim.generation)
+        })
+        .map(|claim| claim.session_id.clone())
+        .collect();
     let still_owned_claims: Vec<DirtyClaim> = claims
         .iter()
-        .filter(|claim| owned_generations.contains_key(&claim.session_id))
+        .filter(|claim| still_owned_ids.contains(&claim.session_id))
         .cloned()
         .collect();
     let still_owned_rows: Vec<SummaryRow> = rows
         .iter()
-        .filter(|row| owned_generations.contains_key(&row.session_id))
+        .filter(|row| still_owned_ids.contains(&row.session_id))
         .cloned()
         .collect();
     (still_owned_claims, still_owned_rows)
@@ -849,7 +858,7 @@ mod tests {
     }
 
     #[test]
-    fn filter_still_owned_keeps_bumped_generation_and_drops_expired_claims() {
+    fn filter_still_owned_drops_bumped_generation_and_expired_claims() {
         let now = Utc::now();
         let claims = vec![
             DirtyClaim {
@@ -904,14 +913,14 @@ mod tests {
                 .iter()
                 .map(|c| c.session_id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["s-unchanged", "s-redirtied"]
+            vec!["s-unchanged"]
         );
         assert_eq!(
             kept_rows
                 .iter()
                 .map(|r| r.session_id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["s-unchanged", "s-redirtied"]
+            vec!["s-unchanged"]
         );
     }
 }
