@@ -75,9 +75,14 @@ if [[ "${cargo_rc}" -ne 0 ]]; then
   exit "${cargo_rc}"
 fi
 
-# Example: Executable tests/tests.rs (/abs/or/rel/target/debug/deps/tests-abc123)
+# Example (Cargo 1.92): Executable tests/tests.rs (target/debug/deps/tests-abc123)
+# Cargo 1.100 prints the same target under build/<pkg>/<hash>/out/tests-<hash>.
+# Strip ANSI so a colored "Executable" token still matches.
 TEST_BIN="$(
   awk -v name="${test_name}" '
+    {
+      gsub(/\033\[[0-9;]*[A-Za-z]/, "")
+    }
     $1 == "Executable" && match($0, /\([^)]+\)/) {
       bin = substr($0, RSTART + 1, RLENGTH - 2)
       n = split(bin, parts, "/")
@@ -93,11 +98,15 @@ TEST_BIN="$(
 )" || true
 
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+if [[ -n "${TEST_BIN}" && "${TEST_BIN}" != /* && "${TEST_BIN}" == target/* && "${TARGET_DIR}" != "target" ]]; then
+  TEST_BIN="${TARGET_DIR}/${TEST_BIN#target/}"
+fi
 
 if [[ -z "${TEST_BIN}" || ! -x "${TEST_BIN}" ]]; then
-  # Fallback: newest executable matching deps/<name>-*
+  # Fallback: newest executable. Cargo 1.100 keeps it under build/*/out/, older cargo under deps/.
   TEST_BIN="$(
-    find "${TARGET_DIR}" -type f -path "*/deps/${test_name}-*" ! -name "*.d" ! -name "*.rlib" ! -name "*.rmeta" 2>/dev/null \
+    find "${TARGET_DIR}" -type f \( -path "*/deps/${test_name}-*" -o -path "*/out/${test_name}-*" \) \
+      ! -name "*.d" ! -name "*.rlib" ! -name "*.rmeta" 2>/dev/null \
       | while read -r p; do
           if [[ -x "$p" ]]; then
             echo "$(stat -f '%m' "$p" 2>/dev/null || stat -c '%Y' "$p" 2>/dev/null) $p"
