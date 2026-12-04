@@ -13,6 +13,7 @@ pub mod fields;
 pub mod health;
 pub mod ingest;
 pub(crate) mod mapping;
+mod otlp_json;
 pub mod scores;
 pub mod sessions;
 pub mod traces;
