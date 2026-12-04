@@ -337,10 +337,10 @@ pub mod conformance {
             0x1f83d9ab,
             0x5be0cd19,
         ];
-        for chunk in message.chunks_exact(64) {
+        for chunk in message.as_chunks::<64>().0 {
             let mut w = [0u32; 64];
-            for (index, bytes) in chunk.chunks_exact(4).take(16).enumerate() {
-                w[index] = u32::from_be_bytes(bytes.try_into().unwrap());
+            for (index, bytes) in chunk.as_chunks::<4>().0.iter().enumerate() {
+                w[index] = u32::from_be_bytes(*bytes);
             }
             for index in 16..64 {
                 let s0 = w[index - 15].rotate_right(7)

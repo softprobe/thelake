@@ -737,7 +737,7 @@ pub async fn build_recommendations(
                     && !promoted.contains(&(u.source, u.attribute_key.clone()))
             })
             .collect();
-        candidates.sort_by(|a, b| b.query_count.cmp(&a.query_count));
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.query_count));
         candidates.truncate(MAX_CANDIDATES_PER_TABLE);
         if candidates.is_empty() {
             continue;
@@ -759,7 +759,7 @@ pub async fn build_recommendations(
                 Err(_) => parse_stats_result(None, candidates.len()),
             };
 
-        for (candidate, stats) in candidates.into_iter().zip(stats_vec.into_iter()) {
+        for (candidate, stats) in candidates.into_iter().zip(stats_vec) {
             if stats.sampled_rows == 0 || stats.non_null_count == 0 {
                 continue;
             }

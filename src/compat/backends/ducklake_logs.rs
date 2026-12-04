@@ -290,7 +290,7 @@ impl LogsQueryBackend for DuckLakeLogsBackend {
             .flatten()
             .collect::<Vec<_>>();
         enforce_stream_cap(&hits, ctx.limits.max_series)?;
-        hits.sort_by(|a, b| a.timestamp_ns.cmp(&b.timestamp_ns));
+        hits.sort_by_key(|a| a.timestamp_ns);
         if request.direction == LogDirection::Backward {
             hits.reverse();
         }
