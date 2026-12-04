@@ -1,0 +1,60 @@
+image:
+  repository: softprobe/thelake
+  tag: staging-413c24c277065a3f40d06475d342235196794e5a
+  pullPolicy: IfNotPresent
+
+gcs:
+  bucket: softprobe-thelake
+  prefix: bench/default
+  region: us-central1
+  hmacAccessKeyId: ""
+  hmacSecret: ""
+
+auth:
+  adminApiKey: dev-admin
+  assertionHmacSecret: dev-assertion
+
+ducklake:
+  metadataSchema: thelake_bench
+  catalogAlias: softprobe_bench
+  dataInliningRowLimit: 500
+  workspaceScopeMode: isolated
+
+writer:
+  replicas: 1
+  resources:
+    requests:
+      cpu: "2"
+      memory: "4Gi"
+    limits:
+      cpu: "2"
+      memory: "4Gi"
+  writerPoolSize: 4
+  flushIntervalSeconds: 2
+  bufferSizeMb: 256
+  maintenanceEnabled: true
+  maintenanceIntervalSeconds: 60
+
+reader:
+  replicas: 1
+  resources:
+    requests:
+      cpu: "2"
+      memory: "4Gi"
+    limits:
+      cpu: "2"
+      memory: "4Gi"
+  queryMaxConnections: 10
+
+postgres:
+  image: postgres:17
+  storageSize: 20Gi
+  maxConnections: 100
+  sharedBuffers: 1GB
+  resources:
+    requests:
+      cpu: "2"
+      memory: "4Gi"
+    limits:
+      cpu: "2"
+      memory: "4Gi"
