@@ -107,12 +107,7 @@ pub async fn create_router(
     config: Arc<Config>,
     control_plane: Option<ControlPlaneRuntime>,
 ) -> anyhow::Result<(Router, AppState)> {
-    create_router_with_roles(
-        config,
-        control_plane,
-        &crate::roles::ThelakeRoleSet::all(),
-    )
-    .await
+    create_router_with_roles(config, control_plane, &crate::roles::ThelakeRoleSet::all()).await
 }
 
 /// Role-filtered HTTP router + [`AppState`].

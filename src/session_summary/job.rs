@@ -113,13 +113,15 @@ impl Job for SessionSummaryRebuildJob {
         let to = Utc::now();
         let from = to - ChronoDuration::seconds(self.cfg.max_reduce_span_seconds as i64);
         let cancel_token = crate::storage::ducklake::QueryCancelToken::new();
-        let rebuild = self.maintenance.rebuild_session_summary_for_key_cancellable(
-            scope_key,
-            from,
-            to,
-            self.cfg.max_reduce_span_seconds,
-            cancel_token.clone(),
-        );
+        let rebuild = self
+            .maintenance
+            .rebuild_session_summary_for_key_cancellable(
+                scope_key,
+                from,
+                to,
+                self.cfg.max_reduce_span_seconds,
+                cancel_token.clone(),
+            );
         tokio::pin!(rebuild);
         tokio::select! {
             result = &mut rebuild => result.map(|_| ()),

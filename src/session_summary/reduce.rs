@@ -489,14 +489,9 @@ pub(crate) async fn publish_claimed_summary_rows(
     upsert_summary_rows_on(&tx, metadata_schema, workspace_id, &still_owned_rows).await?;
     let upsert_elapsed = upsert_started.elapsed();
     let ack_started = std::time::Instant::now();
-    let acked = ack_dirty_in_transaction(
-        &tx,
-        &schema,
-        workspace_id,
-        &still_owned_claims,
-        claim_token,
-    )
-    .await?;
+    let acked =
+        ack_dirty_in_transaction(&tx, &schema, workspace_id, &still_owned_claims, claim_token)
+            .await?;
     let ack_elapsed = ack_started.elapsed();
     tx.commit()
         .await
