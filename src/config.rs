@@ -208,6 +208,9 @@ pub struct IngestConfig {
     /// Clamped to 3600s. Prevents a hung INSERT from stalling a signal forever.
     #[serde(default = "default_ingest_write_timeout_seconds")]
     pub write_timeout_seconds: u64,
+    /// Maximum concurrent background flushes per signal worker (`1..=16`).
+    #[serde(default = "default_ingest_max_concurrent_flushes")]
+    pub max_concurrent_flushes: usize,
 }
 
 impl Default for IngestConfig {
@@ -216,6 +219,7 @@ impl Default for IngestConfig {
             flush_interval_seconds: default_ingest_flush_interval_seconds(),
             buffer_size_mb: default_ingest_buffer_size_mb(),
             write_timeout_seconds: default_ingest_write_timeout_seconds(),
+            max_concurrent_flushes: default_ingest_max_concurrent_flushes(),
         }
     }
 }
@@ -232,12 +236,24 @@ fn default_ingest_write_timeout_seconds() -> u64 {
     60
 }
 
+fn default_ingest_max_concurrent_flushes() -> usize {
+    2
+}
+
 /// Absolute ceiling for [`IngestConfig::write_timeout_seconds`].
 pub const ABSOLUTE_MAX_WRITE_TIMEOUT_SECONDS: u64 = 3600;
+
+/// Absolute ceiling for [`IngestConfig::max_concurrent_flushes`].
+pub const ABSOLUTE_MAX_CONCURRENT_FLUSHES: usize = 16;
 
 /// Clamp soft write timeout (`0` = disabled).
 pub fn resolve_write_timeout_seconds(secs: u64) -> u64 {
     secs.min(ABSOLUTE_MAX_WRITE_TIMEOUT_SECONDS)
+}
+
+/// Clamp concurrent background flushes per signal worker (`1..=16`).
+pub fn resolve_max_concurrent_flushes(n: usize) -> usize {
+    n.clamp(1, ABSOLUTE_MAX_CONCURRENT_FLUSHES)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -682,6 +698,7 @@ ducklake:
         assert_eq!(c.ingest.flush_interval_seconds, 0);
         assert_eq!(c.ingest.buffer_size_mb, 256);
         assert_eq!(c.ingest.write_timeout_seconds, 60);
+        assert_eq!(c.ingest.max_concurrent_flushes, 2);
     }
 
     #[test]
@@ -710,6 +727,7 @@ ingest:
         assert_eq!(c.ingest.flush_interval_seconds, 2);
         assert_eq!(c.ingest.buffer_size_mb, 256);
         assert_eq!(c.ingest.write_timeout_seconds, 60);
+        assert_eq!(c.ingest.max_concurrent_flushes, 2);
     }
 
     #[test]
@@ -744,6 +762,25 @@ ingest:
             ABSOLUTE_MAX_WRITE_TIMEOUT_SECONDS
         );
         assert_eq!(resolve_write_timeout_seconds(0), 0);
+    }
+
+    #[test]
+    fn ingest_max_concurrent_flushes_parses_and_clamps() {
+        let yaml = r#"
+ducklake:
+  metadata_path: /tmp/meta.sqlite
+  data_path: /tmp/data/
+ingest:
+  max_concurrent_flushes: 4
+"#;
+        let c: Config = serde_yaml::from_str(yaml).expect("ingest ok");
+        assert_eq!(c.ingest.max_concurrent_flushes, 4);
+        assert_eq!(super::resolve_max_concurrent_flushes(0), 1);
+        assert_eq!(super::resolve_max_concurrent_flushes(4), 4);
+        assert_eq!(
+            super::resolve_max_concurrent_flushes(super::ABSOLUTE_MAX_CONCURRENT_FLUSHES + 10),
+            super::ABSOLUTE_MAX_CONCURRENT_FLUSHES
+        );
     }
 
     #[test]
