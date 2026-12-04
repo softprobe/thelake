@@ -9,7 +9,9 @@ use arrow::array::{
 use arrow::datatypes::{Field, Schema};
 use arrow::record_batch::RecordBatch;
 use chrono::NaiveDate;
-use parquet_variant::{BuilderSpecificState, ListBuilder, ObjectBuilder, Variant, VariantBuilderExt};
+use parquet_variant::{
+    BuilderSpecificState, ListBuilder, ObjectBuilder, Variant, VariantBuilderExt,
+};
 use parquet_variant_compute::VariantArrayBuilder;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -543,7 +545,8 @@ fn spans_to_record_batch_inner(
     schema: &Schema,
     direct_variant: bool,
 ) -> Result<RecordBatch> {
-    let mut schema_fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+    let mut schema_fields: Vec<Field> =
+        schema.fields().iter().map(|f| f.as_ref().clone()).collect();
     let schema_metadata = schema.metadata().clone();
 
     let num_spans = spans.len();
@@ -928,9 +931,7 @@ where
     for map in maps {
         let mut obj = builder.new_object();
         for (key, value) in map {
-            if filter_reserved
-                && key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX)
-            {
+            if filter_reserved && key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX) {
                 continue;
             }
             if let Some(payload) = crate::models::strip_nested_json_prefix(value) {
@@ -1414,10 +1415,8 @@ mod tests {
 
         let mut span = span_at(1_700_000_000_000_000_000, 1_700_000_000_000_000_001);
         span.attributes.insert("http.method".into(), "GET".into());
-        span.attributes.insert(
-            "__softprobe.links".into(),
-            r#"[{"traceId":"abc"}]"#.into(),
-        );
+        span.attributes
+            .insert("__softprobe.links".into(), r#"[{"traceId":"abc"}]"#.into());
         span.attributes.insert(
             "gen_ai.usage".into(),
             r#"sp.json:{"input_tokens":42,"ok":true,"tags":["a",1]}"#.into(),
@@ -1438,8 +1437,18 @@ mod tests {
         assert_eq!(actual_obj.get("http.method"), Some(Variant::from("GET")));
         assert_eq!(actual_obj.get("__softprobe.links"), None);
         assert_eq!(
-            actual_obj.get("gen_ai.usage").unwrap().as_object().unwrap().get("input_tokens"),
-            expected_obj.get("gen_ai.usage").unwrap().as_object().unwrap().get("input_tokens")
+            actual_obj
+                .get("gen_ai.usage")
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .get("input_tokens"),
+            expected_obj
+                .get("gen_ai.usage")
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .get("input_tokens")
         );
 
         let expected_res = json_to_variant(json_batch.column(12)).unwrap();
