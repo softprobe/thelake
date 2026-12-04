@@ -385,20 +385,28 @@ fn build_promoted_columns_for_spans(
             // Auth-stamped Softprobe agent identity — never trust client attributes.
             "agent_id" => spans.iter().map(|span| span.agent_id.clone()).collect(),
             "agent_name" => spans.iter().map(|span| span.agent_name.clone()).collect(),
-            "service_name" => spans
-                .iter()
-                .map(|span| {
-                    span.attributes
-                        .get("service_name")
-                        .map(|s| s.trim())
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            let app_id = span.app_id.trim();
-                            (!app_id.is_empty() && app_id != "unknown").then(|| app_id.to_owned())
-                        })
-                })
-                .collect(),
+            "service_name" => {
+                let reserved_key = format!(
+                    "{}service_name",
+                    crate::models::span::RESERVED_PROMOTED_ATTRIBUTE_PREFIX
+                );
+                spans
+                    .iter()
+                    .map(|span| {
+                        span.attributes
+                            .get(&reserved_key)
+                            .or_else(|| span.attributes.get("service_name"))
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                let app_id = span.app_id.trim();
+                                (!app_id.is_empty() && app_id != "unknown")
+                                    .then(|| app_id.to_owned())
+                            })
+                    })
+                    .collect()
+            }
             _ => {
                 let reserved_key = format!(
                     "{}{}",
@@ -942,7 +950,12 @@ fn resolve_log_service_name(log: &Log) -> Option<String> {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
-    pick(&log.attributes, "service_name")
+    let reserved_key = format!(
+        "{}service_name",
+        crate::models::span::RESERVED_PROMOTED_ATTRIBUTE_PREFIX
+    );
+    pick(&log.attributes, &reserved_key)
+        .or_else(|| pick(&log.attributes, "service_name"))
         .or_else(|| pick(&log.resource_attributes, "service.name"))
         .or_else(|| pick(&log.resource_attributes, "service_name"))
         .or_else(|| pick(&log.attributes, "service.name"))

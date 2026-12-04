@@ -658,6 +658,24 @@ columns:
     )
     .expect("ingest through both shared workspaces after global promotion");
 
+    let query_promoted_log_column = |trace_id: &str| -> Option<String> {
+        let conn = crate::util::scope::open_attached_warehouse(
+            config.ducklake.metadata_path.clone(),
+            config.ducklake.data_path.clone(),
+            shared_schema.clone(),
+            config.ducklake.data_inlining_row_limit,
+        );
+        conn.query_row(
+            &format!(
+                "SELECT shared_scope_test_column FROM softprobe.{}.logs WHERE trace_id = ? LIMIT 1",
+                shared_schema
+            ),
+            [trace_id],
+            |row| row.get(0),
+        )
+        .expect("query promoted log column")
+    };
+
     let (promoted_status_a, promoted_details_a) =
         typed_details(&router, &workspace_a, &promoted_trace_a).await;
     assert_eq!(
@@ -666,8 +684,12 @@ columns:
         "workspace A promoted query: {promoted_details_a}"
     );
     assert_eq!(
-        promoted_details_a["logs"][0]["attributes"]["shared_scope_test_column"],
+        promoted_details_a["logs"][0]["attributes"]["shared.scope.test"],
         promoted_value
+    );
+    assert_eq!(
+        query_promoted_log_column(&promoted_trace_a).as_deref(),
+        Some(promoted_value)
     );
     let (promoted_status_b, promoted_details_b) =
         typed_details(&router, &workspace_b, &promoted_trace_b).await;
@@ -677,8 +699,12 @@ columns:
         "workspace B promoted query: {promoted_details_b}"
     );
     assert_eq!(
-        promoted_details_b["logs"][0]["attributes"]["shared_scope_test_column"],
+        promoted_details_b["logs"][0]["attributes"]["shared.scope.test"],
         promoted_value
+    );
+    assert_eq!(
+        query_promoted_log_column(&promoted_trace_b).as_deref(),
+        Some(promoted_value)
     );
 
     let business_manifest = r#"
@@ -772,7 +798,12 @@ columns:
         "restart query: {restart_details}"
     );
     assert_eq!(
-        restart_details["logs"][0]["attributes"]["shared_scope_test_column"], promoted_value,
+        restart_details["logs"][0]["attributes"]["shared.scope.test"], promoted_value,
+        "source attribute must be preserved after reset"
+    );
+    assert_eq!(
+        query_promoted_log_column(&restarted_trace).as_deref(),
+        Some(promoted_value),
         "telemetry promotion must be replayed after reset"
     );
     assert!(

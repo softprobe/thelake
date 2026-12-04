@@ -21,6 +21,8 @@ use uuid::Uuid;
 const MULTIPART_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
 const MULTIPART_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 const MULTIPART_MAX_CONCURRENCY: usize = 4;
+const TARGET_ROW_GROUP_BYTES: usize = 7 * 1024 * 1024;
+const ROW_GROUP_SLICE_ROWS: usize = 256;
 
 pub(super) struct EncodedParquet {
     pub bytes: Bytes,
@@ -29,20 +31,17 @@ pub(super) struct EncodedParquet {
 
 pub(super) fn encode_otlp_variant_parquet(
     table_name: &str,
-    batches: &[RecordBatch],
+    batch: &RecordBatch,
     zstd_level: i32,
 ) -> Result<EncodedParquet> {
-    if batches.is_empty() {
-        return Err(anyhow!("cannot encode empty RecordBatch slice"));
+    if batch.num_rows() == 0 {
+        return Err(anyhow!("cannot encode empty RecordBatch"));
     }
 
-    let partition = extract_partition_date(&batches[0]);
-    let mut converted_batches = Vec::with_capacity(batches.len());
-    for batch in batches {
-        converted_batches.push(convert_variant_columns(table_name, batch)?);
-    }
+    let partition = extract_partition_date(batch);
+    let converted = convert_variant_columns(table_name, batch)?;
 
-    let schema = converted_batches[0].schema();
+    let schema = converted.schema();
     let mut buffer = Vec::new();
     let level = ZstdLevel::try_new(zstd_level)
         .map_err(|e| anyhow!("invalid Parquet zstd compression level {zstd_level}: {e}"))?;
@@ -50,8 +49,19 @@ pub(super) fn encode_otlp_variant_parquet(
         .set_compression(Compression::ZSTD(level))
         .build();
     let mut writer = ArrowWriter::try_new(&mut buffer, schema, Some(props))?;
-    for batch in &converted_batches {
-        writer.write(batch)?;
+    let total_rows = converted.num_rows();
+    let mut offset = 0;
+    let mut group_uncompressed_bytes = 0usize;
+    while offset < total_rows {
+        let len = (total_rows - offset).min(ROW_GROUP_SLICE_ROWS);
+        let slice = converted.slice(offset, len);
+        group_uncompressed_bytes += slice.get_array_memory_size();
+        writer.write(&slice)?;
+        offset += len;
+        if offset < total_rows && group_uncompressed_bytes >= TARGET_ROW_GROUP_BYTES {
+            writer.flush()?;
+            group_uncompressed_bytes = 0;
+        }
     }
     writer.close()?;
 
@@ -116,7 +126,7 @@ pub(super) async fn upload_parquet_to_warehouse(
     let file_name = format!("thelake-{}.parquet", Uuid::new_v4());
     let rel_path = match encoded.partition {
         Some((year, month, day)) => format!(
-            "{}/{table_name}/year={year:04}/month={month:02}/day={day:02}/{file_name}",
+            "{}/{table_name}/year={year:04}/month={month}/day={day}/{file_name}",
             scope.pg_namespace()
         ),
         None => format!("{}/{table_name}/{file_name}", scope.pg_namespace()),
@@ -248,7 +258,7 @@ mod tests {
             .insert("http.method".to_string(), "POST".to_string());
         let schema = TraceTable::schema_with_promoted_columns(&[]);
         let batches = Span::to_record_batches_by_date(vec![span], &schema).unwrap();
-        let encoded = encode_otlp_variant_parquet("traces", &batches, 1).unwrap();
+        let encoded = encode_otlp_variant_parquet("traces", &batches[0], 1).unwrap();
 
         let out_file = data_dir.join("main/traces/year=2025/month=12/day=03/test.parquet");
         std::fs::create_dir_all(out_file.parent().unwrap()).unwrap();

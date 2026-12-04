@@ -394,40 +394,67 @@ impl DuckLakeWriter {
 
         let deduplicate_scores =
             table_name == ScoreTable::table_name() || table_name == ScoreConfigTable::table_name();
-        if !deduplicate_scores && is_otlp_table(table_name) {
+        let inlining_limit = pool
+            .config()
+            .ducklake
+            .data_inlining_row_limit
+            .unwrap_or(500);
+        let rows: usize = record_batches.iter().map(|b| b.num_rows()).sum();
+        if !deduplicate_scores
+            && is_otlp_table(table_name)
+            && (inlining_limit == 0 || rows > inlining_limit as usize)
+        {
             let t_total = std::time::Instant::now();
-            let rows: usize = record_batches.iter().map(|b| b.num_rows()).sum();
             let table_name_for_encode = table_name.to_string();
             let t_encode = std::time::Instant::now();
-            let encoded = tokio::task::spawn_blocking(move || {
-                super::direct_parquet::encode_otlp_variant_parquet(
-                    &table_name_for_encode,
-                    &record_batches,
-                    1,
-                )
+            let encoded_partitions = tokio::task::spawn_blocking(move || {
+                record_batches
+                    .iter()
+                    .map(|batch| {
+                        super::direct_parquet::encode_otlp_variant_parquet(
+                            &table_name_for_encode,
+                            batch,
+                            1,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()
             })
             .await
             .map_err(|e| anyhow!("direct Parquet encode task join failed: {e}"))??;
             let encode_ms = t_encode.elapsed().as_millis();
-            let parquet_bytes = encoded.bytes.len();
+            let parquet_bytes: usize = encoded_partitions.iter().map(|p| p.bytes.len()).sum();
             let t_upload = std::time::Instant::now();
-            let file_uri = super::direct_parquet::upload_parquet_to_warehouse(
-                pool.config(),
-                scope,
-                table_name,
-                encoded,
-            )
-            .await?;
+            let mut file_uris = Vec::with_capacity(encoded_partitions.len());
+            for encoded in encoded_partitions {
+                let file_uri = super::direct_parquet::upload_parquet_to_warehouse(
+                    pool.config(),
+                    scope,
+                    table_name,
+                    encoded,
+                )
+                .await?;
+                file_uris.push(file_uri);
+            }
             let upload_ms = t_upload.elapsed().as_millis();
-            let sql = crate::sql::writer::add_data_files_sql(
-                scope.attach_alias(),
-                scope.pg_namespace(),
-                table_name,
-                &escape_sql_literal(&file_uri),
-            );
+            let sqls = file_uris
+                .iter()
+                .map(|file_uri| {
+                    crate::sql::writer::add_data_files_sql(
+                        scope.attach_alias(),
+                        scope.pg_namespace(),
+                        table_name,
+                        &escape_sql_literal(file_uri),
+                    )
+                })
+                .collect::<Vec<_>>();
             let t_register = std::time::Instant::now();
             let res = tokio::task::spawn_blocking(move || {
-                pool.with_writer(|conn| crate::sql::execute_batch_for_parquet_ingest(conn, &sql))
+                pool.with_writer(|conn| {
+                    for sql in &sqls {
+                        crate::sql::execute_batch_for_parquet_ingest(conn, sql)?;
+                    }
+                    Ok(())
+                })
             })
             .await
             .map_err(|e| anyhow!("DuckLake add_data_files task join failed: {e}"))?;
