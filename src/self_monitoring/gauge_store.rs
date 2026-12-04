@@ -38,7 +38,7 @@ pub fn sub_ingest_pending(n: usize) {
     if n == 0 {
         return;
     }
-    let _ = INGEST_PENDING_BATCHES.fetch_update(
+    let _ = INGEST_PENDING_BATCHES.try_update(
         std::sync::atomic::Ordering::Relaxed,
         std::sync::atomic::Ordering::Relaxed,
         |cur| Some(cur.saturating_sub(n)),

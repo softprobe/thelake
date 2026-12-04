@@ -490,7 +490,7 @@ fn release_budget(pending_bytes: &AtomicUsize, capacity: &Notify, bytes: usize, 
     if bytes > 0 {
         // Saturating: a double-release must not wrap to ~usize::MAX (enqueue
         // would then see "always full").
-        let _ = pending_bytes.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        let _ = pending_bytes.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
             Some(cur.saturating_sub(bytes))
         });
         capacity.notify_waiters();
