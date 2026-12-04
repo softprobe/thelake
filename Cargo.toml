@@ -8,6 +8,7 @@ license = "Apache-2.0"
 repository = "https://github.com/softprobe/hybrid"
 
 [dependencies]
+mimalloc = "0.1"
 # HTTP Server
 axum = { version = "0.8.6", features = ["json", "multipart", "macros", "tokio", "ws"] }
 tokio = { version = "1", features = ["full"] }
