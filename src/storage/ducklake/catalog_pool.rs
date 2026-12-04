@@ -195,6 +195,7 @@ pub(crate) struct CatalogPool {
     writers: WriterPool,
     queries: QueryLane,
     maintenance: MaintenanceLane,
+    session_summary: MaintenanceLane,
     warehouse_store: tokio::sync::OnceCell<super::direct_parquet::WarehouseStore>,
 }
 
@@ -244,6 +245,7 @@ impl CatalogPool {
             writers,
             queries,
             maintenance,
+            session_summary: MaintenanceLane::empty(),
             warehouse_store: tokio::sync::OnceCell::new(),
         }))
     }
@@ -299,6 +301,18 @@ impl CatalogPool {
         f: impl FnOnce(&Connection) -> Result<R>,
     ) -> Result<(R, bool, Duration)> {
         self.maintenance.with_conn(&self.config, &self.access, f)
+    }
+
+    /// Borrow the dedicated session-summary DuckDB session (isolated from
+    /// compaction/metadata maintenance) with optional DuckDB `InterruptHandle`
+    /// cancellation bound to `cancel_token`.
+    pub(crate) fn with_session_summary_cancellable<R>(
+        &self,
+        cancel_token: Option<&QueryCancelToken>,
+        f: impl FnOnce(&Connection) -> Result<R>,
+    ) -> Result<(R, bool, Duration)> {
+        self.session_summary
+            .with_conn_cancellable(&self.config, &self.access, cancel_token, f)
     }
 
     /// Opened DuckDB sessions across all lanes.
@@ -424,6 +438,15 @@ struct MaintenanceLane {
 }
 
 impl MaintenanceLane {
+    fn empty() -> Self {
+        Self {
+            session: Mutex::new(MaintenanceSession {
+                conn: None,
+                cold: true,
+            }),
+        }
+    }
+
     fn open(config: &Config, access: &DuckLakeAccess) -> Result<Self> {
         Ok(Self {
             session: Mutex::new(MaintenanceSession {
@@ -464,11 +487,26 @@ impl MaintenanceLane {
         access: &DuckLakeAccess,
         f: impl FnOnce(&Connection) -> Result<R>,
     ) -> Result<(R, bool, Duration)> {
+        self.with_conn_cancellable(config, access, None, f)
+    }
+
+    fn with_conn_cancellable<R>(
+        &self,
+        config: &Config,
+        access: &DuckLakeAccess,
+        cancel_token: Option<&QueryCancelToken>,
+        f: impl FnOnce(&Connection) -> Result<R>,
+    ) -> Result<(R, bool, Duration)> {
         let started = Instant::now();
         let mut session = self
             .session
             .lock()
             .map_err(|_| anyhow!("maintenance connection lock poisoned"))?;
+        if let Some(token) = cancel_token {
+            if token.is_cancelled() {
+                return Err(anyhow!(QUERY_CANCELLED_MESSAGE));
+            }
+        }
         if session.conn.is_none() {
             session.conn = Some(Self::open_attached(config, access)?);
             session.cold = true;
@@ -476,6 +514,10 @@ impl MaintenanceLane {
         let cold = std::mem::take(&mut session.cold);
         let checkout = started.elapsed();
         let conn = session.conn.as_ref().expect("opened above");
+        let _interrupt_guard = match cancel_token {
+            Some(token) => Some(token.bind_interrupt(conn.interrupt_handle())?),
+            None => None,
+        };
         match f(conn) {
             Ok(value) => Ok((value, cold, checkout)),
             Err(err) => {

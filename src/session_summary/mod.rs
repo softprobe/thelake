@@ -29,7 +29,9 @@ pub use list_query::{
 };
 pub use reduce::validate_rebuild_window;
 pub(crate) use reduce::SummaryRow;
-pub(crate) use reduce::{rebuild_workspace_window, reduce_workspace};
+pub(crate) use reduce::{
+    rebuild_workspace_window, rebuild_workspace_window_cancellable, reduce_workspace,
+};
 
 #[cfg(test)]
 pub(crate) mod test_span;

@@ -103,6 +103,33 @@ impl Job for SessionSummaryRebuildJob {
         rebuild.await?;
         Ok(())
     }
+
+    async fn run_fenced(
+        &self,
+        scope_key: &str,
+        _token: &crate::async_jobs::LeaseToken,
+        mut lease_lost: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
+        let to = Utc::now();
+        let from = to - ChronoDuration::seconds(self.cfg.max_reduce_span_seconds as i64);
+        let cancel_token = crate::storage::ducklake::QueryCancelToken::new();
+        let rebuild = self.maintenance.rebuild_session_summary_for_key_cancellable(
+            scope_key,
+            from,
+            to,
+            self.cfg.max_reduce_span_seconds,
+            cancel_token.clone(),
+        );
+        tokio::pin!(rebuild);
+        tokio::select! {
+            result = &mut rebuild => result.map(|_| ()),
+            changed = lease_lost.changed() => {
+                let _ = changed;
+                cancel_token.cancel();
+                anyhow::bail!("job lease lost")
+            }
+        }
+    }
 }
 
 #[cfg(test)]

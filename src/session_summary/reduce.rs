@@ -477,26 +477,49 @@ pub(crate) async fn publish_claimed_summary_rows(
         .into_iter()
         .map(|row| (row.get(0), row.get(1)))
         .collect();
-    if owned_generations.len() != claims.len()
-        || claims
-            .iter()
-            .any(|claim| owned_generations.get(&claim.session_id) != Some(&claim.generation))
-    {
+    let (still_owned_claims, still_owned_rows) =
+        filter_still_owned(&owned_generations, claims, rows);
+    if still_owned_claims.is_empty() {
         clear_dirty_claims_in_transaction(&tx, &schema, workspace_id, &ids, claim_token).await?;
         tx.commit().await.context("release stale dirty claim")?;
         anyhow::bail!("dirty-row claim expired or was reclaimed before summary publication");
     }
 
     let upsert_started = std::time::Instant::now();
-    upsert_summary_rows_on(&tx, metadata_schema, workspace_id, rows).await?;
+    upsert_summary_rows_on(&tx, metadata_schema, workspace_id, &still_owned_rows).await?;
     let upsert_elapsed = upsert_started.elapsed();
     let ack_started = std::time::Instant::now();
-    let acked = ack_dirty_in_transaction(&tx, &schema, workspace_id, claims, claim_token).await?;
+    let acked = ack_dirty_in_transaction(
+        &tx,
+        &schema,
+        workspace_id,
+        &still_owned_claims,
+        claim_token,
+    )
+    .await?;
     let ack_elapsed = ack_started.elapsed();
     tx.commit()
         .await
         .context("publish claimed summary commit")?;
     Ok((acked, upsert_elapsed, ack_elapsed))
+}
+
+fn filter_still_owned(
+    owned_generations: &std::collections::HashMap<String, i64>,
+    claims: &[DirtyClaim],
+    rows: &[SummaryRow],
+) -> (Vec<DirtyClaim>, Vec<SummaryRow>) {
+    let still_owned_claims: Vec<DirtyClaim> = claims
+        .iter()
+        .filter(|claim| owned_generations.contains_key(&claim.session_id))
+        .cloned()
+        .collect();
+    let still_owned_rows: Vec<SummaryRow> = rows
+        .iter()
+        .filter(|row| owned_generations.contains_key(&row.session_id))
+        .cloned()
+        .collect();
+    (still_owned_claims, still_owned_rows)
 }
 
 /// Reject inverted or oversized rebuild windows (ops + periodic share this).
@@ -533,6 +556,34 @@ pub(crate) async fn rebuild_workspace_window(
     to: DateTime<Utc>,
     max_reduce_span_seconds: u64,
 ) -> Result<usize> {
+    rebuild_workspace_window_cancellable(
+        pool,
+        metadata_schema,
+        config,
+        scope,
+        catalog_pool,
+        workspace_id,
+        from,
+        to,
+        max_reduce_span_seconds,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn rebuild_workspace_window_cancellable(
+    pool: &Pool,
+    metadata_schema: &str,
+    config: &Config,
+    scope: &PhysicalScope,
+    catalog_pool: std::sync::Arc<crate::storage::ducklake::CatalogPool>,
+    workspace_id: &str,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    max_reduce_span_seconds: u64,
+    cancel_token: Option<crate::storage::ducklake::QueryCancelToken>,
+) -> Result<usize> {
     validate_rebuild_window(from, to, max_reduce_span_seconds).map_err(|msg| anyhow!(msg))?;
     let workspace_scoped =
         config.ducklake.workspace_scope_mode == crate::workspace_scope::WorkspaceScopeMode::Shared;
@@ -541,7 +592,7 @@ pub(crate) async fn rebuild_workspace_window(
     let workspace_id_for_lake = workspace_id.to_string();
     let rows = tokio::task::spawn_blocking(move || {
         let workspace_filter = workspace_scoped.then_some(workspace_id_for_lake.as_str());
-        crate::compaction::session_summary_access::aggregate_sessions_from_lake_pooled(
+        crate::compaction::session_summary_access::aggregate_sessions_from_lake_pooled_cancellable(
             &catalog_pool,
             &config,
             &scope,
@@ -549,6 +600,7 @@ pub(crate) async fn rebuild_workspace_window(
             workspace_filter,
             from,
             to,
+            cancel_token.as_ref(),
         )
     })
     .await
@@ -798,6 +850,73 @@ mod tests {
         assert_eq!(
             n, 1,
             "reduce/rebuild must install GCS secret before scanning Parquet"
+        );
+    }
+
+    #[test]
+    fn filter_still_owned_keeps_bumped_generation_and_drops_expired_claims() {
+        let now = Utc::now();
+        let claims = vec![
+            DirtyClaim {
+                session_id: "s-unchanged".into(),
+                min_ts_ns: 1,
+                max_ts_ns: 2,
+                updated_at: now,
+                generation: 1,
+                claim_token: "tok".into(),
+            },
+            DirtyClaim {
+                session_id: "s-redirtied".into(),
+                min_ts_ns: 1,
+                max_ts_ns: 2,
+                updated_at: now,
+                generation: 1,
+                claim_token: "tok".into(),
+            },
+            DirtyClaim {
+                session_id: "s-stolen".into(),
+                min_ts_ns: 1,
+                max_ts_ns: 2,
+                updated_at: now,
+                generation: 1,
+                claim_token: "tok".into(),
+            },
+        ];
+        let rows: Vec<SummaryRow> = claims
+            .iter()
+            .map(|c| SummaryRow {
+                session_id: c.session_id.clone(),
+                start_time_ns: 1,
+                end_time_ns: Some(2),
+                observation_count: 1,
+                error_count: 0,
+                input_tokens: None,
+                output_tokens: None,
+                total_tokens: None,
+                total_cost: None,
+                agent_name: None,
+                user_id: None,
+                model_name: None,
+            })
+            .collect();
+        let mut owned = std::collections::HashMap::new();
+        owned.insert("s-unchanged".to_string(), 1);
+        owned.insert("s-redirtied".to_string(), 2);
+
+        let (kept_claims, kept_rows) = filter_still_owned(&owned, &claims, &rows);
+        assert_eq!(
+            kept_claims
+                .iter()
+                .map(|c| c.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-unchanged", "s-redirtied"]
+        );
+        assert_eq!(
+            kept_rows
+                .iter()
+                .map(|r| r.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-unchanged", "s-redirtied"]
         );
     }
 }

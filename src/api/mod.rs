@@ -107,6 +107,22 @@ pub async fn create_router(
     config: Arc<Config>,
     control_plane: Option<ControlPlaneRuntime>,
 ) -> anyhow::Result<(Router, AppState)> {
+    create_router_with_roles(
+        config,
+        control_plane,
+        &crate::roles::ThelakeRoleSet::all(),
+    )
+    .await
+}
+
+/// Role-filtered HTTP router + [`AppState`].
+///
+/// `/health` and `/ready` are always mounted so worker-only pods pass probes.
+pub async fn create_router_with_roles(
+    config: Arc<Config>,
+    control_plane: Option<ControlPlaneRuntime>,
+    roles: &crate::roles::ThelakeRoleSet,
+) -> anyhow::Result<(Router, AppState)> {
     let shared_mode =
         config.ducklake.workspace_scope_mode == crate::workspace_scope::WorkspaceScopeMode::Shared;
     let workspace_manager =
@@ -132,55 +148,79 @@ pub async fn create_router(
             .open_configured_lake()
             .await
             .map_err(|error| anyhow::anyhow!("shared DuckLake startup gate: {error}"))?;
-        state
-            .workspaces
-            .maintenance_engine()
-            .await?
-            .validate_startup()
-            .await
-            .map_err(|error| anyhow::anyhow!("shared maintenance startup gate: {error}"))?;
+        if roles.has_maintenance() {
+            state
+                .workspaces
+                .maintenance_engine()
+                .await?
+                .validate_startup()
+                .await
+                .map_err(|error| anyhow::anyhow!("shared maintenance startup gate: {error}"))?;
+        }
     }
 
-    let router = Router::new()
+    let mut router = Router::new()
         .route("/health", get(health::health_check))
-        .route("/ready", get(health::ready_check))
-        .route("/openapi.json", get(openapi_spec))
-        .route("/swagger", get(swagger_ui))
-        .route("/v1/traces", post(ingest::ingest_traces))
-        .route("/v1/traces/search", post(traces::search_traces))
-        .route("/v1/traces/details", post(traces::trace_details_post))
-        .route("/v1/traces/{trace_id}", get(traces::get_trace))
-        .route("/v1/spans/search", post(traces::search_spans))
-        .route("/v1/spans/{span_id}", get(traces::get_span))
-        .route("/v1/sessions/search", post(sessions::search_sessions))
-        .route("/v1/sessions/details", post(sessions::session_details_post))
-        .route(
-            "/v1/sessions/summary/rebuild",
-            post(sessions::rebuild_session_summary),
-        )
-        .route("/v1/sessions/{session_id}", get(sessions::get_session))
-        .route(
-            "/v1/sessions/{session_id}/recording",
-            get(sessions::get_session_recording),
-        )
-        .route("/v1/logs", post(ingest::ingest_logs))
-        .route("/v1/scores", post(scores::create_score))
-        .route(
+        .route("/ready", get(health::ready_check));
+
+    if roles.has_ingest() {
+        router = router
+            .route("/v1/traces", post(ingest::ingest_traces))
+            .route("/v1/logs", post(ingest::ingest_logs))
+            .route("/v1/scores", post(scores::create_score));
+    }
+
+    if roles.has_ingest() && roles.has_query() {
+        router = router.route(
             "/v1/score-configs",
             get(scores::list_score_configs).post(scores::create_score_config),
-        )
-        .route("/v1/fields", get(fields::fields))
-        .route("/v1/fields/{field}/values", get(fields::field_values))
-        .route("/v1/query/sql", post(debug_sql::execute_sql))
-        .merge(control::runtime_control_routes())
-        .merge(loki_routes())
-        .merge(tempo_routes())
-        .merge(compat_stub_routes())
-        .with_state(state.clone())
-        .merge(crate::website::explorer_routes())
-        // Landing page last: explicit `/`, CSS/JS, robots/sitemap/llms, `/assets/*`
-        // only — must not shadow `/v1/*`, `/health`, `/ready`, OpenAPI, or swagger.
-        .merge(crate::website::routes());
+        );
+    } else if roles.has_ingest() {
+        router = router.route("/v1/score-configs", post(scores::create_score_config));
+    } else if roles.has_query() {
+        router = router.route("/v1/score-configs", get(scores::list_score_configs));
+    }
+
+    if roles.has_query() {
+        router = router
+            .route("/openapi.json", get(openapi_spec))
+            .route("/swagger", get(swagger_ui))
+            .route("/v1/traces/search", post(traces::search_traces))
+            .route("/v1/traces/details", post(traces::trace_details_post))
+            .route("/v1/traces/{trace_id}", get(traces::get_trace))
+            .route("/v1/spans/search", post(traces::search_spans))
+            .route("/v1/spans/{span_id}", get(traces::get_span))
+            .route("/v1/sessions/search", post(sessions::search_sessions))
+            .route("/v1/sessions/details", post(sessions::session_details_post))
+            .route(
+                "/v1/sessions/summary/rebuild",
+                post(sessions::rebuild_session_summary),
+            )
+            .route("/v1/sessions/{session_id}", get(sessions::get_session))
+            .route(
+                "/v1/sessions/{session_id}/recording",
+                get(sessions::get_session_recording),
+            )
+            .route("/v1/fields", get(fields::fields))
+            .route("/v1/fields/{field}/values", get(fields::field_values))
+            .route("/v1/query/sql", post(debug_sql::execute_sql))
+            .merge(loki_routes())
+            .merge(tempo_routes())
+            .merge(compat_stub_routes());
+    }
+
+    if roles.has_ingest() || roles.has_query() {
+        router = router.merge(control::runtime_control_routes());
+    }
+
+    let mut router = router.with_state(state.clone());
+    if roles.has_query() {
+        router = router
+            .merge(crate::website::explorer_routes())
+            // Landing page last: explicit `/`, CSS/JS, robots/sitemap/llms, `/assets/*`
+            // only — must not shadow `/v1/*`, `/health`, `/ready`, OpenAPI, or swagger.
+            .merge(crate::website::routes());
+    }
 
     Ok((router, state))
 }
