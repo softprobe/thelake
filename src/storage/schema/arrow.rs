@@ -6,9 +6,11 @@ use arrow::array::{
     ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, StringArray,
     TimestampNanosecondArray,
 };
-use arrow::datatypes::Schema;
+use arrow::datatypes::{Field, Schema};
 use arrow::record_batch::RecordBatch;
 use chrono::NaiveDate;
+use parquet_variant::{BuilderSpecificState, ListBuilder, ObjectBuilder, Variant, VariantBuilderExt};
+use parquet_variant_compute::VariantArrayBuilder;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -491,6 +493,29 @@ pub fn spans_to_record_batches_by_date(
         .collect()
 }
 
+/// Same partition rule as [`spans_to_record_batches_by_date`], building
+/// `attributes` and `resource_attributes` directly as Arrow `VariantArray`s
+/// so Parquet encoding skips intermediate JSON serialization and re-parsing.
+pub fn spans_to_variant_record_batches_by_date(
+    spans: Vec<Span>,
+    schema: &Schema,
+) -> Result<Vec<RecordBatch>> {
+    if spans.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut by_day: BTreeMap<NaiveDate, Vec<Span>> = BTreeMap::new();
+    for span in spans {
+        by_day
+            .entry(partition_day_from_event_time(span.timestamp))
+            .or_default()
+            .push(span);
+    }
+    by_day
+        .into_values()
+        .map(|day| spans_to_record_batch_inner(&day, schema, true))
+        .collect()
+}
+
 /// Same partition rule as [`spans_to_record_batches_by_date`] for logs.
 pub fn logs_to_record_batches_by_date(logs: Vec<Log>, schema: &Schema) -> Result<Vec<RecordBatch>> {
     if logs.is_empty() {
@@ -510,22 +535,29 @@ pub fn logs_to_record_batches_by_date(logs: Vec<Log>, schema: &Schema) -> Result
 }
 
 pub fn spans_to_record_batch(spans: &[Span], schema: &Schema) -> Result<RecordBatch> {
-    let arrow_schema = Arc::new(schema.clone());
+    spans_to_record_batch_inner(spans, schema, false)
+}
+
+fn spans_to_record_batch_inner(
+    spans: &[Span],
+    schema: &Schema,
+    direct_variant: bool,
+) -> Result<RecordBatch> {
+    let mut schema_fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+    let schema_metadata = schema.metadata().clone();
 
     let num_spans = spans.len();
     debug!("Converting {} spans to Arrow RecordBatch", num_spans);
-    trace!("Arrow schema field count: {}", arrow_schema.fields().len());
-    for (i, f) in arrow_schema.fields().iter().enumerate() {
+    trace!("Arrow schema field count: {}", schema_fields.len());
+    for (i, f) in schema_fields.iter().enumerate() {
         trace!("Field[{}]: {} : {:?}", i, f.name(), f.data_type());
     }
 
     // Extract field definitions from schema to preserve field IDs
-    let attributes_field = Arc::new(
-        arrow_schema
-            .field_with_name("attributes")
-            .map_err(|e| anyhow::anyhow!("attributes field not found in schema: {}", e))?
-            .clone(),
-    );
+    let attributes_idx = schema
+        .index_of("attributes")
+        .map_err(|e| anyhow::anyhow!("attributes field not found in schema: {}", e))?;
+    let attributes_field = Arc::new(schema_fields[attributes_idx].clone());
 
     // Build arrays for each column
     // Use explicit session_id field (already populated in Span model)
@@ -601,19 +633,41 @@ pub fn spans_to_record_batch(spans: &[Span], schema: &Schema) -> Result<RecordBa
             .collect::<Vec<_>>(),
     ));
 
-    // Build attributes MAP(VARCHAR, VARCHAR)
-    let attributes_array = build_span_attributes_array(spans, &attributes_field)?;
+    // Build attributes (direct VariantArray for Parquet ingest, or JSON Utf8 otherwise)
+    let attributes_array = if direct_variant {
+        let (variant_field, array) = build_span_attributes_variant_array(
+            spans.iter().map(|s| &s.attributes),
+            spans.len(),
+            "attributes",
+            true,
+        );
+        schema_fields[attributes_idx] = variant_field;
+        array
+    } else {
+        build_span_attributes_array(spans, &attributes_field)?
+    };
 
-    let resource_attributes_field = Arc::new(
-        arrow_schema
-            .field_with_name("resource_attributes")
-            .map_err(|e| anyhow::anyhow!("resource_attributes field not found in schema: {e}"))?
-            .clone(),
-    );
-    let resource_attributes_array = build_string_metadata_array(
-        spans.iter().map(|span| &span.resource_attributes),
-        &resource_attributes_field,
-    )?;
+    let resource_attributes_idx = schema
+        .index_of("resource_attributes")
+        .map_err(|e| anyhow::anyhow!("resource_attributes field not found in schema: {e}"))?;
+    let resource_attributes_field = Arc::new(schema_fields[resource_attributes_idx].clone());
+    let resource_attributes_array = if direct_variant {
+        let (variant_field, array) = build_span_attributes_variant_array(
+            spans.iter().map(|s| &s.resource_attributes),
+            spans.len(),
+            "resource_attributes",
+            false,
+        );
+        schema_fields[resource_attributes_idx] = variant_field;
+        array
+    } else {
+        build_string_metadata_array(
+            spans.iter().map(|span| &span.resource_attributes),
+            &resource_attributes_field,
+        )?
+    };
+
+    let arrow_schema = Arc::new(Schema::new_with_metadata(schema_fields, schema_metadata));
 
     let instrumentation_scope_field = Arc::new(
         arrow_schema
@@ -786,6 +840,113 @@ fn build_span_attributes_array(
         })
         .collect();
     build_string_metadata_array(filtered.iter(), attributes_field)
+}
+
+fn variant_number<'m, 'v>(n: &serde_json::Number) -> Variant<'m, 'v> {
+    if let Some(i) = n.as_i64() {
+        if i as i8 as i64 == i {
+            (i as i8).into()
+        } else if i as i16 as i64 == i {
+            (i as i16).into()
+        } else if i as i32 as i64 == i {
+            (i as i32).into()
+        } else {
+            i.into()
+        }
+    } else if let Some(u) = n.as_u64() {
+        if u <= i64::MAX as u64 {
+            (u as i64).into()
+        } else {
+            (u as f64).into()
+        }
+    } else {
+        n.as_f64().unwrap_or(0.0).into()
+    }
+}
+
+fn append_json_list_values<S: BuilderSpecificState>(
+    list: &mut ListBuilder<'_, S>,
+    items: &[Value],
+) {
+    for item in items {
+        match item {
+            Value::Null => list.append_value(Variant::Null),
+            Value::Bool(b) => list.append_value(*b),
+            Value::Number(n) => list.append_value(variant_number(n)),
+            Value::String(s) => list.append_value(s.as_str()),
+            Value::Array(nested) => {
+                let mut child = list.new_list();
+                append_json_list_values(&mut child, nested);
+                child.finish();
+            }
+            Value::Object(map) => {
+                let mut child = list.new_object();
+                for (k, v) in map {
+                    insert_json_value_into_object(&mut child, k, v);
+                }
+                child.finish();
+            }
+        }
+    }
+}
+
+fn insert_json_value_into_object<S: BuilderSpecificState>(
+    obj: &mut ObjectBuilder<'_, S>,
+    key: &str,
+    value: &Value,
+) {
+    match value {
+        Value::Null => obj.insert(key, Variant::Null),
+        Value::Bool(b) => obj.insert(key, *b),
+        Value::Number(n) => obj.insert(key, variant_number(n)),
+        Value::String(s) => obj.insert(key, s.as_str()),
+        Value::Array(items) => {
+            let mut list = obj.new_list(key);
+            append_json_list_values(&mut list, items);
+            list.finish();
+        }
+        Value::Object(map) => {
+            let mut nested = obj.new_object(key);
+            for (k, v) in map {
+                insert_json_value_into_object(&mut nested, k, v);
+            }
+            nested.finish();
+        }
+    }
+}
+
+fn build_span_attributes_variant_array<'a, I>(
+    maps: I,
+    row_capacity: usize,
+    field_name: &str,
+    filter_reserved: bool,
+) -> (Field, ArrayRef)
+where
+    I: IntoIterator<Item = &'a HashMap<String, String>>,
+{
+    let mut builder = VariantArrayBuilder::new(row_capacity);
+    for map in maps {
+        let mut obj = builder.new_object();
+        for (key, value) in map {
+            if filter_reserved
+                && key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX)
+            {
+                continue;
+            }
+            if let Some(payload) = crate::models::strip_nested_json_prefix(value) {
+                match serde_json::from_str::<Value>(payload) {
+                    Ok(parsed) => insert_json_value_into_object(&mut obj, key, &parsed),
+                    Err(_) => obj.insert(key.as_str(), value.as_str()),
+                }
+            } else {
+                obj.insert(key.as_str(), value.as_str());
+            }
+        }
+        obj.finish();
+    }
+    let variant_arr = builder.build();
+    let field = variant_arr.field(field_name);
+    (field, Arc::new(variant_arr.into_inner()))
 }
 
 /// Convert Log batch to Arrow RecordBatch using telemetry Arrow schema
@@ -1243,6 +1404,51 @@ mod tests {
         assert_eq!(
             timestamps.value(0),
             timestamp.timestamp_nanos_opt().unwrap()
+        );
+    }
+
+    #[test]
+    fn direct_variant_attributes_match_json_variant_roundtrip() {
+        use parquet_variant::Variant;
+        use parquet_variant_compute::{json_to_variant, VariantArray};
+
+        let mut span = span_at(1_700_000_000_000_000_000, 1_700_000_000_000_000_001);
+        span.attributes.insert("http.method".into(), "GET".into());
+        span.attributes.insert(
+            "__softprobe.links".into(),
+            r#"[{"traceId":"abc"}]"#.into(),
+        );
+        span.attributes.insert(
+            "gen_ai.usage".into(),
+            r#"sp.json:{"input_tokens":42,"ok":true,"tags":["a",1]}"#.into(),
+        );
+
+        let schema = crate::storage::schema::tables::TraceTable::schema();
+        let json_batch = spans_to_record_batch(&[span.clone()], &schema).unwrap();
+        let variant_batches = spans_to_variant_record_batches_by_date(vec![span], &schema).unwrap();
+        assert_eq!(variant_batches.len(), 1);
+        let direct_batch = &variant_batches[0];
+
+        let expected_attrs = json_to_variant(json_batch.column(11)).unwrap();
+        let actual_attrs = VariantArray::try_new(direct_batch.column(11).as_ref()).unwrap();
+        let actual_val = actual_attrs.value(0);
+        let actual_obj = actual_val.as_object().unwrap();
+        let expected_val = expected_attrs.value(0);
+        let expected_obj = expected_val.as_object().unwrap();
+        assert_eq!(actual_obj.get("http.method"), Some(Variant::from("GET")));
+        assert_eq!(actual_obj.get("__softprobe.links"), None);
+        assert_eq!(
+            actual_obj.get("gen_ai.usage").unwrap().as_object().unwrap().get("input_tokens"),
+            expected_obj.get("gen_ai.usage").unwrap().as_object().unwrap().get("input_tokens")
+        );
+
+        let expected_res = json_to_variant(json_batch.column(12)).unwrap();
+        let actual_res = VariantArray::try_new(direct_batch.column(12).as_ref()).unwrap();
+        let actual_res_val = actual_res.value(0);
+        let expected_res_val = expected_res.value(0);
+        assert_eq!(
+            actual_res_val.as_object().unwrap().get("service.name"),
+            expected_res_val.as_object().unwrap().get("service.name")
         );
     }
 }
