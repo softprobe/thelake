@@ -267,6 +267,8 @@ pub struct ServerConfig {
     pub max_body_size: usize,
     #[serde(default)]
     pub worker_threads: Option<usize>,
+    #[serde(default)]
+    pub roles: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -276,6 +278,7 @@ impl Default for ServerConfig {
             host: default_server_host(),
             max_body_size: default_server_max_body_size(),
             worker_threads: None,
+            roles: None,
         }
     }
 }
@@ -554,7 +557,21 @@ impl Config {
             }
             self.server.max_body_size = n;
         }
+
+        if let Ok(raw) = std::env::var("THELAKE_ROLES") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                self.server.roles = Some(trimmed.to_string());
+            }
+        }
         Ok(())
+    }
+
+    pub fn resolved_roles(&self) -> anyhow::Result<crate::roles::ThelakeRoleSet> {
+        match self.server.roles.as_deref() {
+            Some(raw) => crate::roles::ThelakeRoleSet::parse(raw),
+            None => Ok(crate::roles::ThelakeRoleSet::all()),
+        }
     }
 
     /// Resolve credentials for `data_path` from the environment (never from YAML).

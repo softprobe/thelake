@@ -85,8 +85,30 @@ fn aggregate_sql(
     }
 }
 
-/// Execute the promoted-only session aggregate on the catalog pool's maintenance session.
+/// Execute the promoted-only session aggregate on the catalog pool's dedicated session-summary lane.
 pub(crate) fn aggregate_sessions_from_lake_pooled(
+    pool: &CatalogPool,
+    config: &Config,
+    scope: &PhysicalScope,
+    session_ids: Option<&[String]>,
+    workspace_id: Option<&str>,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<Vec<SummaryRow>> {
+    aggregate_sessions_from_lake_pooled_cancellable(
+        pool,
+        config,
+        scope,
+        session_ids,
+        workspace_id,
+        from,
+        to,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn aggregate_sessions_from_lake_pooled_cancellable(
     pool: &CatalogPool,
     _config: &Config,
     scope: &PhysicalScope,
@@ -94,9 +116,10 @@ pub(crate) fn aggregate_sessions_from_lake_pooled(
     workspace_id: Option<&str>,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
+    cancel_token: Option<&crate::storage::ducklake::QueryCancelToken>,
 ) -> Result<Vec<SummaryRow>> {
     let sql = aggregate_sql(scope, session_ids, workspace_id, from, to)?;
-    let (rows, _cold, _elapsed) = pool.with_maintenance(|conn| {
+    let (rows, _cold, _elapsed) = pool.with_session_summary_cancellable(cancel_token, |conn| {
         let mut stmt = crate::sql::prepare_checked(conn, &sql).context("prepare aggregate SQL")?;
         stmt.query_map([], map_duck_row)
             .context("query aggregate")?

@@ -335,6 +335,30 @@ impl MaintenanceEngine {
             .await
     }
 
+    pub(crate) async fn rebuild_session_summary_for_key_cancellable(
+        &self,
+        scope_key: &str,
+        from: chrono::DateTime<Utc>,
+        to: chrono::DateTime<Utc>,
+        max_reduce_span_seconds: u64,
+        cancel_token: crate::storage::ducklake::QueryCancelToken,
+    ) -> Result<usize> {
+        let scope = self.resolve_scope(scope_key).await?;
+        crate::session_summary::rebuild_workspace_window_cancellable(
+            &scope.pool,
+            scope.physical.pg_namespace(),
+            &self.config,
+            &scope.physical,
+            self.sessions.pool_for(&scope.physical).await?,
+            &scope.scope_key,
+            from,
+            to,
+            max_reduce_span_seconds,
+            Some(cancel_token),
+        )
+        .await
+    }
+
     pub(crate) async fn reduce_session_summary(
         &self,
         scope: &MaintenanceScope,

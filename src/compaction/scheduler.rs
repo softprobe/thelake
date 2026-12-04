@@ -13,32 +13,48 @@ use tokio::task::JoinHandle;
 pub async fn start_maintenance_scheduler(
     workspaces: Arc<WorkspaceManager>,
 ) -> Result<Option<JoinHandle<()>>> {
+    start_maintenance_scheduler_for_roles(workspaces, &crate::roles::ThelakeRoleSet::all()).await
+}
+
+/// Start only the leased background jobs belonging to `roles`.
+pub async fn start_maintenance_scheduler_for_roles(
+    workspaces: Arc<WorkspaceManager>,
+    roles: &crate::roles::ThelakeRoleSet,
+) -> Result<Option<JoinHandle<()>>> {
+    if !roles.has_maintenance() && !roles.has_session_summary() {
+        return Ok(None);
+    }
+
     let config = workspaces.config();
     let metadata_enabled = config.maintenance.metadata_enabled;
     let compaction_enabled = config.maintenance.enabled;
     let mut jobs: Vec<Arc<dyn Job>> = Vec::new();
     let maintenance = workspaces.maintenance_engine().await?;
 
-    // Workspace deletion has a user-visible lifecycle deadline. Run its
-    // tombstone queue before maintenance and summary rebuilds, which can be
-    // slow or repeatedly fail on unrelated workspace scopes.
-    jobs.push(Arc::new(WorkspacePurgeJob::new(
-        workspaces.clone(),
-        Duration::from_secs(5),
-    )));
-
-    if metadata_enabled || compaction_enabled {
-        let wake = Duration::from_secs(config.maintenance.interval_seconds.max(1));
-        jobs.push(Arc::new(PhysicalScopeMaintenanceJob::new(
-            maintenance.clone(),
-            wake,
+    if roles.has_maintenance() {
+        // Workspace deletion has a user-visible lifecycle deadline. Run its
+        // tombstone queue before maintenance and summary rebuilds, which can be
+        // slow or repeatedly fail on unrelated workspace scopes.
+        jobs.push(Arc::new(WorkspacePurgeJob::new(
+            workspaces.clone(),
+            Duration::from_secs(5),
         )));
+
+        if metadata_enabled || compaction_enabled {
+            let wake = Duration::from_secs(config.maintenance.interval_seconds.max(1));
+            jobs.push(Arc::new(PhysicalScopeMaintenanceJob::new(
+                maintenance.clone(),
+                wake,
+            )));
+        }
     }
 
-    jobs.push(Arc::new(SessionSummaryRebuildJob::new(
-        maintenance.clone(),
-        config,
-    )));
+    if roles.has_session_summary() {
+        jobs.push(Arc::new(SessionSummaryRebuildJob::new(
+            maintenance.clone(),
+            config,
+        )));
+    }
 
     if jobs.is_empty() {
         return Ok(None);
@@ -103,5 +119,22 @@ mod tests {
             .find("SessionSummaryRebuildJob::new(")
             .expect("summary rebuild job");
         assert!(purge < physical && purge < summary);
+    }
+
+    #[tokio::test]
+    async fn scheduler_skips_when_only_api_roles_enabled() {
+        let mut c = Config::default();
+        c.maintenance.enabled = true;
+        c.maintenance.metadata_enabled = true;
+        let workspaces = Arc::new(
+            WorkspaceManager::connect(Arc::new(c), None)
+                .await
+                .expect("connect workspaces"),
+        );
+        let api_roles = crate::roles::ThelakeRoleSet::parse("api").expect("api roles");
+        let out = super::start_maintenance_scheduler_for_roles(workspaces, &api_roles)
+            .await
+            .expect("scheduler");
+        assert!(out.is_none());
     }
 }
