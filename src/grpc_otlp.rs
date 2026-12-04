@@ -59,6 +59,7 @@ impl TraceService for GrpcTraceService {
     }
 }
 
+#[allow(clippy::result_large_err)]
 pub async fn extract_grpc_workspace_auth(
     state: &AppState,
     metadata: &tonic::metadata::MetadataMap,

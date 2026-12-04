@@ -83,7 +83,7 @@ impl GlobalCorrelationBudgets {
         }
         let _ = self
             .pending_spans
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 Some(cur.saturating_sub(count))
             });
     }
@@ -94,7 +94,7 @@ impl GlobalCorrelationBudgets {
         }
         let _ = self
             .resolved_traces
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 Some(cur.saturating_sub(count))
             });
     }
