@@ -6,6 +6,7 @@ use std::fmt;
 pub enum ThelakeRole {
     Ingest,
     Query,
+    Admin,
     SessionSummary,
     Maintenance,
 }
@@ -15,6 +16,7 @@ impl ThelakeRole {
         match self {
             Self::Ingest => "ingest",
             Self::Query => "query",
+            Self::Admin => "admin",
             Self::SessionSummary => "session-summary",
             Self::Maintenance => "maintenance",
         }
@@ -44,6 +46,7 @@ impl ThelakeRoleSet {
         let mut roles = BTreeSet::new();
         roles.insert(ThelakeRole::Ingest);
         roles.insert(ThelakeRole::Query);
+        roles.insert(ThelakeRole::Admin);
         roles.insert(ThelakeRole::SessionSummary);
         roles.insert(ThelakeRole::Maintenance);
         Self { roles }
@@ -65,6 +68,7 @@ impl ThelakeRoleSet {
                 "api" => {
                     set.insert(ThelakeRole::Ingest);
                     set.insert(ThelakeRole::Query);
+                    set.insert(ThelakeRole::Admin);
                 }
                 "worker" | "workers" => {
                     set.insert(ThelakeRole::SessionSummary);
@@ -72,11 +76,12 @@ impl ThelakeRoleSet {
                 }
                 "ingest" => set.insert(ThelakeRole::Ingest),
                 "query" => set.insert(ThelakeRole::Query),
+                "admin" => set.insert(ThelakeRole::Admin),
                 "session-summary" | "session_summary" => set.insert(ThelakeRole::SessionSummary),
                 "maintenance" => set.insert(ThelakeRole::Maintenance),
                 other => {
                     anyhow::bail!(
-                        "unknown thelake role '{other}' (expected one of: all, api, worker, ingest, query, session-summary, maintenance)"
+                        "unknown thelake role '{other}' (expected one of: all, api, worker, ingest, query, admin, session-summary, maintenance)"
                     );
                 }
             }
@@ -103,6 +108,10 @@ impl ThelakeRoleSet {
         self.has(ThelakeRole::Query)
     }
 
+    pub fn has_admin(&self) -> bool {
+        self.has(ThelakeRole::Admin)
+    }
+
     pub fn has_session_summary(&self) -> bool {
         self.has(ThelakeRole::SessionSummary)
     }
@@ -126,10 +135,16 @@ mod tests {
     #[test]
     fn parse_supports_single_presets_and_comma_lists() {
         let all = ThelakeRoleSet::parse("all").expect("all");
-        assert!(all.has_ingest() && all.has_query() && all.has_session_summary() && all.has_maintenance());
+        assert!(
+            all.has_ingest()
+                && all.has_query()
+                && all.has_admin()
+                && all.has_session_summary()
+                && all.has_maintenance()
+        );
 
         let api = ThelakeRoleSet::parse("api").expect("api");
-        assert!(api.has_ingest() && api.has_query());
+        assert!(api.has_ingest() && api.has_query() && api.has_admin());
         assert!(!api.has_session_summary() && !api.has_maintenance());
 
         let worker = ThelakeRoleSet::parse("worker").expect("worker");

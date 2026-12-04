@@ -311,7 +311,7 @@ async fn v1_meta() -> impl IntoResponse {
     }))
 }
 
-pub fn runtime_control_routes() -> Router<AppState> {
+pub fn admin_routes() -> Router<AppState> {
     Router::new()
         .route("/v1/workspaces", post(v1_provision_scope))
         .route("/v1/workspaces/{workspace_id}", delete(v1_delete_workspace))

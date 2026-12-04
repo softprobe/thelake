@@ -170,15 +170,13 @@ pub async fn create_router_with_roles(
             .route("/v1/scores", post(scores::create_score));
     }
 
-    if roles.has_ingest() && roles.has_query() {
-        router = router.route(
-            "/v1/score-configs",
-            get(scores::list_score_configs).post(scores::create_score_config),
-        );
-    } else if roles.has_ingest() {
-        router = router.route("/v1/score-configs", post(scores::create_score_config));
-    } else if roles.has_query() {
-        router = router.route("/v1/score-configs", get(scores::list_score_configs));
+    if roles.has_admin() {
+        router = router
+            .route(
+                "/v1/score-configs",
+                get(scores::list_score_configs).post(scores::create_score_config),
+            )
+            .merge(control::admin_routes());
     }
 
     if roles.has_query() {
@@ -207,10 +205,6 @@ pub async fn create_router_with_roles(
             .merge(loki_routes())
             .merge(tempo_routes())
             .merge(compat_stub_routes());
-    }
-
-    if roles.has_ingest() || roles.has_query() {
-        router = router.merge(control::runtime_control_routes());
     }
 
     let mut router = router.with_state(state.clone());

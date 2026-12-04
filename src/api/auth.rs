@@ -267,7 +267,7 @@ mod tests {
             .route("/v1/metrics", post(probe))
             .route("/v1/scores", post(probe))
             .route("/v1/sessions/search", post(probe))
-            .merge(crate::api::control::runtime_control_routes())
+            .merge(crate::api::control::admin_routes())
             .merge(crate::compat::loki::loki_routes())
             .merge(crate::compat::tempo::tempo_routes())
             .with_state(state.clone())
