@@ -113,7 +113,7 @@ impl DuckLakeWriter {
         let columns = Self::telemetry_columns_for_table(manifests, TelemetryTable::Traces);
         Self::apply_span_promotions(&mut spans, &columns)?;
         let schema = Arc::new(TraceTable::schema_with_promoted_columns(&columns));
-        let record_batches = Span::to_record_batches_by_date(spans, schema.as_ref())?;
+        let record_batches = Span::to_variant_record_batches_by_date(spans, schema.as_ref())?;
         self.write_record_batches_internal_with_ducklake(
             self.physical_scope(),
             "traces",
