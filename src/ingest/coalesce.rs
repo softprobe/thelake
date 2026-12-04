@@ -28,7 +28,7 @@ type BoxFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 type WriteFn<T> = Arc<dyn Fn(Vec<Vec<T>>) -> BoxFuture + Send + Sync>;
 
 /// Default concurrent background flushes per signal worker.
-pub(crate) const DEFAULT_MAX_CONCURRENT_FLUSHES: usize = 4;
+pub(crate) const DEFAULT_MAX_CONCURRENT_FLUSHES: usize = 2;
 /// Absolute eager ceiling — soft config cannot raise eager above this.
 pub(crate) const ABSOLUTE_EAGER_PENDING_BYTES: usize = 128 * 1024 * 1024; // 128 MiB
 /// Absolute hard ceiling — soft `buffer_size_mb` is clamped to this.
