@@ -195,6 +195,7 @@ pub(crate) struct CatalogPool {
     writers: WriterPool,
     queries: QueryLane,
     maintenance: MaintenanceLane,
+    warehouse_store: tokio::sync::OnceCell<super::direct_parquet::WarehouseStore>,
 }
 
 impl CatalogPool {
@@ -243,6 +244,7 @@ impl CatalogPool {
             writers,
             queries,
             maintenance,
+            warehouse_store: tokio::sync::OnceCell::new(),
         }))
     }
 
@@ -252,6 +254,15 @@ impl CatalogPool {
 
     pub(crate) fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub(super) async fn warehouse_store(&self) -> Result<&super::direct_parquet::WarehouseStore> {
+        let data_path = self.scope().warehouse_uri().trim_end_matches('/');
+        self.warehouse_store
+            .get_or_try_init(|| async {
+                super::direct_parquet::build_warehouse_store(&self.config, data_path)
+            })
+            .await
     }
 
     pub(super) fn writers(&self) -> &WriterPool {

@@ -424,17 +424,15 @@ impl DuckLakeWriter {
             let encode_ms = t_encode.elapsed().as_millis();
             let parquet_bytes: usize = encoded_partitions.iter().map(|p| p.bytes.len()).sum();
             let t_upload = std::time::Instant::now();
-            let mut file_uris = Vec::with_capacity(encoded_partitions.len());
-            for encoded in encoded_partitions {
-                let file_uri = super::direct_parquet::upload_parquet_to_warehouse(
-                    pool.config(),
-                    scope,
-                    table_name,
-                    encoded,
-                )
-                .await?;
-                file_uris.push(file_uri);
-            }
+            let warehouse = pool.warehouse_store().await?;
+            let file_uris = futures::future::try_join_all(encoded_partitions.into_iter().map(
+                |encoded| {
+                    super::direct_parquet::upload_parquet_to_warehouse(
+                        warehouse, scope, table_name, encoded,
+                    )
+                },
+            ))
+            .await?;
             let upload_ms = t_upload.elapsed().as_millis();
             let sqls = file_uris
                 .iter()

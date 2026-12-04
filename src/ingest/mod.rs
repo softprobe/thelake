@@ -104,7 +104,7 @@ impl IngestEngine {
             let writer = writer.clone();
             let resolver = resolver.clone();
             let tenant = workspace_id.clone();
-            CoalesceBuf::with_limits(
+            CoalesceBuf::with_limits_processor_and_concurrency(
                 flush_interval_seconds,
                 max_pending,
                 eager_pending,
@@ -135,13 +135,15 @@ impl IngestEngine {
                         r
                     })
                 }),
+                None,
+                coalesce::DEFAULT_MAX_CONCURRENT_FLUSHES,
             )
         };
         let spans = {
             let writer = writer.clone();
             let resolver = resolver.clone();
             let tenant = workspace_id.clone();
-            CoalesceBuf::with_limits_and_processor(
+            CoalesceBuf::with_limits_processor_and_concurrency(
                 flush_interval_seconds,
                 max_pending,
                 eager_pending,
@@ -176,6 +178,7 @@ impl IngestEngine {
                     })
                 }),
                 Some(Box::new(correlation::TraceCorrelator::for_workspace())),
+                coalesce::DEFAULT_MAX_CONCURRENT_FLUSHES,
             )
         };
         Self {

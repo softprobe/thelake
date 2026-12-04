@@ -27,6 +27,8 @@ use tracing::warn;
 type BoxFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 type WriteFn<T> = Arc<dyn Fn(Vec<Vec<T>>) -> BoxFuture + Send + Sync>;
 
+/// Default concurrent background flushes per signal worker.
+pub(crate) const DEFAULT_MAX_CONCURRENT_FLUSHES: usize = 4;
 /// Absolute eager ceiling — soft config cannot raise eager above this.
 pub(crate) const ABSOLUTE_EAGER_PENDING_BYTES: usize = 128 * 1024 * 1024; // 128 MiB
 /// Absolute hard ceiling — soft `buffer_size_mb` is clamped to this.
@@ -99,6 +101,7 @@ impl<T: Send + 'static> CoalesceBuf<T> {
         )
     }
 
+    #[cfg(test)]
     pub fn with_limits(
         interval_secs: u64,
         max_pending_bytes: usize,
@@ -114,6 +117,7 @@ impl<T: Send + 'static> CoalesceBuf<T> {
         )
     }
 
+    #[cfg(test)]
     pub fn with_limits_and_processor(
         interval_secs: u64,
         max_pending_bytes: usize,
@@ -121,9 +125,28 @@ impl<T: Send + 'static> CoalesceBuf<T> {
         write: WriteFn<T>,
         processor: Option<Box<dyn BatchProcessor<T>>>,
     ) -> Arc<Self> {
+        Self::with_limits_processor_and_concurrency(
+            interval_secs,
+            max_pending_bytes,
+            eager_pending_bytes,
+            write,
+            processor,
+            1,
+        )
+    }
+
+    pub fn with_limits_processor_and_concurrency(
+        interval_secs: u64,
+        max_pending_bytes: usize,
+        eager_pending_bytes: usize,
+        write: WriteFn<T>,
+        processor: Option<Box<dyn BatchProcessor<T>>>,
+        max_concurrent_flushes: usize,
+    ) -> Arc<Self> {
         let max_pending_bytes = max_pending_bytes.clamp(1, ABSOLUTE_MAX_PENDING_BYTES);
         let eager_cap = ABSOLUTE_EAGER_PENDING_BYTES.min(max_pending_bytes).max(1);
         let eager_pending_bytes = eager_pending_bytes.clamp(1, eager_cap);
+        let max_concurrent_flushes = max_concurrent_flushes.max(1);
         let (tx, rx) = mpsc::unbounded_channel();
         let pending_bytes = Arc::new(AtomicUsize::new(0));
         let capacity = Arc::new(Notify::new());
@@ -141,6 +164,7 @@ impl<T: Send + 'static> CoalesceBuf<T> {
             capacity,
             eager_pending_bytes,
             processor,
+            max_concurrent_flushes,
         );
         this
     }
@@ -386,6 +410,7 @@ impl<T: 'static> WorkerState<T> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_worker<T: Send + 'static>(
     mut rx: mpsc::UnboundedReceiver<Msg<T>>,
     write: WriteFn<T>,
@@ -394,12 +419,15 @@ fn spawn_worker<T: Send + 'static>(
     capacity: Arc<Notify>,
     eager_pending_bytes: usize,
     processor: Option<Box<dyn BatchProcessor<T>>>,
+    max_concurrent_flushes: usize,
 ) {
     tokio::spawn(async move {
         let mut state = WorkerState::new(processor);
+        let mut in_flight: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
 
         loop {
             if rx.is_closed() {
+                in_flight.detach_all();
                 discard_on_shutdown(&mut rx, &mut state, &pending_bytes, &capacity);
                 return;
             }
@@ -412,11 +440,31 @@ fn spawn_worker<T: Send + 'static>(
             }
 
             if state.should_flush_now(interval, eager_pending_bytes) {
-                let result = flush_ready(&mut state, &pending_bytes, &capacity, &write).await;
-                if let Err(e) = &result {
-                    crate::self_monitoring::record_job_error("ingest_coalesce", "flush");
-                    warn!("coalesce background flush failed after OTLP ack: {e}");
+                while in_flight.len() >= max_concurrent_flushes {
+                    if let Some(Err(e)) = join_one_flush(&mut in_flight).await {
+                        crate::self_monitoring::record_job_error("ingest_coalesce", "flush");
+                        warn!("coalesce background flush failed after OTLP ack: {e}");
+                    }
                 }
+                if let Some(items) = take_ready_batch(&mut state, &pending_bytes, &capacity) {
+                    in_flight.spawn((write)(vec![items]));
+                }
+                if !state.flush_acks.is_empty() {
+                    let result = drain_in_flight(&mut in_flight).await;
+                    state.force_all = false;
+                    state.flush_ready_requested = false;
+                    for ack in state.flush_acks.drain(..) {
+                        let _ = ack.send(match &result {
+                            Ok(()) => Ok(()),
+                            Err(e) => Err(anyhow!("{e}")),
+                        });
+                    }
+                }
+                continue;
+            }
+
+            if !state.flush_acks.is_empty() && state.ready.is_empty() {
+                let result = drain_in_flight(&mut in_flight).await;
                 state.force_all = false;
                 state.flush_ready_requested = false;
                 for ack in state.flush_acks.drain(..) {
@@ -424,15 +472,6 @@ fn spawn_worker<T: Send + 'static>(
                         Ok(()) => Ok(()),
                         Err(e) => Err(anyhow!("{e}")),
                     });
-                }
-                continue;
-            }
-
-            if !state.flush_acks.is_empty() && state.ready.is_empty() {
-                state.force_all = false;
-                state.flush_ready_requested = false;
-                for ack in state.flush_acks.drain(..) {
-                    let _ = ack.send(Ok(()));
                 }
                 state.deadline = None;
                 continue;
@@ -444,11 +483,28 @@ fn spawn_worker<T: Send + 'static>(
                 msg = rx.recv() => {
                     match msg {
                         None => {
+                            in_flight.detach_all();
                             discard_on_shutdown(&mut rx, &mut state, &pending_bytes, &capacity);
                             return;
                         }
                         Some(msg) => {
                             state.handle_msg(Instant::now(), msg, interval);
+                        }
+                    }
+                }
+                Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
+                    match joined {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            crate::self_monitoring::record_job_error("ingest_coalesce", "flush");
+                            warn!("coalesce background flush failed after OTLP ack: {e}");
+                        }
+                        Err(join_err) => {
+                            if join_err.is_panic() {
+                                std::panic::resume_unwind(join_err.into_panic());
+                            }
+                            crate::self_monitoring::record_job_error("ingest_coalesce", "flush");
+                            warn!("coalesce flush task cancelled: {join_err}");
                         }
                     }
                 }
@@ -466,14 +522,13 @@ fn spawn_worker<T: Send + 'static>(
     });
 }
 
-async fn flush_ready<T>(
+fn take_ready_batch<T>(
     state: &mut WorkerState<T>,
     pending_bytes: &AtomicUsize,
     capacity: &Notify,
-    write: &WriteFn<T>,
-) -> Result<()> {
+) -> Option<Vec<T>> {
     if state.ready.is_empty() {
-        return Ok(());
+        return None;
     }
     let items: Vec<T> = std::mem::take(&mut state.ready)
         .into_iter()
@@ -483,7 +538,36 @@ async fn flush_ready<T>(
     let batches = std::mem::take(&mut state.ready_batches);
     state.deadline = None;
     release_budget(pending_bytes, capacity, bytes, batches);
-    (write)(vec![items]).await
+    Some(items)
+}
+
+async fn join_one_flush(in_flight: &mut tokio::task::JoinSet<Result<()>>) -> Option<Result<()>> {
+    in_flight.join_next().await.map(|joined| match joined {
+        Ok(res) => res,
+        Err(join_err) => {
+            if join_err.is_panic() {
+                std::panic::resume_unwind(join_err.into_panic());
+            }
+            Err(anyhow!("coalesce flush task cancelled: {join_err}"))
+        }
+    })
+}
+
+async fn drain_in_flight(in_flight: &mut tokio::task::JoinSet<Result<()>>) -> Result<()> {
+    let mut first_err: Option<anyhow::Error> = None;
+    while let Some(res) = join_one_flush(in_flight).await {
+        if let Err(e) = res {
+            crate::self_monitoring::record_job_error("ingest_coalesce", "flush");
+            warn!("coalesce background flush failed after OTLP ack: {e}");
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 fn release_budget(pending_bytes: &AtomicUsize, capacity: &Notify, bytes: usize, batches: usize) {
@@ -1413,5 +1497,63 @@ mod tests {
         })
         .await
         .expect("worker drop must release global correlation budgets");
+    }
+
+    #[tokio::test]
+    async fn concurrent_flushes_overlap_up_to_limit_and_force_flush_drains_all() {
+        let calls = StdArc::new(AtomicUsize::new(0));
+        let inflight = StdArc::new(AtomicUsize::new(0));
+        let max_inflight = StdArc::new(AtomicUsize::new(0));
+        let release = StdArc::new(Semaphore::new(0));
+
+        let write: WriteFn<u32> = {
+            let calls = calls.clone();
+            let inflight = inflight.clone();
+            let max_inflight = max_inflight.clone();
+            let release = release.clone();
+            Arc::new(move |_batches| {
+                let calls = calls.clone();
+                let inflight = inflight.clone();
+                let max_inflight = max_inflight.clone();
+                let release = release.clone();
+                Box::pin(async move {
+                    let cur = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_inflight.fetch_max(cur, Ordering::SeqCst);
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let _permit = release.acquire().await.unwrap();
+                    inflight.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+        };
+
+        // 1-byte eager threshold so each enqueue triggers a background flush immediately.
+        let buf = CoalesceBuf::with_limits_processor_and_concurrency(60, 1024, 1, write, None, 2);
+
+        buf.enqueue(vec![1], 64).await.unwrap();
+        wait_calls(&calls, 1).await;
+        buf.enqueue(vec![2], 64).await.unwrap();
+        wait_calls(&calls, 2).await;
+
+        // Third flush must wait until one of the 2 in-flight slots frees up.
+        buf.enqueue(vec![3], 64).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(max_inflight.load(Ordering::SeqCst), 2);
+
+        let flush = {
+            let buf = buf.clone();
+            tokio::spawn(async move { buf.force_flush().await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !flush.is_finished(),
+            "force_flush must wait for in-flight flushes"
+        );
+
+        release.add_permits(3);
+        flush.await.unwrap().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(inflight.load(Ordering::SeqCst), 0);
     }
 }
