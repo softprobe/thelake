@@ -392,12 +392,63 @@ impl DuckLakeWriter {
             }
         }
 
+        let deduplicate_scores =
+            table_name == ScoreTable::table_name() || table_name == ScoreConfigTable::table_name();
+        if !deduplicate_scores && is_otlp_table(table_name) {
+            let t_total = std::time::Instant::now();
+            let rows: usize = record_batches.iter().map(|b| b.num_rows()).sum();
+            let table_name_for_encode = table_name.to_string();
+            let t_encode = std::time::Instant::now();
+            let encoded = tokio::task::spawn_blocking(move || {
+                super::direct_parquet::encode_otlp_variant_parquet(
+                    &table_name_for_encode,
+                    &record_batches,
+                    1,
+                )
+            })
+            .await
+            .map_err(|e| anyhow!("direct Parquet encode task join failed: {e}"))??;
+            let encode_ms = t_encode.elapsed().as_millis();
+            let parquet_bytes = encoded.bytes.len();
+            let t_upload = std::time::Instant::now();
+            let file_uri = super::direct_parquet::upload_parquet_to_warehouse(
+                pool.config(),
+                scope,
+                table_name,
+                encoded,
+            )
+            .await?;
+            let upload_ms = t_upload.elapsed().as_millis();
+            let sql = crate::sql::writer::add_data_files_sql(
+                scope.attach_alias(),
+                scope.pg_namespace(),
+                table_name,
+                &escape_sql_literal(&file_uri),
+            );
+            let t_register = std::time::Instant::now();
+            let res = tokio::task::spawn_blocking(move || {
+                pool.with_writer(|conn| crate::sql::execute_batch_for_parquet_ingest(conn, &sql))
+            })
+            .await
+            .map_err(|e| anyhow!("DuckLake add_data_files task join failed: {e}"))?;
+            let register_ms = t_register.elapsed().as_millis();
+            tracing::info!(
+                table = table_name,
+                rows,
+                parquet_bytes,
+                encode_ms,
+                upload_ms,
+                register_ms,
+                total_ms = t_total.elapsed().as_millis(),
+                "direct_parquet_ingest"
+            );
+            return res;
+        }
+
         let temp_path = Self::write_temp_parquet(table_name, &record_batches)?;
         let escaped_path = escape_sql_literal(temp_path.to_string_lossy().as_ref());
         let order_clause = self.insert_order_clause(table_name);
         let select_prefix = parquet_select_for_table(table_name);
-        let deduplicate_scores =
-            table_name == ScoreTable::table_name() || table_name == ScoreConfigTable::table_name();
         let dedupe_id_column: Option<&'static str> = if !deduplicate_scores {
             None
         } else if table_name == ScoreConfigTable::table_name() {

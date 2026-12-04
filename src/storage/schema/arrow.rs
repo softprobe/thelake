@@ -399,10 +399,22 @@ fn build_promoted_columns_for_spans(
                         })
                 })
                 .collect(),
-            _ => spans
-                .iter()
-                .map(|span| span.attributes.get(field_name.as_str()).cloned())
-                .collect(),
+            _ => {
+                let reserved_key = format!(
+                    "{}{}",
+                    crate::models::span::RESERVED_PROMOTED_ATTRIBUTE_PREFIX,
+                    field_name
+                );
+                spans
+                    .iter()
+                    .map(|span| {
+                        span.attributes
+                            .get(&reserved_key)
+                            .or_else(|| span.attributes.get(field_name.as_str()))
+                            .cloned()
+                    })
+                    .collect()
+            }
         };
 
         promoted_arrays.push(promoted_array_from_values(field, values));
@@ -429,8 +441,18 @@ fn build_promoted_columns_from_attribute_maps_with_overrides(
         {
             override_values.to_vec()
         } else {
+            let reserved_key = format!(
+                "{}{}",
+                crate::models::span::RESERVED_PROMOTED_ATTRIBUTE_PREFIX,
+                field_name
+            );
             maps.iter()
-                .map(|attrs| attrs.get(field_name.as_str()).cloned())
+                .map(|attrs| {
+                    attrs
+                        .get(&reserved_key)
+                        .or_else(|| attrs.get(field_name.as_str()))
+                        .cloned()
+                })
                 .collect::<Vec<_>>()
         };
         promoted_arrays.push(promoted_array_from_values(field, values));
@@ -817,11 +839,18 @@ pub fn logs_to_record_batch(logs: &[Log], schema: &Schema) -> Result<RecordBatch
     ));
 
     // Build attributes MAP(VARCHAR, VARCHAR)
+    let filtered_attributes: Vec<HashMap<String, String>> = logs
+        .iter()
+        .map(|l| {
+            l.attributes
+                .iter()
+                .filter(|(key, _)| !key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        })
+        .collect();
     let attributes_array = build_log_map_array(
-        logs.iter()
-            .map(|l| &l.attributes)
-            .collect::<Vec<_>>()
-            .as_slice(),
+        filtered_attributes.iter().collect::<Vec<_>>().as_slice(),
         &attributes_field,
     )?;
 
