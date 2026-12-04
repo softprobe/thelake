@@ -13,6 +13,7 @@ DAYS="${DAYS:-3}"
 ENTROPY="${ENTROPY:-realistic}"
 CONCURRENCY="${CONCURRENCY:-8}"
 TRIALS="${TRIALS:-5}"
+FORMAT="${FORMAT:-protobuf}"
 GCS_BUCKET="${GCS_BUCKET:-softprobe-thelake}"
 SKIP_VARIANT_INGEST="${SKIP_VARIANT_INGEST:-0}"
 if [[ "${SIZE}" == "small" ]]; then
@@ -137,11 +138,12 @@ spec:
           args:
             - |
               set -eu
-              pip install --no-cache-dir -q --target /tmp/pydeps requests >&2
+              pip install --no-cache-dir -q --target /tmp/pydeps requests opentelemetry-proto protobuf >&2
               PYTHONPATH=/tmp/pydeps python3 /scripts/bench_session_storage.py \
                 --write-url "http://thelake-writer:8080" \
                 --read-url "http://thelake-reader:8080" \
                 --data-root "${GCS_URI}" \
+                --format "${FORMAT}" \
                 --profile "${PROFILE}" \
                 --sessions "${SESSIONS}" \
                 --batch-sessions "${BATCH_SESSIONS}" \
