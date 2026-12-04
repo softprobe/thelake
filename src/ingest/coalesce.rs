@@ -479,6 +479,9 @@ fn spawn_worker<T: Send + 'static>(
     tokio::spawn(async move {
         let mut state = WorkerState::new(processor);
         let mut in_flight: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
+        // Failures reaped while waiting for a slot, or in `select`, are no longer
+        // in the JoinSet. Explicit flush still has to report them.
+        let mut flush_error: Option<anyhow::Error> = None;
         // True after a flush has been running, so the next idle loop re-arms the
         // coalesce interval from "write returned" rather than from a byte that
         // arrived while that write was still in flight.
@@ -515,8 +518,7 @@ fn spawn_worker<T: Send + 'static>(
             ) {
                 while in_flight.len() >= max_concurrent_flushes {
                     if let Some(Err(e)) = join_one_flush(&mut in_flight).await {
-                        crate::self_monitoring::record_job_error("ingest_coalesce", "flush");
-                        warn!("coalesce background flush failed after OTLP ack: {e}");
+                        note_flush_error(&mut flush_error, e);
                     }
                 }
                 // Bytes queued while this task waited for a slot belong in the
@@ -541,7 +543,10 @@ fn spawn_worker<T: Send + 'static>(
                     }
                 }
                 if !state.flush_acks.is_empty() {
-                    let result = drain_in_flight(&mut in_flight).await;
+                    let result = combine_flush_error(
+                        &mut flush_error,
+                        drain_in_flight(&mut in_flight).await,
+                    );
                     state.force_all = false;
                     state.flush_ready_requested = false;
                     for ack in state.flush_acks.drain(..) {
@@ -555,7 +560,8 @@ fn spawn_worker<T: Send + 'static>(
             }
 
             if !state.flush_acks.is_empty() && state.ready.is_empty() {
-                let result = drain_in_flight(&mut in_flight).await;
+                let result =
+                    combine_flush_error(&mut flush_error, drain_in_flight(&mut in_flight).await);
                 state.force_all = false;
                 state.flush_ready_requested = false;
                 for ack in state.flush_acks.drain(..) {
@@ -594,10 +600,7 @@ fn spawn_worker<T: Send + 'static>(
                 Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
                     match joined {
                         Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            crate::self_monitoring::record_job_error("ingest_coalesce", "flush");
-                            warn!("coalesce background flush failed after OTLP ack: {e}");
-                        }
+                        Ok(Err(e)) => note_flush_error(&mut flush_error, e),
                         Err(join_err) => {
                             if join_err.is_panic() {
                                 std::panic::resume_unwind(join_err.into_panic());
@@ -638,6 +641,21 @@ fn take_ready_batch<T>(
     state.deadline = None;
     release_budget(pending_bytes, capacity, bytes, batches);
     Some(items)
+}
+
+fn note_flush_error(flush_error: &mut Option<anyhow::Error>, error: anyhow::Error) {
+    crate::self_monitoring::record_job_error("ingest_coalesce", "flush");
+    warn!("coalesce background flush failed after OTLP ack: {error}");
+    if flush_error.is_none() {
+        *flush_error = Some(error);
+    }
+}
+
+fn combine_flush_error(flush_error: &mut Option<anyhow::Error>, drained: Result<()>) -> Result<()> {
+    match flush_error.take() {
+        Some(error) => Err(error),
+        None => drained,
+    }
 }
 
 async fn join_one_flush(in_flight: &mut tokio::task::JoinSet<Result<()>>) -> Option<Result<()>> {
@@ -1778,5 +1796,80 @@ mod tests {
         wait_calls(&calls, 2).await;
         let flushed = batches.lock().await.clone();
         assert_eq!(flushed, vec![vec![1], vec![2]]);
+    }
+
+    #[tokio::test]
+    async fn force_flush_reports_a_write_error_reaped_before_the_ack() {
+        let calls = StdArc::new(AtomicUsize::new(0));
+        let write: WriteFn<u32> = {
+            let calls = calls.clone();
+            Arc::new(move |_batches| {
+                let calls = calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err(anyhow!("upload failed"))
+                })
+            })
+        };
+        let buf = CoalesceBuf::with_limits_processor_and_concurrency(60, 1000, 100, write, None, 2);
+        buf.enqueue(vec![1], 100).await.unwrap();
+        wait_calls(&calls, 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let err = buf.force_flush().await;
+        assert!(
+            err.is_err(),
+            "force_flush must surface an upload that already failed, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn force_flush_reports_a_write_error_observed_while_waiting_for_a_slot() {
+        let calls = StdArc::new(AtomicUsize::new(0));
+        let release = StdArc::new(Semaphore::new(0));
+        let write: WriteFn<u32> = {
+            let calls = calls.clone();
+            let release = release.clone();
+            Arc::new(move |_batches| {
+                let calls = calls.clone();
+                let release = release.clone();
+                Box::pin(async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    // Forget the permit so a finished upload cannot hand it to the next one.
+                    release.acquire().await.unwrap().forget();
+                    if n == 1 {
+                        Err(anyhow!("upload failed"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            })
+        };
+        let buf = CoalesceBuf::with_limits_processor_and_concurrency(60, 1000, 400, write, None, 2);
+        buf.enqueue(vec![1], 400).await.unwrap();
+        wait_calls(&calls, 1).await;
+        buf.enqueue(vec![2], 1000).await.unwrap();
+        wait_calls(&calls, 2).await;
+        buf.enqueue(vec![3], 1000).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let flush = {
+            let buf = buf.clone();
+            tokio::spawn(async move { buf.force_flush().await })
+        };
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        release.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !flush.is_finished(),
+            "force_flush must still wait for the upload that has not finished"
+        );
+        release.add_permits(2);
+        let err = flush.await.unwrap();
+        assert!(
+            err.is_err(),
+            "waiting for a flush slot must not drop a failed upload, got {err:?}"
+        );
     }
 }
