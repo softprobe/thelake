@@ -378,6 +378,82 @@ def wait_until_session_readable(
     raise TimeoutError(f"session {manifest.session_id} not readable within {timeout_s}s")
 
 
+def _otlp_any_value(val: dict[str, Any]):
+    from opentelemetry.proto.common.v1.common_pb2 import AnyValue, ArrayValue, KeyValue, KeyValueList
+
+    if "stringValue" in val:
+        return AnyValue(string_value=str(val["stringValue"]))
+    if "intValue" in val:
+        return AnyValue(int_value=int(val["intValue"]))
+    if "doubleValue" in val:
+        return AnyValue(double_value=float(val["doubleValue"]))
+    if "boolValue" in val:
+        return AnyValue(bool_value=bool(val["boolValue"]))
+    if "bytesValue" in val:
+        raw = val["bytesValue"]
+        b = raw if isinstance(raw, (bytes, bytearray)) else base64.b64decode(raw)
+        return AnyValue(bytes_value=bytes(b))
+    if "arrayValue" in val:
+        return AnyValue(
+            array_value=ArrayValue(
+                values=[_otlp_any_value(v) for v in val["arrayValue"].get("values", [])]
+            )
+        )
+    if "kvlistValue" in val:
+        return AnyValue(
+            kvlist_value=KeyValueList(
+                values=[
+                    KeyValue(key=kv["key"], value=_otlp_any_value(kv.get("value", {})))
+                    for kv in val["kvlistValue"].get("values", [])
+                ]
+            )
+        )
+    return AnyValue()
+
+
+def encode_otlp_payload(body: dict[str, Any], payload_format: str) -> tuple[bytes, str]:
+    if payload_format == "json":
+        return json.dumps(body, separators=(",", ":")).encode(), "application/json"
+
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+    from opentelemetry.proto.common.v1.common_pb2 import InstrumentationScope, KeyValue
+    from opentelemetry.proto.resource.v1.resource_pb2 import Resource
+    from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, ScopeSpans, Span, Status
+
+    resource_spans = []
+    for rs in body.get("resourceSpans", []):
+        res_attrs = [
+            KeyValue(key=kv["key"], value=_otlp_any_value(kv.get("value", {})))
+            for kv in rs.get("resource", {}).get("attributes", [])
+        ]
+        scope_spans = []
+        for ss in rs.get("scopeSpans", []):
+            scope_dict = ss.get("scope", {})
+            scope = InstrumentationScope(name=scope_dict.get("name", ""))
+            spans = []
+            for sp in ss.get("spans", []):
+                st = sp.get("status") or {}
+                spans.append(
+                    Span(
+                        trace_id=bytes.fromhex(sp["traceId"]) if sp.get("traceId") else b"",
+                        span_id=bytes.fromhex(sp["spanId"]) if sp.get("spanId") else b"",
+                        parent_span_id=bytes.fromhex(sp["parentSpanId"]) if sp.get("parentSpanId") else b"",
+                        name=sp.get("name", ""),
+                        kind=int(sp.get("kind", 0)),
+                        start_time_unix_nano=int(sp.get("startTimeUnixNano", 0)),
+                        end_time_unix_nano=int(sp.get("endTimeUnixNano", 0)),
+                        attributes=[
+                            KeyValue(key=kv["key"], value=_otlp_any_value(kv.get("value", {})))
+                            for kv in sp.get("attributes", [])
+                        ],
+                        status=Status(code=int(st.get("code", 0)), message=str(st.get("message", ""))),
+                    )
+                )
+            scope_spans.append(ScopeSpans(scope=scope, spans=spans))
+        resource_spans.append(ResourceSpans(resource=Resource(attributes=res_attrs), scope_spans=scope_spans))
+    return ExportTraceServiceRequest(resource_spans=resource_spans).SerializeToString(), "application/x-protobuf"
+
+
 def ingest_sessions(
     *,
     base_url: str,
@@ -388,6 +464,7 @@ def ingest_sessions(
     batch_sessions: int = 1,
     no_keepalive: bool = False,
     read_url_for_drain: str | None = None,
+    payload_format: str = "protobuf",
 ) -> dict[str, Any]:
     latencies: list[float] = []
     errors = 0
@@ -397,9 +474,10 @@ def ingest_sessions(
     lock = threading.Lock()
     local = threading.local()
     batches = batch_payload_sessions(sessions, batch_sessions)
-    # Pre-encode JSON payloads before timing so client serialization does not cap ingest.
+    # Pre-encode payloads before timing so client serialization does not cap ingest.
+    content_type = "application/x-protobuf" if payload_format == "protobuf" else "application/json"
     encoded_batches = [
-        (json.dumps(body, separators=(",", ":")).encode(), span_count, body_bytes)
+        (encode_otlp_payload(body, payload_format)[0], span_count, body_bytes)
         for body, span_count, body_bytes in batches
     ]
 
@@ -414,7 +492,7 @@ def ingest_sessions(
         t0 = time.perf_counter()
         ok = False
         try:
-            headers = {"X-Softprobe-Assertion": token, "Content-Type": "application/json"}
+            headers = {"X-Softprobe-Assertion": token, "Content-Type": content_type}
             if no_keepalive:
                 headers["Connection"] = "close"
             r = get_sess().post(
@@ -696,6 +774,7 @@ def main() -> None:
     parser.add_argument("--req-body-bytes", type=int, default=None, help="Override request body bytes per span")
     parser.add_argument("--resp-body-bytes", type=int, default=None, help="Override response body bytes per span")
     parser.add_argument("--no-keepalive", action="store_true", help="Set Connection: close for L4 Service load balancing")
+    parser.add_argument("--format", choices=["protobuf", "json"], default="protobuf", help="OTLP wire encoding")
     parser.add_argument("--pid", type=int, default=None)
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
@@ -823,15 +902,15 @@ def main() -> None:
                             ],
                             "status": {"code": 1, "message": ""},
                         })
-                payload = json.dumps({
+                payload, _ = encode_otlp_payload({
                     "resourceSpans": [{
                         "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": svc_name}}]},
                         "scopeSpans": [{"scope": {"name": "bench.distributed"}, "spans": spans_list}],
                     }]
-                }, separators=(",", ":")).encode()
+                }, args.format)
                 return tok, payload, len(spans_list), b_bytes
 
-            # Pre-encode all JSON payloads before timing so client serialization does not cap ingest.
+            # Pre-encode all payloads before timing so client serialization does not cap ingest.
             prepared_items = [build_dist_payload(item) for item in interleaved]
             del interleaved, work_items, by_svc, session_plans, body_pool
 
@@ -842,6 +921,7 @@ def main() -> None:
             total_body_bytes = 0
             lock = threading.Lock()
             local = threading.local()
+            dist_content_type = "application/x-protobuf" if args.format == "protobuf" else "application/json"
 
             def get_sess_dist() -> requests.Session:
                 if not hasattr(local, "s"):
@@ -854,7 +934,7 @@ def main() -> None:
                 t0 = time.perf_counter()
                 ok = False
                 try:
-                    headers = {"X-Softprobe-Assertion": tok, "Content-Type": "application/json"}
+                    headers = {"X-Softprobe-Assertion": tok, "Content-Type": dist_content_type}
                     if args.no_keepalive:
                         headers["Connection"] = "close"
                     r = get_sess_dist().post(f"{write_url}/v1/traces", headers=headers, data=payload, timeout=120)
@@ -890,6 +970,7 @@ def main() -> None:
             raw_mb = raw_json_bytes / (1024 * 1024)
             report = {
                 "mode": "ingest_distributed",
+                "format": args.format,
                 "ingest_workspaces": ws_count,
                 "services": num_services,
                 "sessions": args.sessions,
@@ -1075,6 +1156,7 @@ def main() -> None:
         batch_sessions=args.batch_sessions,
         no_keepalive=args.no_keepalive,
         read_url_for_drain=read_url,
+        payload_format=args.format,
     )
     ingest_var = None
     if not args.skip_variant_ingest:
@@ -1088,6 +1170,7 @@ def main() -> None:
             batch_sessions=args.batch_sessions,
             no_keepalive=args.no_keepalive,
             read_url_for_drain=read_url,
+            payload_format=args.format,
         )
 
     rebuild_prom_ms = rebuild_summary(write_url, tok_prom, from_rfc, to_rfc)
@@ -1166,6 +1249,7 @@ def main() -> None:
 
     report = {
         "profile": profile.__dict__,
+        "format": args.format,
         "sessions": args.sessions,
         "batch_sessions": args.batch_sessions,
         "days": args.days,
