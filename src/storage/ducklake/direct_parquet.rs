@@ -24,6 +24,14 @@ const MULTIPART_MAX_CONCURRENCY: usize = 4;
 const TARGET_ROW_GROUP_BYTES: usize = 7 * 1024 * 1024;
 const ROW_GROUP_SLICE_ROWS: usize = 256;
 
+#[derive(Clone)]
+pub(super) struct WarehouseStore {
+    pub store: Arc<dyn ObjectStore>,
+    pub data_path: String,
+    pub key_prefix: String,
+    pub is_remote: bool,
+}
+
 pub(super) struct EncodedParquet {
     pub bytes: Bytes,
     pub partition: Option<(i32, u32, u32)>,
@@ -118,7 +126,7 @@ fn extract_partition_date(batch: &RecordBatch) -> Option<(i32, u32, u32)> {
 }
 
 pub(super) async fn upload_parquet_to_warehouse(
-    config: &Config,
+    warehouse: &WarehouseStore,
     scope: &PhysicalScope,
     table_name: &str,
     encoded: EncodedParquet,
@@ -132,17 +140,15 @@ pub(super) async fn upload_parquet_to_warehouse(
         None => format!("{}/{table_name}/{file_name}", scope.pg_namespace()),
     };
 
-    let data_path = scope.warehouse_uri().trim_end_matches('/');
-    let (store, key_prefix, is_remote) = build_warehouse_store(config, data_path)?;
-    let full_key = if key_prefix.is_empty() {
+    let full_key = if warehouse.key_prefix.is_empty() {
         rel_path.clone()
     } else {
-        format!("{key_prefix}/{rel_path}")
+        format!("{}/{rel_path}", warehouse.key_prefix)
     };
     let object_path = ObjectPath::from(full_key.as_str());
 
-    if is_remote && encoded.bytes.len() > MULTIPART_THRESHOLD_BYTES {
-        let upload = store.put_multipart(&object_path).await?;
+    if warehouse.is_remote && encoded.bytes.len() > MULTIPART_THRESHOLD_BYTES {
+        let upload = warehouse.store.put_multipart(&object_path).await?;
         let mut writer = WriteMultipart::new_with_chunk_size(upload, MULTIPART_CHUNK_BYTES);
         for chunk in encoded.bytes.chunks(MULTIPART_CHUNK_BYTES) {
             writer.wait_for_capacity(MULTIPART_MAX_CONCURRENCY).await?;
@@ -150,18 +156,17 @@ pub(super) async fn upload_parquet_to_warehouse(
         }
         writer.finish().await?;
     } else {
-        store
+        warehouse
+            .store
             .put(&object_path, PutPayload::from(encoded.bytes))
             .await?;
     }
 
-    Ok(format!("{data_path}/{rel_path}"))
+    Ok(format!("{}/{rel_path}", warehouse.data_path))
 }
 
-fn build_warehouse_store(
-    config: &Config,
-    data_path: &str,
-) -> Result<(Arc<dyn ObjectStore>, String, bool)> {
+pub(super) fn build_warehouse_store(config: &Config, data_path: &str) -> Result<WarehouseStore> {
+    let data_path = data_path.trim_end_matches('/');
     if let Some(rest) = data_path.strip_prefix("gs://") {
         let (bucket, prefix) = split_bucket_prefix(rest)?;
         let creds = config.resolve_object_store_credentials(data_path);
@@ -178,7 +183,12 @@ fn build_warehouse_store(
             .with_region("auto")
             .with_virtual_hosted_style_request(false)
             .build()?;
-        return Ok((Arc::new(store), prefix.to_string(), true));
+        return Ok(WarehouseStore {
+            store: Arc::new(store),
+            data_path: data_path.to_string(),
+            key_prefix: prefix.to_string(),
+            is_remote: true,
+        });
     }
 
     if let Some(rest) = data_path.strip_prefix("s3://") {
@@ -204,12 +214,22 @@ fn build_warehouse_store(
             builder = builder.with_token(token);
         }
         let store = builder.build()?;
-        return Ok((Arc::new(store), prefix.to_string(), true));
+        return Ok(WarehouseStore {
+            store: Arc::new(store),
+            data_path: data_path.to_string(),
+            key_prefix: prefix.to_string(),
+            is_remote: true,
+        });
     }
 
     std::fs::create_dir_all(data_path)?;
     let store = LocalFileSystem::new_with_prefix(data_path)?;
-    Ok((Arc::new(store), String::new(), false))
+    Ok(WarehouseStore {
+        store: Arc::new(store),
+        data_path: data_path.to_string(),
+        key_prefix: String::new(),
+        is_remote: false,
+    })
 }
 
 fn split_bucket_prefix(rest: &str) -> Result<(&str, &str)> {

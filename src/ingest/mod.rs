@@ -10,7 +10,9 @@ pub mod post_commit;
 pub use post_commit::{CommitWrite, PostCommitHooks, SpanCommitHook};
 
 use crate::catalog_sessions::CatalogSessions;
-use crate::config::{resolve_write_timeout_seconds, Config};
+use crate::config::{
+    resolve_max_concurrent_flushes, resolve_write_timeout_seconds, Config, IngestConfig,
+};
 use crate::models::{Log, Score, ScoreConfig, Span};
 use crate::session_summary::SessionSummaryDirty;
 use crate::storage::ducklake::{CatalogPool, DuckLakeWriter};
@@ -65,9 +67,7 @@ impl IngestEngine {
             writer,
             resolver,
             workspace_id,
-            config.ingest.flush_interval_seconds,
-            config.ingest.buffer_size_mb,
-            config.ingest.write_timeout_seconds,
+            &config.ingest,
             post_commit,
         )))
     }
@@ -92,19 +92,19 @@ impl IngestEngine {
         writer: Arc<DuckLakeWriter>,
         resolver: DuckLakeScopeResolver,
         workspace_id: impl Into<String>,
-        flush_interval_seconds: u64,
-        buffer_size_mb: u64,
-        write_timeout_seconds: u64,
+        ingest: &IngestConfig,
         post_commit: PostCommitHooks,
     ) -> Self {
         let workspace_id = workspace_id.into();
-        let (max_pending, eager_pending) = coalesce::resolve_byte_limits(buffer_size_mb);
-        let write_timeout_seconds = resolve_write_timeout_seconds(write_timeout_seconds);
+        let flush_interval_seconds = ingest.flush_interval_seconds;
+        let (max_pending, eager_pending) = coalesce::resolve_byte_limits(ingest.buffer_size_mb);
+        let write_timeout_seconds = resolve_write_timeout_seconds(ingest.write_timeout_seconds);
+        let max_concurrent_flushes = resolve_max_concurrent_flushes(ingest.max_concurrent_flushes);
         let logs = {
             let writer = writer.clone();
             let resolver = resolver.clone();
             let tenant = workspace_id.clone();
-            CoalesceBuf::with_limits(
+            CoalesceBuf::with_limits_processor_and_concurrency(
                 flush_interval_seconds,
                 max_pending,
                 eager_pending,
@@ -135,13 +135,15 @@ impl IngestEngine {
                         r
                     })
                 }),
+                None,
+                max_concurrent_flushes,
             )
         };
         let spans = {
             let writer = writer.clone();
             let resolver = resolver.clone();
             let tenant = workspace_id.clone();
-            CoalesceBuf::with_limits_and_processor(
+            CoalesceBuf::with_limits_processor_and_concurrency(
                 flush_interval_seconds,
                 max_pending,
                 eager_pending,
@@ -176,6 +178,7 @@ impl IngestEngine {
                     })
                 }),
                 Some(Box::new(correlation::TraceCorrelator::for_workspace())),
+                max_concurrent_flushes,
             )
         };
         Self {
