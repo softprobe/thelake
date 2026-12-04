@@ -7,6 +7,14 @@
 //! coalesce timer (`flush_interval_seconds`, first-byte deadline), eager drain
 //! near the effective eager threshold, or `Flush` (`force_flush` / tests).
 //!
+//! Overlapping flushes (the caller's concurrency limit) pipeline the next
+//! encode behind an in-flight upload. They do not cut smaller Parquet files.
+//! While a flush is in flight the worker keeps coalescing, and it starts another
+//! flush only when the buffered batch reaches the soft max — the same backlog a
+//! single-threaded flush would emit after that write. The interval is armed
+//! again only once nothing is in flight, so a slow upload cannot expire the
+//! coalesce window early.
+//!
 //! Soft budget comes from `ingest.buffer_size_mb` (clamped to
 //! [`ABSOLUTE_MAX_PENDING_BYTES`]). Commit / Parquet file sizing is the writer's
 //! and maintenance's job.
@@ -160,6 +168,7 @@ impl<T: Send + 'static> CoalesceBuf<T> {
             Duration::from_secs(interval_secs),
             pending_bytes,
             capacity,
+            max_pending_bytes,
             eager_pending_bytes,
             processor,
             max_concurrent_flushes,
@@ -408,6 +417,53 @@ impl<T: 'static> WorkerState<T> {
     }
 }
 
+/// Decide whether to cut a background batch.
+///
+/// With nothing in flight this matches the single-threaded worker: eager
+/// threshold, interval, or an explicit flush. While a write is in flight, an
+/// eager or interval cut would emit a smaller file than that worker, which
+/// holds the backlog until the write returns and then flushes it as one batch.
+/// Overlap only once `ready` has reached that full soft-max backlog. Explicit
+/// `force_flush` / `flush_ready` still cut immediately.
+fn should_start_background_flush<T>(
+    state: &WorkerState<T>,
+    in_flight: usize,
+    interval: Duration,
+    eager_pending_bytes: usize,
+    max_pending_bytes: usize,
+) -> bool {
+    if state.ready.is_empty() {
+        return false;
+    }
+    if state.force_all || state.flush_ready_requested {
+        return true;
+    }
+    if in_flight == 0 {
+        return state.should_flush_now(interval, eager_pending_bytes);
+    }
+    state.ready_bytes >= max_pending_bytes
+}
+
+/// Arm the coalesce interval the way a blocking flush does: the window starts
+/// when the write returns, not when the first byte arrived during that write.
+fn restart_coalesce_deadline<T>(
+    state: &mut WorkerState<T>,
+    interval: Duration,
+    eager_pending_bytes: usize,
+) {
+    if state.force_all
+        || state.flush_ready_requested
+        || state.ready.is_empty()
+        || interval.is_zero()
+    {
+        return;
+    }
+    if state.total_buffered_bytes() >= eager_pending_bytes {
+        return;
+    }
+    state.deadline = Some(Instant::now() + interval);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_worker<T: Send + 'static>(
     mut rx: mpsc::UnboundedReceiver<Msg<T>>,
@@ -415,6 +471,7 @@ fn spawn_worker<T: Send + 'static>(
     interval: Duration,
     pending_bytes: Arc<AtomicUsize>,
     capacity: Arc<Notify>,
+    max_pending_bytes: usize,
     eager_pending_bytes: usize,
     processor: Option<Box<dyn BatchProcessor<T>>>,
     max_concurrent_flushes: usize,
@@ -422,6 +479,10 @@ fn spawn_worker<T: Send + 'static>(
     tokio::spawn(async move {
         let mut state = WorkerState::new(processor);
         let mut in_flight: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
+        // True after a flush has been running, so the next idle loop re-arms the
+        // coalesce interval from "write returned" rather than from a byte that
+        // arrived while that write was still in flight.
+        let mut waiting_on_flush = false;
 
         loop {
             if rx.is_closed() {
@@ -436,16 +497,48 @@ fn spawn_worker<T: Send + 'static>(
             if state.force_all {
                 state.drain_all_from_processor(now, interval);
             }
+            if in_flight.is_empty() {
+                if waiting_on_flush {
+                    waiting_on_flush = false;
+                    restart_coalesce_deadline(&mut state, interval, eager_pending_bytes);
+                }
+            } else {
+                waiting_on_flush = true;
+            }
 
-            if state.should_flush_now(interval, eager_pending_bytes) {
+            if should_start_background_flush(
+                &state,
+                in_flight.len(),
+                interval,
+                eager_pending_bytes,
+                max_pending_bytes,
+            ) {
                 while in_flight.len() >= max_concurrent_flushes {
                     if let Some(Err(e)) = join_one_flush(&mut in_flight).await {
                         crate::self_monitoring::record_job_error("ingest_coalesce", "flush");
                         warn!("coalesce background flush failed after OTLP ack: {e}");
                     }
                 }
-                if let Some(items) = take_ready_batch(&mut state, &pending_bytes, &capacity) {
-                    in_flight.spawn((write)(vec![items]));
+                // Bytes queued while this task waited for a slot belong in the
+                // same file. A single-threaded flush merges that backlog before
+                // it cuts.
+                state.ingest_available(&mut rx, interval);
+                let now = Instant::now();
+                state.drain_expired(now);
+                if state.force_all {
+                    state.drain_all_from_processor(now, interval);
+                }
+                if should_start_background_flush(
+                    &state,
+                    in_flight.len(),
+                    interval,
+                    eager_pending_bytes,
+                    max_pending_bytes,
+                ) {
+                    if let Some(items) = take_ready_batch(&mut state, &pending_bytes, &capacity) {
+                        in_flight.spawn((write)(vec![items]));
+                        waiting_on_flush = true;
+                    }
                 }
                 if !state.flush_acks.is_empty() {
                     let result = drain_in_flight(&mut in_flight).await;
@@ -472,10 +565,18 @@ fn spawn_worker<T: Send + 'static>(
                     });
                 }
                 state.deadline = None;
+                waiting_on_flush = false;
                 continue;
             }
 
-            let timer = state.next_timer(interval);
+            // An expired coalesce deadline must not spin the worker while a
+            // flush is in flight. New bytes arrive on `rx`; the processor
+            // expiry is the only other wake-up that can move rows to `ready`.
+            let timer = if in_flight.is_empty() {
+                state.next_timer(interval)
+            } else {
+                state.processor.as_mut().and_then(|p| p.next_expiry())
+            };
             tokio::select! {
                 biased;
                 msg = rx.recv() => {
@@ -1497,53 +1598,129 @@ mod tests {
         .expect("worker drop must release global correlation budgets");
     }
 
-    #[tokio::test]
-    async fn concurrent_flushes_overlap_up_to_limit_and_force_flush_drains_all() {
-        let calls = StdArc::new(AtomicUsize::new(0));
-        let inflight = StdArc::new(AtomicUsize::new(0));
-        let max_inflight = StdArc::new(AtomicUsize::new(0));
-        let release = StdArc::new(Semaphore::new(0));
-
-        let write: WriteFn<u32> = {
+    fn recording_blocked_writer(
+        calls: StdArc<AtomicUsize>,
+        batches: StdArc<TokioMutex<Vec<Vec<u32>>>>,
+        inflight: StdArc<AtomicUsize>,
+        max_inflight: StdArc<AtomicUsize>,
+        release: StdArc<Semaphore>,
+    ) -> WriteFn<u32> {
+        Arc::new(move |groups| {
             let calls = calls.clone();
+            let batches = batches.clone();
             let inflight = inflight.clone();
             let max_inflight = max_inflight.clone();
             let release = release.clone();
-            Arc::new(move |_batches| {
-                let calls = calls.clone();
-                let inflight = inflight.clone();
-                let max_inflight = max_inflight.clone();
-                let release = release.clone();
-                Box::pin(async move {
-                    let cur = inflight.fetch_add(1, Ordering::SeqCst) + 1;
-                    max_inflight.fetch_max(cur, Ordering::SeqCst);
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    let _permit = release.acquire().await.unwrap();
-                    inflight.fetch_sub(1, Ordering::SeqCst);
-                    Ok(())
-                })
+            Box::pin(async move {
+                let cur = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_inflight.fetch_max(cur, Ordering::SeqCst);
+                let mut flat = Vec::new();
+                for group in groups {
+                    flat.extend(group);
+                }
+                batches.lock().await.push(flat);
+                calls.fetch_add(1, Ordering::SeqCst);
+                let _permit = release.acquire().await.unwrap();
+                inflight.fetch_sub(1, Ordering::SeqCst);
+                Ok(())
             })
-        };
+        })
+    }
 
-        // 1-byte eager threshold so each enqueue triggers a background flush immediately.
-        let buf = CoalesceBuf::with_limits_processor_and_concurrency(60, 1024, 1, write, None, 2);
+    #[tokio::test]
+    async fn concurrent_flush_keeps_the_single_thread_batch_cut() {
+        // eager 400, max 1000. A single-threaded flush writes the first 400,
+        // then one file for the 800 bytes that arrive while that write runs.
+        // Overlap must not cut those 800 bytes at the eager threshold.
+        let eager = 400usize;
+        let max_pending = 1000usize;
+        for concurrency in [1usize, 2] {
+            let calls = StdArc::new(AtomicUsize::new(0));
+            let batches = StdArc::new(TokioMutex::new(Vec::new()));
+            let inflight = StdArc::new(AtomicUsize::new(0));
+            let max_inflight = StdArc::new(AtomicUsize::new(0));
+            let release = StdArc::new(Semaphore::new(0));
+            let buf = CoalesceBuf::with_limits_processor_and_concurrency(
+                60,
+                max_pending,
+                eager,
+                recording_blocked_writer(
+                    calls.clone(),
+                    batches.clone(),
+                    inflight.clone(),
+                    max_inflight.clone(),
+                    release.clone(),
+                ),
+                None,
+                concurrency,
+            );
 
-        buf.enqueue(vec![1], 64).await.unwrap();
+            buf.enqueue(vec![1], eager).await.unwrap();
+            wait_calls(&calls, 1).await;
+            buf.enqueue(vec![2], eager).await.unwrap();
+            buf.enqueue(vec![3], eager).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "concurrency {concurrency} cut a second file before the soft max"
+            );
+
+            release.add_permits(2);
+            wait_calls(&calls, 2).await;
+            let flushed = batches.lock().await.clone();
+            assert_eq!(
+                flushed,
+                vec![vec![1], vec![2, 3]],
+                "concurrency {concurrency} split the backlog into more files than a blocking flush"
+            );
+            assert!(max_inflight.load(Ordering::SeqCst) <= concurrency);
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_flushes_overlap_only_full_batches_and_force_flush_drains_all() {
+        let calls = StdArc::new(AtomicUsize::new(0));
+        let batches = StdArc::new(TokioMutex::new(Vec::new()));
+        let inflight = StdArc::new(AtomicUsize::new(0));
+        let max_inflight = StdArc::new(AtomicUsize::new(0));
+        let release = StdArc::new(Semaphore::new(0));
+        let buf = CoalesceBuf::with_limits_processor_and_concurrency(
+            60,
+            1000,
+            400,
+            recording_blocked_writer(
+                calls.clone(),
+                batches.clone(),
+                inflight.clone(),
+                max_inflight.clone(),
+                release.clone(),
+            ),
+            None,
+            2,
+        );
+
+        buf.enqueue(vec![1], 400).await.unwrap();
         wait_calls(&calls, 1).await;
-        buf.enqueue(vec![2], 64).await.unwrap();
+        // Soft max is the single-thread backlog size, so this second file is
+        // the same size a blocking flush would write next — and it may overlap.
+        buf.enqueue(vec![2], 1000).await.unwrap();
         wait_calls(&calls, 2).await;
-
-        // Third flush must wait until one of the 2 in-flight slots frees up.
-        buf.enqueue(vec![3], 64).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(max_inflight.load(Ordering::SeqCst), 2);
+
+        buf.enqueue(vec![3], 1000).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "third flush must wait for a slot"
+        );
 
         let flush = {
             let buf = buf.clone();
             tokio::spawn(async move { buf.force_flush().await })
         };
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(
             !flush.is_finished(),
             "force_flush must wait for in-flight flushes"
@@ -1551,7 +1728,55 @@ mod tests {
 
         release.add_permits(3);
         flush.await.unwrap().unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert_eq!(inflight.load(Ordering::SeqCst), 0);
+        let flushed = batches.lock().await.clone();
+        assert_eq!(flushed, vec![vec![1], vec![2], vec![3]]);
+    }
+
+    #[tokio::test]
+    async fn in_flight_flush_does_not_expire_the_coalesce_interval_early() {
+        let calls = StdArc::new(AtomicUsize::new(0));
+        let batches = StdArc::new(TokioMutex::new(Vec::new()));
+        let inflight = StdArc::new(AtomicUsize::new(0));
+        let max_inflight = StdArc::new(AtomicUsize::new(0));
+        let release = StdArc::new(Semaphore::new(0));
+        let buf = CoalesceBuf::with_limits_processor_and_concurrency(
+            1,
+            10_000,
+            10_000,
+            recording_blocked_writer(
+                calls.clone(),
+                batches.clone(),
+                inflight,
+                max_inflight,
+                release.clone(),
+            ),
+            None,
+            2,
+        );
+
+        buf.enqueue(vec![1], 10).await.unwrap();
+        wait_calls(&calls, 1).await;
+        buf.enqueue(vec![2], 10).await.unwrap();
+        // Past another full interval while the first file is still uploading.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "interval must not cut a second file while a flush is in flight"
+        );
+
+        release.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "coalesce window must restart when the in-flight flush returns"
+        );
+
+        release.add_permits(1);
+        wait_calls(&calls, 2).await;
+        let flushed = batches.lock().await.clone();
+        assert_eq!(flushed, vec![vec![1], vec![2]]);
     }
 }
