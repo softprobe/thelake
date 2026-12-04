@@ -1,19 +1,3 @@
-//! Soft coalesce buffer: ack on enqueue; one background worker owns the queue.
-//!
-//! **Enqueue** sends `Data` on an unbounded channel (after byte-budget wait) and
-//! returns. It never writes to DuckLake.
-//!
-//! **Worker** is the only place that buffers rows and decides when to flush:
-//! coalesce timer (`flush_interval_seconds`, first-byte deadline), eager drain
-//! near the effective eager threshold, or `Flush` (`force_flush` / tests).
-//!
-//! Soft budget comes from `ingest.buffer_size_mb` (clamped to
-//! [`ABSOLUTE_MAX_PENDING_BYTES`]). Commit / Parquet file sizing is the writer's
-//! and maintenance's job.
-//!
-//! Dropping the last `CoalesceBuf` closes the channel; the worker discards any
-//! remaining pending rows (no WAL) and exits.
-
 use anyhow::{anyhow, Result};
 use std::future::Future;
 use std::pin::Pin;
@@ -160,6 +144,7 @@ impl<T: Send + 'static> CoalesceBuf<T> {
             Duration::from_secs(interval_secs),
             pending_bytes,
             capacity,
+            max_pending_bytes,
             eager_pending_bytes,
             processor,
             max_concurrent_flushes,
@@ -274,6 +259,7 @@ struct WorkerState<T: 'static> {
     ready_bytes: usize,
     ready_batches: usize,
     deadline: Option<Instant>,
+    hold_expired: bool,
     force_all: bool,
     flush_ready_requested: bool,
     flush_acks: Vec<oneshot::Sender<Result<()>>>,
@@ -287,6 +273,7 @@ impl<T: 'static> WorkerState<T> {
             ready_bytes: 0,
             ready_batches: 0,
             deadline: None,
+            hold_expired: false,
             force_all: false,
             flush_ready_requested: false,
             flush_acks: Vec::new(),
@@ -339,6 +326,7 @@ impl<T: 'static> WorkerState<T> {
                 self.ready_batches = self.ready_batches.saturating_add(w.batch_count);
             }
             self.deadline = Some(now);
+            self.hold_expired = true;
         }
     }
 
@@ -389,6 +377,7 @@ impl<T: 'static> WorkerState<T> {
         }
         self.force_all
             || self.flush_ready_requested
+            || self.hold_expired
             || interval.is_zero()
             || self.total_buffered_bytes() >= eager_pending_bytes
             || self.deadline.is_some_and(|d| Instant::now() >= d)
@@ -408,6 +397,43 @@ impl<T: 'static> WorkerState<T> {
     }
 }
 
+fn should_start_background_flush<T>(
+    state: &WorkerState<T>,
+    in_flight: usize,
+    interval: Duration,
+    eager_pending_bytes: usize,
+    max_pending_bytes: usize,
+) -> bool {
+    if state.ready.is_empty() {
+        return false;
+    }
+    if state.force_all || state.flush_ready_requested {
+        return true;
+    }
+    if in_flight == 0 {
+        return state.should_flush_now(interval, eager_pending_bytes);
+    }
+    state.ready_bytes >= max_pending_bytes
+}
+
+fn restart_coalesce_deadline<T>(
+    state: &mut WorkerState<T>,
+    interval: Duration,
+    eager_pending_bytes: usize,
+) {
+    if state.force_all
+        || state.flush_ready_requested
+        || state.ready.is_empty()
+        || interval.is_zero()
+    {
+        return;
+    }
+    if state.total_buffered_bytes() >= eager_pending_bytes {
+        return;
+    }
+    state.deadline = Some(Instant::now() + interval);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_worker<T: Send + 'static>(
     mut rx: mpsc::UnboundedReceiver<Msg<T>>,
@@ -415,6 +441,7 @@ fn spawn_worker<T: Send + 'static>(
     interval: Duration,
     pending_bytes: Arc<AtomicUsize>,
     capacity: Arc<Notify>,
+    max_pending_bytes: usize,
     eager_pending_bytes: usize,
     processor: Option<Box<dyn BatchProcessor<T>>>,
     max_concurrent_flushes: usize,
@@ -422,6 +449,13 @@ fn spawn_worker<T: Send + 'static>(
     tokio::spawn(async move {
         let mut state = WorkerState::new(processor);
         let mut in_flight: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
+        // Failures reaped while waiting for a slot, or in `select`, are no longer
+        // in the JoinSet. Explicit flush still has to report them.
+        let mut flush_error: Option<anyhow::Error> = None;
+        // True after a flush has been running, so the next idle loop re-arms the
+        // coalesce interval from "write returned" rather than from a byte that
+        // arrived while that write was still in flight.
+        let mut waiting_on_flush = false;
 
         loop {
             if rx.is_closed() {
@@ -436,19 +470,53 @@ fn spawn_worker<T: Send + 'static>(
             if state.force_all {
                 state.drain_all_from_processor(now, interval);
             }
+            if in_flight.is_empty() {
+                if waiting_on_flush {
+                    waiting_on_flush = false;
+                    restart_coalesce_deadline(&mut state, interval, eager_pending_bytes);
+                }
+            } else {
+                waiting_on_flush = true;
+            }
 
-            if state.should_flush_now(interval, eager_pending_bytes) {
+            if should_start_background_flush(
+                &state,
+                in_flight.len(),
+                interval,
+                eager_pending_bytes,
+                max_pending_bytes,
+            ) {
                 while in_flight.len() >= max_concurrent_flushes {
                     if let Some(Err(e)) = join_one_flush(&mut in_flight).await {
-                        crate::self_monitoring::record_job_error("ingest_coalesce", "flush");
-                        warn!("coalesce background flush failed after OTLP ack: {e}");
+                        note_flush_error(&mut flush_error, e);
                     }
                 }
-                if let Some(items) = take_ready_batch(&mut state, &pending_bytes, &capacity) {
-                    in_flight.spawn((write)(vec![items]));
+                // Bytes queued while this task waited for a slot belong in the
+                // same file. A single-threaded flush merges that backlog before
+                // it cuts.
+                state.ingest_available(&mut rx, interval);
+                let now = Instant::now();
+                state.drain_expired(now);
+                if state.force_all {
+                    state.drain_all_from_processor(now, interval);
+                }
+                if should_start_background_flush(
+                    &state,
+                    in_flight.len(),
+                    interval,
+                    eager_pending_bytes,
+                    max_pending_bytes,
+                ) {
+                    if let Some(items) = take_ready_batch(&mut state, &pending_bytes, &capacity) {
+                        in_flight.spawn((write)(vec![items]));
+                        waiting_on_flush = true;
+                    }
                 }
                 if !state.flush_acks.is_empty() {
-                    let result = drain_in_flight(&mut in_flight).await;
+                    let result = combine_flush_error(
+                        &mut flush_error,
+                        drain_in_flight(&mut in_flight).await,
+                    );
                     state.force_all = false;
                     state.flush_ready_requested = false;
                     for ack in state.flush_acks.drain(..) {
@@ -462,7 +530,8 @@ fn spawn_worker<T: Send + 'static>(
             }
 
             if !state.flush_acks.is_empty() && state.ready.is_empty() {
-                let result = drain_in_flight(&mut in_flight).await;
+                let result =
+                    combine_flush_error(&mut flush_error, drain_in_flight(&mut in_flight).await);
                 state.force_all = false;
                 state.flush_ready_requested = false;
                 for ack in state.flush_acks.drain(..) {
@@ -472,10 +541,18 @@ fn spawn_worker<T: Send + 'static>(
                     });
                 }
                 state.deadline = None;
+                waiting_on_flush = false;
                 continue;
             }
 
-            let timer = state.next_timer(interval);
+            // An expired coalesce deadline must not spin the worker while a
+            // flush is in flight. New bytes arrive on `rx`; the processor
+            // expiry is the only other wake-up that can move rows to `ready`.
+            let timer = if in_flight.is_empty() {
+                state.next_timer(interval)
+            } else {
+                state.processor.as_mut().and_then(|p| p.next_expiry())
+            };
             tokio::select! {
                 biased;
                 msg = rx.recv() => {
@@ -493,10 +570,7 @@ fn spawn_worker<T: Send + 'static>(
                 Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
                     match joined {
                         Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            crate::self_monitoring::record_job_error("ingest_coalesce", "flush");
-                            warn!("coalesce background flush failed after OTLP ack: {e}");
-                        }
+                        Ok(Err(e)) => note_flush_error(&mut flush_error, e),
                         Err(join_err) => {
                             if join_err.is_panic() {
                                 std::panic::resume_unwind(join_err.into_panic());
@@ -535,8 +609,24 @@ fn take_ready_batch<T>(
     let bytes = std::mem::take(&mut state.ready_bytes);
     let batches = std::mem::take(&mut state.ready_batches);
     state.deadline = None;
+    state.hold_expired = false;
     release_budget(pending_bytes, capacity, bytes, batches);
     Some(items)
+}
+
+fn note_flush_error(flush_error: &mut Option<anyhow::Error>, error: anyhow::Error) {
+    crate::self_monitoring::record_job_error("ingest_coalesce", "flush");
+    warn!("coalesce background flush failed after OTLP ack: {error}");
+    if flush_error.is_none() {
+        *flush_error = Some(error);
+    }
+}
+
+fn combine_flush_error(flush_error: &mut Option<anyhow::Error>, drained: Result<()>) -> Result<()> {
+    match flush_error.take() {
+        Some(error) => Err(error),
+        None => drained,
+    }
 }
 
 async fn join_one_flush(in_flight: &mut tokio::task::JoinSet<Result<()>>) -> Option<Result<()>> {
@@ -1497,53 +1587,129 @@ mod tests {
         .expect("worker drop must release global correlation budgets");
     }
 
-    #[tokio::test]
-    async fn concurrent_flushes_overlap_up_to_limit_and_force_flush_drains_all() {
-        let calls = StdArc::new(AtomicUsize::new(0));
-        let inflight = StdArc::new(AtomicUsize::new(0));
-        let max_inflight = StdArc::new(AtomicUsize::new(0));
-        let release = StdArc::new(Semaphore::new(0));
-
-        let write: WriteFn<u32> = {
+    fn recording_blocked_writer(
+        calls: StdArc<AtomicUsize>,
+        batches: StdArc<TokioMutex<Vec<Vec<u32>>>>,
+        inflight: StdArc<AtomicUsize>,
+        max_inflight: StdArc<AtomicUsize>,
+        release: StdArc<Semaphore>,
+    ) -> WriteFn<u32> {
+        Arc::new(move |groups| {
             let calls = calls.clone();
+            let batches = batches.clone();
             let inflight = inflight.clone();
             let max_inflight = max_inflight.clone();
             let release = release.clone();
-            Arc::new(move |_batches| {
-                let calls = calls.clone();
-                let inflight = inflight.clone();
-                let max_inflight = max_inflight.clone();
-                let release = release.clone();
-                Box::pin(async move {
-                    let cur = inflight.fetch_add(1, Ordering::SeqCst) + 1;
-                    max_inflight.fetch_max(cur, Ordering::SeqCst);
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    let _permit = release.acquire().await.unwrap();
-                    inflight.fetch_sub(1, Ordering::SeqCst);
-                    Ok(())
-                })
+            Box::pin(async move {
+                let cur = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_inflight.fetch_max(cur, Ordering::SeqCst);
+                let mut flat = Vec::new();
+                for group in groups {
+                    flat.extend(group);
+                }
+                batches.lock().await.push(flat);
+                calls.fetch_add(1, Ordering::SeqCst);
+                let _permit = release.acquire().await.unwrap();
+                inflight.fetch_sub(1, Ordering::SeqCst);
+                Ok(())
             })
-        };
+        })
+    }
 
-        // 1-byte eager threshold so each enqueue triggers a background flush immediately.
-        let buf = CoalesceBuf::with_limits_processor_and_concurrency(60, 1024, 1, write, None, 2);
+    #[tokio::test]
+    async fn concurrent_flush_keeps_the_single_thread_batch_cut() {
+        // eager 400, max 1000. A single-threaded flush writes the first 400,
+        // then one file for the 800 bytes that arrive while that write runs.
+        // Overlap must not cut those 800 bytes at the eager threshold.
+        let eager = 400usize;
+        let max_pending = 1000usize;
+        for concurrency in [1usize, 2] {
+            let calls = StdArc::new(AtomicUsize::new(0));
+            let batches = StdArc::new(TokioMutex::new(Vec::new()));
+            let inflight = StdArc::new(AtomicUsize::new(0));
+            let max_inflight = StdArc::new(AtomicUsize::new(0));
+            let release = StdArc::new(Semaphore::new(0));
+            let buf = CoalesceBuf::with_limits_processor_and_concurrency(
+                60,
+                max_pending,
+                eager,
+                recording_blocked_writer(
+                    calls.clone(),
+                    batches.clone(),
+                    inflight.clone(),
+                    max_inflight.clone(),
+                    release.clone(),
+                ),
+                None,
+                concurrency,
+            );
 
-        buf.enqueue(vec![1], 64).await.unwrap();
+            buf.enqueue(vec![1], eager).await.unwrap();
+            wait_calls(&calls, 1).await;
+            buf.enqueue(vec![2], eager).await.unwrap();
+            buf.enqueue(vec![3], eager).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "concurrency {concurrency} cut a second file before the soft max"
+            );
+
+            release.add_permits(2);
+            wait_calls(&calls, 2).await;
+            let flushed = batches.lock().await.clone();
+            assert_eq!(
+                flushed,
+                vec![vec![1], vec![2, 3]],
+                "concurrency {concurrency} split the backlog into more files than a blocking flush"
+            );
+            assert!(max_inflight.load(Ordering::SeqCst) <= concurrency);
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_flushes_overlap_only_full_batches_and_force_flush_drains_all() {
+        let calls = StdArc::new(AtomicUsize::new(0));
+        let batches = StdArc::new(TokioMutex::new(Vec::new()));
+        let inflight = StdArc::new(AtomicUsize::new(0));
+        let max_inflight = StdArc::new(AtomicUsize::new(0));
+        let release = StdArc::new(Semaphore::new(0));
+        let buf = CoalesceBuf::with_limits_processor_and_concurrency(
+            60,
+            1000,
+            400,
+            recording_blocked_writer(
+                calls.clone(),
+                batches.clone(),
+                inflight.clone(),
+                max_inflight.clone(),
+                release.clone(),
+            ),
+            None,
+            2,
+        );
+
+        buf.enqueue(vec![1], 400).await.unwrap();
         wait_calls(&calls, 1).await;
-        buf.enqueue(vec![2], 64).await.unwrap();
+        // Soft max is the single-thread backlog size, so this second file is
+        // the same size a blocking flush would write next — and it may overlap.
+        buf.enqueue(vec![2], 1000).await.unwrap();
         wait_calls(&calls, 2).await;
-
-        // Third flush must wait until one of the 2 in-flight slots frees up.
-        buf.enqueue(vec![3], 64).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(max_inflight.load(Ordering::SeqCst), 2);
+
+        buf.enqueue(vec![3], 1000).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "third flush must wait for a slot"
+        );
 
         let flush = {
             let buf = buf.clone();
             tokio::spawn(async move { buf.force_flush().await })
         };
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(
             !flush.is_finished(),
             "force_flush must wait for in-flight flushes"
@@ -1551,7 +1717,780 @@ mod tests {
 
         release.add_permits(3);
         flush.await.unwrap().unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert_eq!(inflight.load(Ordering::SeqCst), 0);
+        let flushed = batches.lock().await.clone();
+        assert_eq!(flushed, vec![vec![1], vec![2], vec![3]]);
+    }
+
+    #[tokio::test]
+    async fn in_flight_flush_does_not_expire_the_coalesce_interval_early() {
+        let calls = StdArc::new(AtomicUsize::new(0));
+        let batches = StdArc::new(TokioMutex::new(Vec::new()));
+        let inflight = StdArc::new(AtomicUsize::new(0));
+        let max_inflight = StdArc::new(AtomicUsize::new(0));
+        let release = StdArc::new(Semaphore::new(0));
+        let buf = CoalesceBuf::with_limits_processor_and_concurrency(
+            1,
+            10_000,
+            10_000,
+            recording_blocked_writer(
+                calls.clone(),
+                batches.clone(),
+                inflight,
+                max_inflight,
+                release.clone(),
+            ),
+            None,
+            2,
+        );
+
+        buf.enqueue(vec![1], 10).await.unwrap();
+        wait_calls(&calls, 1).await;
+        buf.enqueue(vec![2], 10).await.unwrap();
+        // Past another full interval while the first file is still uploading.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "interval must not cut a second file while a flush is in flight"
+        );
+
+        release.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "coalesce window must restart when the in-flight flush returns"
+        );
+
+        release.add_permits(1);
+        wait_calls(&calls, 2).await;
+        let flushed = batches.lock().await.clone();
+        assert_eq!(flushed, vec![vec![1], vec![2]]);
+    }
+
+    #[tokio::test]
+    async fn force_flush_reports_a_write_error_reaped_before_the_ack() {
+        let calls = StdArc::new(AtomicUsize::new(0));
+        let write: WriteFn<u32> = {
+            let calls = calls.clone();
+            Arc::new(move |_batches| {
+                let calls = calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err(anyhow!("upload failed"))
+                })
+            })
+        };
+        let buf = CoalesceBuf::with_limits_processor_and_concurrency(60, 1000, 100, write, None, 2);
+        buf.enqueue(vec![1], 100).await.unwrap();
+        wait_calls(&calls, 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let err = buf.force_flush().await;
+        assert!(
+            err.is_err(),
+            "force_flush must surface an upload that already failed, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn force_flush_reports_a_write_error_observed_while_waiting_for_a_slot() {
+        let calls = StdArc::new(AtomicUsize::new(0));
+        let release = StdArc::new(Semaphore::new(0));
+        let write: WriteFn<u32> = {
+            let calls = calls.clone();
+            let release = release.clone();
+            Arc::new(move |_batches| {
+                let calls = calls.clone();
+                let release = release.clone();
+                Box::pin(async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    // Forget the permit so a finished upload cannot hand it to the next one.
+                    release.acquire().await.unwrap().forget();
+                    if n == 1 {
+                        Err(anyhow!("upload failed"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            })
+        };
+        let buf = CoalesceBuf::with_limits_processor_and_concurrency(60, 1000, 400, write, None, 2);
+        buf.enqueue(vec![1], 400).await.unwrap();
+        wait_calls(&calls, 1).await;
+        buf.enqueue(vec![2], 1000).await.unwrap();
+        wait_calls(&calls, 2).await;
+        buf.enqueue(vec![3], 1000).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let flush = {
+            let buf = buf.clone();
+            tokio::spawn(async move { buf.force_flush().await })
+        };
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        release.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !flush.is_finished(),
+            "force_flush must still wait for the upload that has not finished"
+        );
+        release.add_permits(2);
+        let err = flush.await.unwrap();
+        assert!(
+            err.is_err(),
+            "waiting for a flush slot must not drop a failed upload, got {err:?}"
+        );
+    }
+
+    struct FlushGate {
+        calls: StdArc<AtomicUsize>,
+        batches: StdArc<TokioMutex<Vec<Vec<u32>>>>,
+        inflight: StdArc<AtomicUsize>,
+        max_inflight: StdArc<AtomicUsize>,
+        release: StdArc<Semaphore>,
+    }
+
+    impl FlushGate {
+        fn open() -> Self {
+            Self {
+                calls: StdArc::new(AtomicUsize::new(0)),
+                batches: StdArc::new(TokioMutex::new(Vec::new())),
+                inflight: StdArc::new(AtomicUsize::new(0)),
+                max_inflight: StdArc::new(AtomicUsize::new(0)),
+                release: StdArc::new(Semaphore::new(0)),
+            }
+        }
+
+        fn writer(&self) -> WriteFn<u32> {
+            recording_blocked_writer(
+                self.calls.clone(),
+                self.batches.clone(),
+                self.inflight.clone(),
+                self.max_inflight.clone(),
+                self.release.clone(),
+            )
+        }
+
+        fn buf(
+            &self,
+            interval: u64,
+            max_pending: usize,
+            eager: usize,
+            concurrency: usize,
+        ) -> Arc<CoalesceBuf<u32>> {
+            CoalesceBuf::with_limits_processor_and_concurrency(
+                interval,
+                max_pending,
+                eager,
+                self.writer(),
+                None,
+                concurrency,
+            )
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        async fn batches(&self) -> Vec<Vec<u32>> {
+            self.batches.lock().await.clone()
+        }
+    }
+
+    struct HoldExceptFirst {
+        held: Vec<WeightedItem<u32>>,
+        bytes: usize,
+    }
+
+    impl BatchProcessor<u32> for HoldExceptFirst {
+        fn ingest(
+            &mut self,
+            _now: Instant,
+            items: Vec<WeightedItem<u32>>,
+            ready: &mut Vec<WeightedItem<u32>>,
+        ) {
+            for item in items {
+                if item.item == 1 {
+                    ready.push(item);
+                } else {
+                    self.bytes = self.bytes.saturating_add(item.bytes);
+                    self.held.push(item);
+                }
+            }
+        }
+
+        fn drain_expired(&mut self, _now: Instant, _ready: &mut Vec<WeightedItem<u32>>) {}
+
+        fn drain_all(&mut self, ready: &mut Vec<WeightedItem<u32>>) {
+            self.bytes = 0;
+            ready.append(&mut self.held);
+        }
+
+        fn next_expiry(&mut self) -> Option<Instant> {
+            None
+        }
+
+        fn held_bytes(&self) -> usize {
+            self.bytes
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_below_eager_writes_nothing_until_explicit_flush() {
+        let gate = FlushGate::open();
+        let buf = gate.buf(60, 1000, 400, 2);
+        buf.enqueue(vec![1], 100).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(gate.calls(), 0);
+        let flush = {
+            let buf = buf.clone();
+            tokio::spawn(async move { buf.force_flush().await })
+        };
+        wait_calls(&gate.calls, 1).await;
+        gate.release.add_permits(1);
+        flush.await.unwrap().unwrap();
+        assert_eq!(gate.batches().await, vec![vec![1]]);
+    }
+
+    #[tokio::test]
+    async fn idle_eager_flush_keeps_the_whole_ready_buffer() {
+        let gate = FlushGate::open();
+        let buf = gate.buf(60, 1000, 400, 2);
+        buf.enqueue(vec![7], 1500).await.unwrap();
+        wait_calls(&gate.calls, 1).await;
+        assert_eq!(gate.batches().await, vec![vec![7]]);
+        gate.release.add_permits(1);
+    }
+
+    #[tokio::test]
+    async fn inflight_below_max_does_not_start_another_file() {
+        let gate = FlushGate::open();
+        let buf = gate.buf(60, 1000, 400, 2);
+        buf.enqueue(vec![1], 400).await.unwrap();
+        wait_calls(&gate.calls, 1).await;
+        buf.enqueue(vec![2], 300).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(gate.calls(), 1);
+        assert_eq!(gate.batches().await, vec![vec![1]]);
+        gate.release.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(gate.calls(), 1, "below eager after the write must wait");
+        buf.force_flush().await.unwrap();
+        assert_eq!(gate.batches().await, vec![vec![1], vec![2]]);
+        gate.release.add_permits(1);
+    }
+
+    #[tokio::test]
+    async fn saturated_slot_merges_the_queued_backlog_into_one_file() {
+        let gate = FlushGate::open();
+        let buf = gate.buf(60, 1000, 400, 2);
+        buf.enqueue(vec![1], 400).await.unwrap();
+        wait_calls(&gate.calls, 1).await;
+        buf.enqueue(vec![2], 1000).await.unwrap();
+        wait_calls(&gate.calls, 2).await;
+        buf.enqueue(vec![3], 400).await.unwrap();
+        buf.enqueue(vec![4], 600).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(gate.calls(), 2);
+        gate.release.add_permits(1);
+        wait_calls(&gate.calls, 3).await;
+        assert_eq!(gate.batches().await, vec![vec![1], vec![2], vec![3, 4]]);
+        gate.release.add_permits(2);
+    }
+
+    #[tokio::test]
+    async fn eager_equal_to_max_overlaps_a_full_batch() {
+        let gate = FlushGate::open();
+        let buf = gate.buf(60, 500, 500, 2);
+        buf.enqueue(vec![1], 500).await.unwrap();
+        wait_calls(&gate.calls, 1).await;
+        buf.enqueue(vec![2], 500).await.unwrap();
+        wait_calls(&gate.calls, 2).await;
+        assert_eq!(gate.max_inflight.load(Ordering::SeqCst), 2);
+        assert_eq!(gate.batches().await, vec![vec![1], vec![2]]);
+        gate.release.add_permits(2);
+    }
+
+    #[tokio::test]
+    async fn concurrency_one_holds_the_max_backlog_until_the_write_returns() {
+        let gate = FlushGate::open();
+        let buf = gate.buf(60, 1000, 400, 1);
+        buf.enqueue(vec![1], 400).await.unwrap();
+        wait_calls(&gate.calls, 1).await;
+        buf.enqueue(vec![2], 1000).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(gate.calls(), 1);
+        assert_eq!(gate.max_inflight.load(Ordering::SeqCst), 1);
+        gate.release.add_permits(1);
+        wait_calls(&gate.calls, 2).await;
+        assert_eq!(gate.batches().await, vec![vec![1], vec![2]]);
+        gate.release.add_permits(1);
+    }
+
+    #[tokio::test]
+    async fn third_slot_waits_when_concurrency_is_three() {
+        let gate = FlushGate::open();
+        let buf = gate.buf(60, 100, 100, 3);
+        buf.enqueue(vec![1], 100).await.unwrap();
+        wait_calls(&gate.calls, 1).await;
+        buf.enqueue(vec![2], 100).await.unwrap();
+        wait_calls(&gate.calls, 2).await;
+        buf.enqueue(vec![3], 100).await.unwrap();
+        wait_calls(&gate.calls, 3).await;
+        buf.enqueue(vec![4], 100).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(gate.calls(), 3);
+        assert_eq!(gate.max_inflight.load(Ordering::SeqCst), 3);
+        gate.release.add_permits(1);
+        wait_calls(&gate.calls, 4).await;
+        assert_eq!(
+            gate.batches().await,
+            vec![vec![1], vec![2], vec![3], vec![4]]
+        );
+        gate.release.add_permits(3);
+    }
+
+    #[tokio::test]
+    async fn interval_zero_coalesces_while_a_flush_is_in_flight() {
+        let gate = FlushGate::open();
+        let buf = gate.buf(0, 1000, 400, 2);
+        buf.enqueue(vec![1], 50).await.unwrap();
+        wait_calls(&gate.calls, 1).await;
+        buf.enqueue(vec![2], 50).await.unwrap();
+        buf.enqueue(vec![3], 50).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(gate.calls(), 1);
+        gate.release.add_permits(1);
+        wait_calls(&gate.calls, 2).await;
+        assert_eq!(gate.batches().await, vec![vec![1], vec![2, 3]]);
+        gate.release.add_permits(1);
+    }
+
+    #[tokio::test]
+    async fn explicit_flush_with_no_new_rows_waits_for_inflight_uploads() {
+        let gate = FlushGate::open();
+        let buf = gate.buf(60, 1000, 400, 2);
+        buf.enqueue(vec![1], 400).await.unwrap();
+        wait_calls(&gate.calls, 1).await;
+        buf.enqueue(vec![2], 1000).await.unwrap();
+        wait_calls(&gate.calls, 2).await;
+        let flush = {
+            let buf = buf.clone();
+            tokio::spawn(async move { buf.force_flush().await })
+        };
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!flush.is_finished());
+        gate.release.add_permits(2);
+        flush.await.unwrap().unwrap();
+        assert_eq!(gate.batches().await, vec![vec![1], vec![2]]);
+    }
+
+    #[tokio::test]
+    async fn explicit_flush_cuts_a_partial_batch_and_waits_for_the_upload() {
+        let gate = FlushGate::open();
+        let buf = gate.buf(60, 1000, 400, 2);
+        buf.enqueue(vec![1], 400).await.unwrap();
+        wait_calls(&gate.calls, 1).await;
+        buf.enqueue(vec![2], 50).await.unwrap();
+        let flush = {
+            let buf = buf.clone();
+            tokio::spawn(async move { buf.force_flush().await })
+        };
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(gate.calls(), 2, "explicit flush cuts the partial batch now");
+        assert!(!flush.is_finished());
+        gate.release.add_permits(2);
+        flush.await.unwrap().unwrap();
+        assert_eq!(gate.batches().await, vec![vec![1], vec![2]]);
+    }
+
+    #[tokio::test]
+    async fn second_explicit_flush_does_not_repeat_a_reported_upload_error() {
+        let calls = StdArc::new(AtomicUsize::new(0));
+        let write: WriteFn<u32> = {
+            let calls = calls.clone();
+            Arc::new(move |_| {
+                let calls = calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err(anyhow!("upload failed"))
+                })
+            })
+        };
+        let buf = CoalesceBuf::with_limits_processor_and_concurrency(60, 1000, 100, write, None, 2);
+        buf.enqueue(vec![1], 100).await.unwrap();
+        wait_calls(&calls, 1).await;
+        assert!(buf.force_flush().await.is_err());
+        buf.force_flush()
+            .await
+            .expect("the failed upload was already reported");
+    }
+
+    #[tokio::test]
+    async fn drop_discards_rows_still_buffered_behind_an_inflight_upload() {
+        let gate = FlushGate::open();
+        let buf = gate.buf(60, 1000, 400, 2);
+        buf.enqueue(vec![1], 400).await.unwrap();
+        wait_calls(&gate.calls, 1).await;
+        buf.enqueue(vec![2], 100).await.unwrap();
+        drop(buf);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(gate.calls(), 1);
+        assert_eq!(gate.batches().await, vec![vec![1]]);
+        gate.release.add_permits(1);
+    }
+
+    #[tokio::test]
+    async fn held_rows_do_not_open_an_overlapping_flush() {
+        let gate = FlushGate::open();
+        let buf = CoalesceBuf::with_limits_processor_and_concurrency(
+            60,
+            1000,
+            400,
+            gate.writer(),
+            Some(Box::new(HoldExceptFirst {
+                held: Vec::new(),
+                bytes: 0,
+            })),
+            2,
+        );
+        buf.enqueue(vec![1], 400).await.unwrap();
+        wait_calls(&gate.calls, 1).await;
+        buf.enqueue(vec![2], 800).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(gate.calls(), 1);
+        let flush = {
+            let buf = buf.clone();
+            tokio::spawn(async move { buf.force_flush().await })
+        };
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!flush.is_finished());
+        gate.release.add_permits(2);
+        flush.await.unwrap().unwrap();
+        assert_eq!(gate.batches().await, vec![vec![1], vec![2]]);
+    }
+
+    #[tokio::test]
+    async fn flush_ready_leaves_held_rows_and_waits_for_the_inflight_upload() {
+        let gate = FlushGate::open();
+        let buf = CoalesceBuf::with_limits_processor_and_concurrency(
+            60,
+            1000,
+            400,
+            gate.writer(),
+            Some(Box::new(HoldExceptFirst {
+                held: Vec::new(),
+                bytes: 0,
+            })),
+            2,
+        );
+        buf.enqueue(vec![1], 400).await.unwrap();
+        wait_calls(&gate.calls, 1).await;
+        buf.enqueue(vec![2], 800).await.unwrap();
+        let ready = {
+            let buf = buf.clone();
+            tokio::spawn(async move { buf.flush_ready().await })
+        };
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(gate.calls(), 1);
+        assert!(!ready.is_finished());
+        gate.release.add_permits(1);
+        ready.await.unwrap().unwrap();
+        assert_eq!(gate.batches().await, vec![vec![1]]);
+        assert_eq!(buf.pending_bytes.load(Ordering::Acquire), 800);
+        buf.force_flush().await.unwrap();
+        assert_eq!(gate.batches().await, vec![vec![1], vec![2]]);
+        gate.release.add_permits(1);
+    }
+
+    #[tokio::test]
+    async fn remainder_after_a_full_overlap_waits_until_explicit_flush() {
+        let gate = FlushGate::open();
+        let buf = gate.buf(60, 1000, 400, 2);
+        buf.enqueue(vec![1], 400).await.unwrap();
+        wait_calls(&gate.calls, 1).await;
+        buf.enqueue(vec![2], 1000).await.unwrap();
+        wait_calls(&gate.calls, 2).await;
+        gate.release.add_permits(1);
+        buf.enqueue(vec![3], 100).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(gate.calls(), 2);
+        gate.release.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            gate.calls(),
+            2,
+            "a short remainder must not open another file"
+        );
+        buf.force_flush().await.unwrap();
+        assert_eq!(gate.batches().await, vec![vec![1], vec![2], vec![3]]);
+        gate.release.add_permits(1);
+    }
+
+    #[tokio::test]
+    async fn flush_ready_cuts_below_eager_without_waiting_for_the_interval() {
+        let gate = FlushGate::open();
+        let buf = gate.buf(60, 1000, 400, 2);
+        buf.enqueue(vec![1], 100).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(gate.calls(), 0);
+        let ready = {
+            let buf = buf.clone();
+            tokio::spawn(async move { buf.flush_ready().await })
+        };
+        wait_calls(&gate.calls, 1).await;
+        gate.release.add_permits(1);
+        ready.await.unwrap().unwrap();
+        assert_eq!(gate.batches().await, vec![vec![1]]);
+    }
+
+    #[tokio::test]
+    async fn explicit_flush_reports_the_first_of_two_failed_uploads_once() {
+        let calls = StdArc::new(AtomicUsize::new(0));
+        let release = StdArc::new(Semaphore::new(0));
+        let write: WriteFn<u32> = {
+            let calls = calls.clone();
+            let release = release.clone();
+            Arc::new(move |_| {
+                let calls = calls.clone();
+                let release = release.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let _permit = release.acquire().await.unwrap();
+                    Err(anyhow!("upload failed"))
+                })
+            })
+        };
+        let buf = CoalesceBuf::with_limits_processor_and_concurrency(60, 1000, 400, write, None, 2);
+        buf.enqueue(vec![1], 400).await.unwrap();
+        wait_calls(&calls, 1).await;
+        buf.enqueue(vec![2], 1000).await.unwrap();
+        wait_calls(&calls, 2).await;
+        let flush = {
+            let buf = buf.clone();
+            tokio::spawn(async move { buf.force_flush().await })
+        };
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!flush.is_finished());
+        release.add_permits(2);
+        assert!(flush.await.unwrap().is_err());
+        buf.force_flush()
+            .await
+            .expect("both failed uploads were already reported");
+    }
+
+    struct HoldUntil {
+        held: Vec<WeightedItem<u32>>,
+        bytes: usize,
+        expire_at: Option<Instant>,
+        expire_after: Duration,
+    }
+
+    impl BatchProcessor<u32> for HoldUntil {
+        fn ingest(
+            &mut self,
+            now: Instant,
+            items: Vec<WeightedItem<u32>>,
+            ready: &mut Vec<WeightedItem<u32>>,
+        ) {
+            for item in items {
+                if item.item == 1 {
+                    ready.push(item);
+                } else {
+                    self.bytes = self.bytes.saturating_add(item.bytes);
+                    self.held.push(item);
+                    if self.expire_at.is_none() {
+                        self.expire_at = Some(now + self.expire_after);
+                    }
+                }
+            }
+        }
+
+        fn drain_expired(&mut self, now: Instant, ready: &mut Vec<WeightedItem<u32>>) {
+            if self.expire_at.is_some_and(|at| now >= at) {
+                self.bytes = 0;
+                self.expire_at = None;
+                ready.append(&mut self.held);
+            }
+        }
+
+        fn drain_all(&mut self, ready: &mut Vec<WeightedItem<u32>>) {
+            self.bytes = 0;
+            self.expire_at = None;
+            ready.append(&mut self.held);
+        }
+
+        fn next_expiry(&mut self) -> Option<Instant> {
+            self.expire_at
+        }
+
+        fn held_bytes(&self) -> usize {
+            self.bytes
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_hold_during_an_upload_flushes_when_that_upload_returns() {
+        let gate = FlushGate::open();
+        let buf = CoalesceBuf::with_limits_processor_and_concurrency(
+            60,
+            1000,
+            400,
+            gate.writer(),
+            Some(Box::new(HoldUntil {
+                held: Vec::new(),
+                bytes: 0,
+                expire_at: None,
+                expire_after: Duration::from_millis(30),
+            })),
+            2,
+        );
+        buf.enqueue(vec![1], 400).await.unwrap();
+        wait_calls(&gate.calls, 1).await;
+        buf.enqueue(vec![2], 100).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            gate.calls(),
+            1,
+            "an expired hold below the soft max must not open a second file"
+        );
+        gate.release.add_permits(1);
+        wait_calls(&gate.calls, 2).await;
+        assert_eq!(gate.batches().await, vec![vec![1], vec![2]]);
+        gate.release.add_permits(1);
+    }
+
+    #[tokio::test]
+    async fn rows_after_an_expired_hold_flush_wait_for_a_new_window() {
+        let gate = FlushGate::open();
+        let buf = hold_until(&gate, 60, 1000, 400);
+        buf.enqueue(vec![1], 400).await.unwrap();
+        wait_calls(&gate.calls, 1).await;
+        buf.enqueue(vec![2], 100).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        gate.release.add_permits(1);
+        wait_calls(&gate.calls, 2).await;
+        buf.enqueue(vec![1], 100).await.unwrap();
+        gate.release.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            gate.calls(),
+            2,
+            "the next short batch must not flush with the expired hold"
+        );
+        gate.release.add_permits(1);
+        buf.force_flush().await.unwrap();
+        assert_eq!(gate.batches().await, vec![vec![1], vec![2], vec![1]]);
+    }
+
+    #[tokio::test]
+    async fn expired_hold_at_soft_max_overlaps_the_upload() {
+        let gate = FlushGate::open();
+        let buf = hold_until(&gate, 60, 1000, 400);
+        buf.enqueue(vec![1], 400).await.unwrap();
+        wait_calls(&gate.calls, 1).await;
+        buf.enqueue(vec![2], 1000).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        wait_calls(&gate.calls, 2).await;
+        assert_eq!(gate.max_inflight.load(Ordering::SeqCst), 2);
+        assert_eq!(gate.batches().await, vec![vec![1], vec![2]]);
+        gate.release.add_permits(2);
+    }
+
+    #[tokio::test]
+    async fn explicit_flush_reports_an_upload_error_reaped_before_an_expired_hold() {
+        let calls = StdArc::new(AtomicUsize::new(0));
+        let release = StdArc::new(Semaphore::new(0));
+        let write: WriteFn<u32> = {
+            let calls = calls.clone();
+            let release = release.clone();
+            Arc::new(move |_| {
+                let calls = calls.clone();
+                let release = release.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    release.acquire().await.unwrap().forget();
+                    Err(anyhow!("upload failed"))
+                })
+            })
+        };
+        let buf = CoalesceBuf::with_limits_processor_and_concurrency(
+            60,
+            1000,
+            400,
+            write,
+            Some(Box::new(HoldUntil {
+                held: Vec::new(),
+                bytes: 0,
+                expire_at: None,
+                expire_after: Duration::from_millis(30),
+            })),
+            2,
+        );
+        buf.enqueue(vec![1], 400).await.unwrap();
+        wait_calls(&calls, 1).await;
+        buf.enqueue(vec![2], 100).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        release.add_permits(1);
+        wait_calls(&calls, 2).await;
+        let flush = {
+            let buf = buf.clone();
+            tokio::spawn(async move { buf.force_flush().await })
+        };
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!flush.is_finished());
+        release.add_permits(1);
+        assert!(flush.await.unwrap().is_err());
+        buf.force_flush()
+            .await
+            .expect("the failed upload was already reported");
+    }
+
+    #[tokio::test]
+    async fn held_bytes_count_toward_eager_and_only_ready_rows_flush() {
+        let gate = FlushGate::open();
+        let buf = CoalesceBuf::with_limits_processor_and_concurrency(
+            60,
+            1000,
+            400,
+            gate.writer(),
+            Some(Box::new(HoldExceptFirst {
+                held: Vec::new(),
+                bytes: 0,
+            })),
+            2,
+        );
+        buf.enqueue(vec![2], 300).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(gate.calls(), 0);
+        buf.enqueue(vec![1], 150).await.unwrap();
+        wait_calls(&gate.calls, 1).await;
+        assert_eq!(gate.batches().await, vec![vec![1]]);
+        assert_eq!(buf.pending_bytes.load(Ordering::Acquire), 300);
+        gate.release.add_permits(1);
+    }
+
+    fn hold_until(
+        gate: &FlushGate,
+        interval: u64,
+        max_pending: usize,
+        eager: usize,
+    ) -> Arc<CoalesceBuf<u32>> {
+        CoalesceBuf::with_limits_processor_and_concurrency(
+            interval,
+            max_pending,
+            eager,
+            gate.writer(),
+            Some(Box::new(HoldUntil {
+                held: Vec::new(),
+                bytes: 0,
+                expire_at: None,
+                expire_after: Duration::from_millis(30),
+            })),
+            2,
+        )
     }
 }
