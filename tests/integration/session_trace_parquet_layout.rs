@@ -333,3 +333,138 @@ async fn unassigned_and_assigned_sessions_preserve_parquet_row_group_locality_an
         "expected 1 live file read in session plan:\n{session_plan}"
     );
 }
+
+#[tokio::test]
+async fn flushed_parquet_splits_row_groups_and_sorts_by_session_timestamp_trace() {
+    let temp = TempDir::new().expect("tempdir");
+    let mut config = crate::util::config::file_backed_test_config(&temp);
+    config.ingest.flush_interval_seconds = 0;
+    config.ducklake.data_inlining_row_limit = Some(0);
+    let data_path = config.ducklake.data_path.clone();
+
+    let pipeline = IngestEngine::bound_default(&config)
+        .await
+        .expect("pipeline");
+
+    // Ingest ~24 MiB in reverse session and timestamp order so the test fails if
+    // direct Parquet encoding skips sorting or collapses into one row group.
+    let mut spans = Vec::with_capacity(6000);
+    for i in 0..3600usize {
+        let hour = match i % 3 {
+            0 => 15,
+            1 => 12,
+            _ => 9,
+        };
+        let minute = 59 - ((i / 3) % 60) as u32;
+        spans.push(make_span("", hour, minute, i, 4096));
+    }
+    for i in 0..2400usize {
+        let sid = format!("ses-{:03}", 20 - (i % 20));
+        let hour = 13 - ((i % 4) as u32);
+        let minute = 59 - ((i / 4) % 60) as u32;
+        spans.push(make_span(&sid, hour, minute, 20_000 + i, 4096));
+    }
+
+    pipeline.add_spans(spans, 0).await.expect("ingest spans");
+    pipeline
+        .force_flush_spans()
+        .await
+        .expect("force flush spans");
+
+    let mut parquet_files = Vec::new();
+    walk_parquet_files(Path::new(&data_path), &mut parquet_files);
+    assert!(
+        !parquet_files.is_empty(),
+        "expected flushed Parquet files before compaction"
+    );
+
+    let conn = duckdb::Connection::open_in_memory().expect("in-memory duckdb");
+    conn.execute_batch("PRAGMA threads=1;")
+        .expect("set single thread for physical scan order");
+
+    let mut total_rows = 0i64;
+    let mut max_groups = 0usize;
+    let mut checked_unassigned_ts_split = false;
+
+    for flushed_parquet in &parquet_files {
+        let groups = read_row_group_stats(&conn, flushed_parquet);
+        assert!(
+            !groups.is_empty(),
+            "expected at least 1 row group in {flushed_parquet}"
+        );
+        let file_rows: i64 = groups.iter().map(|g| g.num_rows).sum();
+        let file_uncompressed: i64 = groups.iter().map(|g| g.uncompressed_bytes).sum();
+        total_rows += file_rows;
+        max_groups = max_groups.max(groups.len());
+
+        if file_uncompressed > 14 * 1024 * 1024 {
+            assert!(
+                groups.len() >= 2,
+                "flushed Parquet file ({file_uncompressed} uncompressed bytes) must split into >= 2 row groups (~7 MiB each), got {}: {groups:?}",
+                groups.len()
+            );
+        }
+
+        for pair in groups.windows(2) {
+            assert!(
+                pair[0].session_max <= pair[1].session_min,
+                "flushed row-group session_id zone maps must be non-decreasing in {flushed_parquet}: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        let pure_unassigned: Vec<&RowGroupStats> = groups
+            .iter()
+            .filter(|g| g.session_min.is_empty() && g.session_max.is_empty())
+            .collect();
+        if pure_unassigned.len() >= 2 {
+            checked_unassigned_ts_split = true;
+            for pair in pure_unassigned.windows(2) {
+                assert!(
+                    pair[0].ts_max <= pair[1].ts_min,
+                    "unassigned row groups must sort by timestamp before trace_id in {flushed_parquet}: {:?} vs {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+        }
+
+        let mut stmt = conn
+            .prepare("SELECT session_id, epoch_ns(timestamp), trace_id FROM read_parquet(?)")
+            .expect("prepare physical row scan");
+        let rows = stmt
+            .query_map([flushed_parquet], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .expect("query physical rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect physical rows");
+        assert_eq!(rows.len() as i64, file_rows);
+        for (idx, pair) in rows.windows(2).enumerate() {
+            assert!(
+                pair[0] <= pair[1],
+                "physical row order must be sorted by (session_id, timestamp, trace_id) in {flushed_parquet} at row {idx}: {:?} > {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    assert_eq!(
+        total_rows, 6000,
+        "all 6000 spans must be present across flushed Parquet files"
+    );
+    assert!(
+        max_groups >= 2,
+        "at least one flushed Parquet file must exercise multi-row-group splitting (max_groups={max_groups})"
+    );
+    assert!(
+        checked_unassigned_ts_split,
+        "expected at least one flushed Parquet file with >= 2 unassigned row groups"
+    );
+}
