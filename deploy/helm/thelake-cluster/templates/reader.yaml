@@ -68,7 +68,7 @@ spec:
                 extension_path: "./dist/ducklake.duckdb_extension"
                 workspace_scope_mode: "{{ .Values.ducklake.workspaceScopeMode }}"
                 data_inlining_row_limit: {{ .Values.ducklake.dataInliningRowLimit }}
-                writer_pool_size: 2
+                writer_pool_size: 1
               EOF
               exec /app/thelake
           ports:
