@@ -39,6 +39,9 @@ OUT_DIR="${OUT_DIR:-${SCRIPT_DIR}/results}"
 mkdir -p "${OUT_DIR}"
 BENCH_OUT="${OUT_DIR}/cluster-${SIZE}-${RUN_ID}.json"
 METRICS_OUT="${OUT_DIR}/cluster-${SIZE}-${RUN_ID}-k8s-pg.txt"
+TOP_OUT="${OUT_DIR}/cluster-${SIZE}-${RUN_ID}-top.log"
+WRITER_LOG="${OUT_DIR}/cluster-${SIZE}-${RUN_ID}-writer.log"
+READER_LOG="${OUT_DIR}/cluster-${SIZE}-${RUN_ID}-reader.log"
 
 cleanup() {
   local rc=$?
@@ -173,6 +176,7 @@ EOF
 
 echo "[bench] waiting for in-cluster job/thelake-bench-driver (sessions=${SESSIONS}, batch=${BATCH_SESSIONS}, days=${DAYS}, concurrency=${CONCURRENCY})..."
 DEADLINE=$(( $(date +%s) + 1200 ))
+SAMPLE_TICK=0
 while true; do
   COMPLETE=$(kubectl -n "${NS}" get job thelake-bench-driver -o jsonpath='{.status.conditions[?(@.type=="Complete")].status}' 2>/dev/null || true)
   FAILED=$(kubectl -n "${NS}" get job thelake-bench-driver -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null || true)
@@ -184,6 +188,11 @@ while true; do
     kubectl -n "${NS}" logs job/thelake-bench-driver --tail=100 >&2 || true
     exit 1
   fi
+  if [[ $((SAMPLE_TICK % 2)) -eq 0 ]]; then
+    TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    kubectl top pods -n "${NS}" --no-headers 2>/dev/null | sed "s/^/${TS} /" >> "${TOP_OUT}" || true
+  fi
+  SAMPLE_TICK=$((SAMPLE_TICK + 1))
   if [[ $(date +%s) -ge ${DEADLINE} ]]; then
     echo "ERROR: timed out waiting for job/thelake-bench-driver" >&2
     exit 1
@@ -191,6 +200,8 @@ while true; do
   sleep 5
 done
 kubectl -n "${NS}" logs job/thelake-bench-driver > "${BENCH_OUT}"
+kubectl -n "${NS}" logs -l app=thelake-writer --prefix=true --tail=-1 > "${WRITER_LOG}" 2>&1 || true
+kubectl -n "${NS}" logs -l app=thelake-reader --prefix=true --tail=-1 > "${READER_LOG}" 2>&1 || true
 cat "${BENCH_OUT}"
 
 echo "[metrics] collecting GCS size, pod resource usage, and PostgreSQL stats..."
