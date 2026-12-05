@@ -1211,9 +1211,8 @@ mod tests {
             agent_vals_sql.as_str()
         );
 
-        let status_message_vals =
-            tag_values_sql("statusMessage", Some(START_NS), Some(END_NS), 50)
-                .expect("status message values");
+        let status_message_vals = tag_values_sql("statusMessage", Some(START_NS), Some(END_NS), 50)
+            .expect("status message values");
         let status_message_vals = status_message_vals.as_str();
         assert!(
             status_message_vals.contains("status_message"),
