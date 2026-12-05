@@ -51,6 +51,7 @@ OPERATIONAL_PG_TABLES = (
     "session_summary",
     "session_summary_dirty",
     "tag_index",
+    "tag_value_index",
     "maintenance_scope_config",
 )
 _PG_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")

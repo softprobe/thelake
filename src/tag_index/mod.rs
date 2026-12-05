@@ -1,4 +1,8 @@
-//! Post-commit Postgres tag index (`tag_index`) for fast `/api/search/tags`.
+//! Post-commit Postgres tag index for fast Tempo tag discovery.
+//!
+//! Tag names and tag values are folded in memory from each committed span batch.
+//! Postgres receives only the throttled, cardinality-capped distinct pairs.
+//! Trailing `/api/search/tag/{tag}/values` reads that index and does not scan DuckLake.
 
 use crate::compat::projection::tempo::project_tempo_link_attributes;
 use crate::ingest::{CommitWrite, SpanCommitHook};
@@ -18,12 +22,20 @@ const TAG_INDEX_UPSERT_SQL: &str = include_str!("../sql/tag_index/upsert.sql");
 const TAG_INDEX_LIST_SQL: &str = include_str!("../sql/tag_index/list.sql");
 const TAG_INDEX_LIST_SINCE_SQL: &str = include_str!("../sql/tag_index/list_since.sql");
 const TAG_INDEX_SOURCE_MASK_SQL: &str = include_str!("../sql/tag_index/source_mask.sql");
+const TAG_VALUE_UPSERT_SQL: &str = include_str!("../sql/tag_index/value_upsert.sql");
+const TAG_VALUE_LIST_SQL: &str = include_str!("../sql/tag_index/value_list.sql");
 
 pub const TAG_FLUSH_WINDOW: Duration = Duration::from_secs(60);
 pub const TAG_FLUSH_WINDOW_NS: i64 = 60_000_000_000;
 pub const TAG_SOURCE_SPAN_OR_RESOURCE: i16 = 1;
 pub const TAG_SOURCE_EVENT_OR_LINK: i16 = 2;
 const MAX_CACHED_TAGS: usize = 16_384;
+/// Distinct values remembered per tag. High-cardinality attributes stop here.
+const MAX_VALUES_PER_TAG: usize = 64;
+/// Cap on non-promoted `(tag, value)` pairs kept per process.
+const MAX_OTHER_TAG_VALUES: usize = 4_096;
+/// Skip attribute bodies and other oversized values before they reach Postgres.
+const MAX_TAG_VALUE_BYTES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagEntry {
@@ -157,6 +169,259 @@ pub fn fold_tag_entries(batches: &[Vec<Span>]) -> Vec<TagEntry> {
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagValueEntry {
+    pub tag: String,
+    pub value: String,
+    pub last_seen_ns: i64,
+    pub source_mask: i16,
+}
+
+fn acceptable_tag_value(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= MAX_TAG_VALUE_BYTES
+}
+
+fn tag_value_always_tracked(tag: &str) -> bool {
+    matches!(
+        tag,
+        "agent.name"
+            | "sp.agent.name"
+            | "gen_ai.agent.name"
+            | "service.name"
+            | "http.request.method"
+            | "http.response.status_code"
+            | "name"
+            | "kind"
+            | "status"
+    )
+}
+
+fn record_value(
+    map: &mut HashMap<(String, String), (i64, i16)>,
+    tag: &str,
+    value: &str,
+    ts_ns: i64,
+    source_mask: i16,
+) {
+    if tag.is_empty() || !acceptable_tag_value(value) {
+        return;
+    }
+    map.entry((tag.to_owned(), value.to_owned()))
+        .and_modify(|(max_ts, mask)| {
+            if ts_ns > *max_ts {
+                *max_ts = ts_ns;
+            }
+            *mask |= source_mask;
+        })
+        .or_insert((ts_ns, source_mask));
+}
+
+/// Fold distinct `(tag, value)` pairs from committed batches.
+///
+/// Each attribute is stored under its own key. The canonical `agent_name`
+/// column is also recorded as `agent.name`, matching tag-name discovery.
+pub fn fold_tag_values(batches: &[Vec<Span>]) -> Vec<TagValueEntry> {
+    let mut map: HashMap<(String, String), (i64, i16)> = HashMap::new();
+    for span in batches.iter().flatten() {
+        let ts_ns = crate::models::event_time::to_ns(span.timestamp);
+        for (key, value) in &span.attributes {
+            if key != INSTRUMENTATION_SCOPE_ATTRIBUTE && key != LINKS_ATTRIBUTE {
+                record_value(&mut map, key, value, ts_ns, TAG_SOURCE_SPAN_OR_RESOURCE);
+            }
+        }
+        for (key, value) in &span.resource_attributes {
+            record_value(&mut map, key, value, ts_ns, TAG_SOURCE_SPAN_OR_RESOURCE);
+        }
+        if let Some(agent) = span.agent_name.as_deref() {
+            record_value(
+                &mut map,
+                "agent.name",
+                agent,
+                ts_ns,
+                TAG_SOURCE_SPAN_OR_RESOURCE,
+            );
+        }
+        if !span.resource_attributes.contains_key("service.name") && !span.app_id.is_empty() {
+            record_value(
+                &mut map,
+                "service.name",
+                &span.app_id,
+                ts_ns,
+                TAG_SOURCE_SPAN_OR_RESOURCE,
+            );
+        }
+        if let Some(method) = span
+            .http_request_method
+            .as_deref()
+            .filter(|_| !span.attributes.contains_key("http.request.method"))
+        {
+            record_value(
+                &mut map,
+                "http.request.method",
+                method,
+                ts_ns,
+                TAG_SOURCE_SPAN_OR_RESOURCE,
+            );
+        }
+        if let Some(code) = span
+            .http_response_status_code
+            .filter(|_| !span.attributes.contains_key("http.response.status_code"))
+        {
+            record_value(
+                &mut map,
+                "http.response.status_code",
+                &code.to_string(),
+                ts_ns,
+                TAG_SOURCE_SPAN_OR_RESOURCE,
+            );
+        }
+        if let Some(kind) = span
+            .span_kind
+            .as_deref()
+            .and_then(crate::models::canonical_tempo_kind_value)
+        {
+            record_value(&mut map, "kind", &kind, ts_ns, TAG_SOURCE_SPAN_OR_RESOURCE);
+        }
+        if let Some(status) = span
+            .status_code
+            .as_deref()
+            .and_then(crate::models::canonical_tempo_status_value)
+        {
+            record_value(
+                &mut map,
+                "status",
+                &status,
+                ts_ns,
+                TAG_SOURCE_SPAN_OR_RESOURCE,
+            );
+        }
+        if let Some(message) = span.status_message.as_deref() {
+            record_value(
+                &mut map,
+                "statusMessage",
+                message,
+                ts_ns,
+                TAG_SOURCE_SPAN_OR_RESOURCE,
+            );
+        }
+        if !span.message_type.is_empty() {
+            record_value(
+                &mut map,
+                "name",
+                &span.message_type,
+                ts_ns,
+                TAG_SOURCE_SPAN_OR_RESOURCE,
+            );
+        }
+        for event in &span.events {
+            for (key, value) in &event.attributes {
+                record_value(&mut map, key, value, ts_ns, TAG_SOURCE_EVENT_OR_LINK);
+            }
+        }
+        if let Some(raw_links) = span.attributes.get(LINKS_ATTRIBUTE) {
+            if let Ok(Value::Array(links)) = serde_json::from_str::<Value>(raw_links) {
+                for (key, value) in project_tempo_link_attributes(&links) {
+                    record_value(&mut map, &key, &value, ts_ns, TAG_SOURCE_EVENT_OR_LINK);
+                }
+            }
+        }
+    }
+    let mut out: Vec<TagValueEntry> = map
+        .into_iter()
+        .map(
+            |((tag, value), (last_seen_ns, source_mask))| TagValueEntry {
+                tag,
+                value,
+                last_seen_ns,
+                source_mask,
+            },
+        )
+        .collect();
+    out.sort_by(|a, b| a.tag.cmp(&b.tag).then_with(|| a.value.cmp(&b.value)));
+    out
+}
+
+#[derive(Debug)]
+struct SeenValue {
+    written_ns: i64,
+    source_mask: i16,
+}
+
+/// In-memory admission and flush gate for tag values.
+///
+/// New pairs flush immediately. A repeat flushes only when its event time has
+/// moved by the throttle window or its source mask gains a bit. Promoted tags
+/// (`agent.name`, `service.name`, and the other autocomplete intrinsics) are
+/// not counted against the workspace-wide cap.
+#[derive(Debug)]
+pub struct TagValueGate {
+    window: Duration,
+    max_per_tag: usize,
+    max_other_rows: usize,
+    tags: Mutex<HashMap<String, HashMap<String, SeenValue>>>,
+    other_rows: Mutex<usize>,
+}
+
+impl Default for TagValueGate {
+    fn default() -> Self {
+        Self::with_limits(TAG_FLUSH_WINDOW, MAX_VALUES_PER_TAG, MAX_OTHER_TAG_VALUES)
+    }
+}
+
+impl TagValueGate {
+    pub fn with_limits(window: Duration, max_per_tag: usize, max_other_rows: usize) -> Self {
+        Self {
+            window,
+            max_per_tag: max_per_tag.max(1),
+            max_other_rows,
+            tags: Mutex::new(HashMap::new()),
+            other_rows: Mutex::new(0),
+        }
+    }
+
+    pub fn due(&self, entries: Vec<TagValueEntry>) -> Vec<TagValueEntry> {
+        let window_ns = i64::try_from(self.window.as_nanos()).unwrap_or(i64::MAX);
+        let mut tags = self.tags.lock().expect("tag value gate lock");
+        let mut other_rows = self.other_rows.lock().expect("tag value row lock");
+        let mut due = Vec::new();
+        for entry in entries {
+            if let Some(seen) = tags
+                .get_mut(&entry.tag)
+                .and_then(|values| values.get_mut(&entry.value))
+            {
+                let new_source_bit = (entry.source_mask & !seen.source_mask) != 0;
+                let jumped = entry.last_seen_ns > seen.written_ns.saturating_add(window_ns);
+                seen.source_mask |= entry.source_mask;
+                if new_source_bit || jumped {
+                    seen.written_ns = seen.written_ns.max(entry.last_seen_ns);
+                    let mut flushed = entry;
+                    flushed.source_mask = seen.source_mask;
+                    flushed.last_seen_ns = seen.written_ns;
+                    due.push(flushed);
+                }
+                continue;
+            }
+            let promoted = tag_value_always_tracked(&entry.tag);
+            let held = tags.get(&entry.tag).map(|values| values.len()).unwrap_or(0);
+            if held >= self.max_per_tag || (!promoted && *other_rows >= self.max_other_rows) {
+                continue;
+            }
+            if !promoted {
+                *other_rows += 1;
+            }
+            tags.entry(entry.tag.clone()).or_default().insert(
+                entry.value.clone(),
+                SeenValue {
+                    written_ns: entry.last_seen_ns,
+                    source_mask: entry.source_mask,
+                },
+            );
+            due.push(entry);
+        }
+        due
+    }
+}
+
 pub async fn ensure_tag_index_table(
     client: &tokio_postgres::Client,
     tenant_schema: &str,
@@ -281,6 +546,40 @@ impl TagIndexReader {
             .context("query tag_index source_mask")?;
         Ok(row.map(|r| r.get::<_, i16>(0)))
     }
+
+    pub async fn list_values(
+        &self,
+        tag: &str,
+        min_last_seen_ns: i64,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        if limit == 0 || tag.is_empty() {
+            return Ok(Vec::new());
+        }
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| anyhow!("tag_value_index pool get: {e}"))?;
+        let sql =
+            TAG_VALUE_LIST_SQL.replace("{{schema_quoted}}", &quote_pg_ident(&self.metadata_schema));
+        let statement = client
+            .prepare_cached(&sql)
+            .await
+            .context("prepare tag_value_index list")?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = client
+            .query(
+                &statement,
+                &[&self.workspace_id, &tag, &min_last_seen_ns, &limit_i64],
+            )
+            .await
+            .context("query tag_value_index list")?;
+        Ok(rows
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect())
+    }
 }
 
 #[derive(Clone)]
@@ -289,6 +588,7 @@ pub struct TagIndexWriter {
     metadata_schema: String,
     workspace_id: String,
     throttle: Arc<TagFlushThrottle>,
+    value_gate: Arc<TagValueGate>,
 }
 
 impl TagIndexWriter {
@@ -316,6 +616,7 @@ impl TagIndexWriter {
             metadata_schema: metadata_schema.into(),
             workspace_id: workspace_id.into(),
             throttle,
+            value_gate: Arc::new(TagValueGate::default()),
         }
     }
 
@@ -358,21 +659,69 @@ impl TagIndexWriter {
             .context("tag_index UPSERT")?;
         Ok(())
     }
+
+    pub async fn upsert_values(&self, entries: &[TagValueEntry]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| anyhow!("tag_value_index pool get: {e}"))?;
+        let sql = TAG_VALUE_UPSERT_SQL
+            .replace("{{schema_quoted}}", &quote_pg_ident(&self.metadata_schema));
+        let tags: Vec<String> = entries.iter().map(|e| e.tag.clone()).collect();
+        let values: Vec<String> = entries.iter().map(|e| e.value.clone()).collect();
+        let last_seen_ns: Vec<i64> = entries.iter().map(|e| e.last_seen_ns).collect();
+        let source_masks: Vec<i16> = entries.iter().map(|e| e.source_mask).collect();
+        let cap = i32::try_from(MAX_VALUES_PER_TAG).unwrap_or(i32::MAX);
+        let statement = client
+            .prepare_cached(&sql)
+            .await
+            .context("prepare tag_value_index UPSERT")?;
+        client
+            .execute(
+                &statement,
+                &[
+                    &self.workspace_id,
+                    &tags,
+                    &values,
+                    &last_seen_ns,
+                    &source_masks,
+                    &cap,
+                ],
+            )
+            .await
+            .context("tag_value_index UPSERT")?;
+        Ok(())
+    }
 }
 
 impl SpanCommitHook for TagIndexWriter {
     fn prepare(&self, batches: &[Vec<Span>]) -> Option<CommitWrite> {
-        let folded = fold_tag_entries(batches);
-        if folded.is_empty() {
-            return None;
-        }
-        let due = self.throttle.filter_due(folded, Instant::now());
-        if due.is_empty() {
+        let now = Instant::now();
+        let due_tags = self.throttle.filter_due(fold_tag_entries(batches), now);
+        let due_values = self.value_gate.due(fold_tag_values(batches));
+        if due_tags.is_empty() && due_values.is_empty() {
             return None;
         }
         let writer = self.clone();
         Some(Box::pin(async move {
-            writer.apply_entries(&due).await;
+            if !due_tags.is_empty() {
+                writer.apply_entries(&due_tags).await;
+            }
+            if !due_values.is_empty() {
+                if let Err(err) = writer.upsert_values(&due_values).await {
+                    warn!(
+                        tenant = %writer.workspace_id,
+                        schema = %writer.metadata_schema,
+                        values = due_values.len(),
+                        error = %err,
+                        "tag_value_index UPSERT failed (ingest still ok)"
+                    );
+                }
+            }
         }))
     }
 }
@@ -439,6 +788,104 @@ mod tests {
         assert!(!map.contains_key(""));
         assert!(!map.contains_key(INSTRUMENTATION_SCOPE_ATTRIBUTE));
         assert!(!map.contains_key(LINKS_ATTRIBUTE));
+    }
+
+    #[test]
+    fn fold_tag_values_keeps_distinct_pairs_and_skips_empty_or_oversized() {
+        let mut s1 = span_at("s1", 10);
+        s1.agent_name = Some("planner-agent".into());
+        s1.attributes.insert("http.method".into(), "GET".into());
+        s1.attributes.insert("http.method".into(), "GET".into());
+        s1.attributes.insert("blank".into(), "   ".into());
+        s1.attributes
+            .insert("huge".into(), "x".repeat(MAX_TAG_VALUE_BYTES + 1));
+        s1.attributes
+            .insert(LINKS_ATTRIBUTE.into(), "not-a-value".into());
+        s1.resource_attributes
+            .insert("service.name".into(), "checkout".into());
+        s1.http_request_method = Some("PUT".into());
+        let mut ev_attrs = HashMap::new();
+        ev_attrs.insert("exception.type".into(), "Timeout".into());
+        s1.events.push(SpanEvent {
+            name: "exception".into(),
+            timestamp: Utc.timestamp_opt(10, 0).unwrap(),
+            attributes: ev_attrs,
+        });
+
+        let mut s2 = span_at("s2", 25);
+        s2.app_id = String::new();
+        s2.message_type.clear();
+        s2.attributes.insert("http.method".into(), "POST".into());
+        s2.attributes
+            .insert("http.request.method".into(), "GET".into());
+
+        let values = fold_tag_values(&[vec![s1, s2]]);
+        let got = |tag: &str| -> Vec<&str> {
+            values
+                .iter()
+                .filter(|entry| entry.tag == tag)
+                .map(|entry| entry.value.as_str())
+                .collect()
+        };
+        assert_eq!(got("http.method"), vec!["GET", "POST"]);
+        assert_eq!(
+            values
+                .iter()
+                .find(|entry| entry.tag == "http.method" && entry.value == "POST")
+                .map(|entry| entry.last_seen_ns),
+            Some(25_000_000_000)
+        );
+        assert_eq!(got("agent.name"), vec!["planner-agent"]);
+        assert_eq!(got("service.name"), vec!["checkout"]);
+        assert!(got("http.request.method").contains(&"GET"));
+        assert!(got("exception.type").contains(&"Timeout"));
+        assert!(got("blank").is_empty());
+        assert!(got("huge").is_empty());
+        assert!(got(LINKS_ATTRIBUTE).is_empty());
+        assert!(got("name").contains(&"msg"));
+
+        let mut kind_span = span_at("kind", 30);
+        kind_span.span_kind = Some("SPAN_KIND_SERVER".into());
+        kind_span.status_code = Some("ERROR".into());
+        kind_span.status_message = Some("upstream failed".into());
+        let kind_values = fold_tag_values(&[vec![kind_span]]);
+        let kind_got = |tag: &str| -> Vec<&str> {
+            kind_values
+                .iter()
+                .filter(|entry| entry.tag == tag)
+                .map(|entry| entry.value.as_str())
+                .collect()
+        };
+        assert_eq!(kind_got("kind"), vec!["server"]);
+        assert_eq!(kind_got("status"), vec!["error"]);
+        assert_eq!(kind_got("statusMessage"), vec!["upstream failed"]);
+    }
+
+    #[test]
+    fn value_gate_throttles_repeats_caps_cardinality_and_keeps_promoted_tags() {
+        let gate = TagValueGate::with_limits(Duration::from_secs(60), 2, 2);
+        let entry = |tag: &str, value: &str, ts: i64| TagValueEntry {
+            tag: tag.into(),
+            value: value.into(),
+            last_seen_ns: ts,
+            source_mask: TAG_SOURCE_SPAN_OR_RESOURCE,
+        };
+        let first = gate.due(vec![entry("custom.tag", "a", 1_000)]);
+        assert_eq!(first.len(), 1);
+        assert!(gate
+            .due(vec![entry("custom.tag", "a", 1_000 + 30_000_000_000)])
+            .is_empty());
+        let jumped = gate.due(vec![entry("custom.tag", "a", 1_000 + 61_000_000_000)]);
+        assert_eq!(jumped.len(), 1);
+        assert_eq!(jumped[0].last_seen_ns, 1_000 + 61_000_000_000);
+
+        assert_eq!(gate.due(vec![entry("custom.tag", "b", 2_000)]).len(), 1);
+        assert!(gate.due(vec![entry("custom.tag", "c", 3_000)]).is_empty());
+        assert!(gate.due(vec![entry("other.tag", "z", 4_000)]).is_empty());
+        assert_eq!(
+            gate.due(vec![entry("agent.name", "planner", 5_000)]).len(),
+            1
+        );
     }
 
     #[test]
@@ -552,7 +999,7 @@ mod tests {
         writer.upsert_entries(&[]).await.unwrap();
         // Second prepare within 60s is throttled.
         let mut s2 = span_at("s2", 2);
-        s2.attributes.insert("k".into(), "v2".into());
+        s2.attributes.insert("k".into(), "v".into());
         assert!(writer.prepare(&[vec![s2]]).is_none());
     }
 
@@ -563,6 +1010,12 @@ mod tests {
         let reader = TagIndexReader::new(unreachable_pool(), "s", "ws");
         assert!(reader.list(0).await.unwrap().is_empty());
         assert_eq!(reader.list_since(0, 0).await.unwrap(), Some(Vec::new()));
+        assert!(reader
+            .list_values("agent.name", 0, 0)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(reader.list_values("", 0, 5).await.unwrap().is_empty());
         assert!(reader.list(5).await.is_err());
     }
 
@@ -811,5 +1264,47 @@ mod tests {
             reader.source_mask("s.tag").await.unwrap(),
             Some(TAG_SOURCE_SPAN_OR_RESOURCE | TAG_SOURCE_EVENT_OR_LINK)
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ducklake-postgres; make test-lease-pg / make test-e2e"]
+    async fn postgres_tag_value_index_caps_new_values_and_refreshes_existing() {
+        let schema = "thelake_tag_value_idx_test";
+        let pool = pg_pool(schema).await;
+        let client = pool.get().await.unwrap();
+        client
+            .execute(
+                &format!("TRUNCATE {}.tag_value_index", quote_pg_ident(schema)),
+                &[],
+            )
+            .await
+            .unwrap();
+        drop(client);
+        let writer = TagIndexWriter::new(pool.clone(), schema, "ws-values");
+        let reader = TagIndexReader::new(pool, schema, "ws-values");
+        let entries: Vec<TagValueEntry> = (0..=MAX_VALUES_PER_TAG)
+            .map(|i| TagValueEntry {
+                tag: "custom.tag".into(),
+                value: format!("v{i:02}"),
+                last_seen_ns: i64::try_from(i).unwrap_or(0),
+                source_mask: TAG_SOURCE_SPAN_OR_RESOURCE,
+            })
+            .collect();
+        writer.upsert_values(&entries).await.unwrap();
+        let listed = reader.list_values("custom.tag", 0, 1_000).await.unwrap();
+        assert_eq!(listed.len(), MAX_VALUES_PER_TAG);
+        assert!(!listed.iter().any(|value| value == "v64"));
+
+        writer
+            .upsert_values(&[TagValueEntry {
+                tag: "custom.tag".into(),
+                value: listed[0].clone(),
+                last_seen_ns: 10_000,
+                source_mask: TAG_SOURCE_EVENT_OR_LINK,
+            }])
+            .await
+            .unwrap();
+        let refreshed = reader.list_values("custom.tag", 10_000, 10).await.unwrap();
+        assert_eq!(refreshed, vec![listed[0].clone()]);
     }
 }

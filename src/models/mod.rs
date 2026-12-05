@@ -17,4 +17,4 @@ pub use event_time::{from_ns, partition_day_from_event_time, to_ns};
 pub use log::Log;
 pub use score::{Score, ScoreDataType, ScoreSource};
 pub use score_config::ScoreConfig;
-pub use span::{Span, SpanEvent};
+pub use span::{canonical_tempo_kind_value, canonical_tempo_status_value, Span, SpanEvent};

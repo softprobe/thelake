@@ -227,6 +227,31 @@ impl DuckLakeTraceBackend {
                 }
                 _ => false,
             }
+        } else if is_kind_field(field) {
+            let actual_kind = actual
+                .as_deref()
+                .and_then(crate::models::canonical_tempo_kind_value);
+            let expected_kind = crate::models::canonical_tempo_kind_value(expected.as_str());
+            match operation {
+                "eq" => actual_kind.is_some() && actual_kind == expected_kind,
+                "ne" => actual_kind.is_some() && actual_kind != expected_kind,
+                "regex" | "not_regex" => {
+                    let matched = actual_kind
+                        .as_deref()
+                        .and_then(|value| {
+                            regex::Regex::new(expected.as_str())
+                                .ok()
+                                .map(|re| re.is_match(value))
+                        })
+                        .unwrap_or(false);
+                    if operation == "regex" {
+                        matched
+                    } else {
+                        !matched
+                    }
+                }
+                _ => false,
+            }
         } else {
             match operation {
                 "eq" => actual.as_deref() == Some(expected.as_str()),
@@ -312,6 +337,24 @@ fn trailing_tag_index_min_last_seen_ns(bounds: TraceLookupBounds, now_ns: i64) -
     Some(bounds.start_ns.map_or(i64::MIN, |start| {
         start.saturating_sub(crate::tag_index::TAG_FLUSH_WINDOW_NS)
     }))
+}
+
+async fn try_read_tag_values(
+    tag_index: Option<&crate::tag_index::TagIndexReader>,
+    tag: &str,
+    bounds: TraceLookupBounds,
+    limit: usize,
+) -> Option<Vec<String>> {
+    let reader = tag_index?;
+    let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX);
+    let min_last_seen_ns = trailing_tag_index_min_last_seen_ns(bounds, now_ns)?;
+    match reader.list_values(tag, min_last_seen_ns, limit).await {
+        Ok(values) => Some(values),
+        Err(err) => {
+            tracing::warn!(error = %err, "tag_value_index read failed; falling back to DuckLake scan");
+            None
+        }
+    }
 }
 
 async fn try_read_tag_index(
@@ -525,6 +568,11 @@ impl TraceQueryBackend for DuckLakeTraceBackend {
                     "`start` must be <= `end`",
                 ));
             }
+        }
+        if let Some(values) =
+            try_read_tag_values(self.tag_index.as_ref(), tag, bounds, ctx.limits.max_series).await
+        {
+            return Ok(values);
         }
         let trusted = tag_values_sql(tag, bounds.start_ns, bounds.end_ns, ctx.limits.max_series)
             .map_err(|msg| CompatError::new(CompatErrorCode::BadRequest, msg))?;
@@ -1021,6 +1069,13 @@ fn span_or_session_attr(span: &TraceSpan, key: &str) -> Option<String> {
                 None
             }
         })
+}
+
+fn is_kind_field(field: &TraceField) -> bool {
+    matches!(
+        field,
+        TraceField::Intrinsic(key) if matches!(key.as_str(), "kind" | "span:kind" | "span.kind")
+    )
 }
 
 fn field_value(field: &TraceField, span: &TraceSpan) -> Option<String> {
@@ -1862,6 +1917,43 @@ mod tests {
         };
         let sql = trace_scan_sql(request.scan_params(), None).expect("default lookback");
         assert_sql_has_otlp_time_predicates(sql.as_str());
+    }
+
+    #[tokio::test]
+    async fn try_read_tag_values_uses_index_only_for_trailing_windows() {
+        assert!(
+            try_read_tag_values(None, "agent.name", TraceLookupBounds::default(), 10)
+                .await
+                .is_none()
+        );
+
+        let mut pg = tokio_postgres::Config::new();
+        pg.host("127.0.0.1");
+        pg.port(1);
+        pg.dbname("x");
+        pg.user("x");
+        let mgr = deadpool_postgres::Manager::from_config(
+            pg,
+            tokio_postgres::NoTls,
+            deadpool_postgres::ManagerConfig {
+                recycling_method: deadpool_postgres::RecyclingMethod::Fast,
+            },
+        );
+        let pool = deadpool_postgres::Pool::builder(mgr)
+            .max_size(1)
+            .build()
+            .unwrap();
+        let reader = crate::tag_index::TagIndexReader::new(pool, "s", "ws");
+        let historical = TraceLookupBounds {
+            start_ns: Some(1),
+            end_ns: Some(2),
+        };
+        assert!(
+            try_read_tag_values(Some(&reader), "agent.name", historical, 10)
+                .await
+                .is_none(),
+            "a closed historical window must keep the DuckLake scan"
+        );
     }
 
     #[tokio::test]

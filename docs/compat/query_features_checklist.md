@@ -40,9 +40,13 @@ Customer telemetry query coverage is limited to traces and logs.
 | Item | Feature | Endpoint | Browser / Test Verification | Status |
 |:-----|:--------|:---------|:----------------------------|:-------|
 | TR-01 | Trace Lookup | `/api/traces/{traceID}` | Protocol not-found / detail responses verified | VERIFIED (Protocol & Contract Suite) |
-| TR-02 | Trace Search | `/api/search` with tags & duration | Trace search endpoint envelope verified | VERIFIED (Protocol & Contract Suite) |
-| TR-03 | Search Tag Names | `/api/search/tags` | Resource & span tag discovery verified | VERIFIED (Protocol & Contract Suite) |
-| TR-04 | Search Tag Values | `/api/search/tag/{tag}/values` | Tag value discovery verified | VERIFIED (Protocol & Contract Suite) |
+| TR-02 | Trace Search | `/api/search` with tags, duration, and Grafana `spss` | Trace search endpoint envelope verified | VERIFIED (Protocol & Contract Suite) |
+| TR-03 | Search Tag Names | `/api/search/tags` | Resource and span tag discovery verified. `/api/v2/search/tags` fails so Grafana 11.2 falls back here | VERIFIED (Protocol & Contract Suite) |
+| TR-04 | Search Tag Values | `/api/search/tag/{tag}/values` with no time range | Resource, span, event, link, and intrinsic `name` / `kind` / `status` / `statusMessage` values | VERIFIED (Protocol & Contract Suite) |
+| TR-05 | TraceQL equality, inequality, regex | `{resource.*}`, `{span.*}`, `{instrumentation.name\|version}` | Seeded contract cases | VERIFIED (Protocol & Contract Suite) |
+| TR-06 | TraceQL intrinsics | `name`, `kind`, `status`, `statusMessage`, `duration` | Grafana editor form, including `kind=server` and `SPAN_KIND_*` | VERIFIED (Protocol & Contract Suite) |
+| TR-07 | TraceQL boolean selectors | `&&`, `\|\|`, parentheses | Seeded contract cases | VERIFIED (Protocol & Contract Suite) |
+| TR-08 | Unsupported TraceQL | `event.*`, `link.*`, `rootName`, `rootServiceName`, pipelines | Explicit `501 unsupported_feature` | VERIFIED (Protocol & Contract Suite) |
 
 ---
 

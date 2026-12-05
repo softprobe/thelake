@@ -12,4 +12,5 @@ out of scope.
 - `e2e_ingestion.spec.ts`: Softprobe readiness plus live Loki/Tempo smoke.
 - `e2e_grafana_dashboards.spec.ts`: Loki / Tempo / cross-signal smoke dashboards.
 - `e2e_grafana_explore.spec.ts`: Grafana Explore UI for Loki queries.
-- `e2e_all_query_features.spec.ts`: Loki LogQL via Grafana proxy + Tempo protocol endpoints.
+- `e2e_all_query_features.spec.ts`: Loki LogQL via Grafana proxy, plus Tempo TraceQL, tag values, and the Grafana 11.2 `spss` search shape.
+- `tempo_query_features.ts`: TraceQL selectors and tag keys the Tempo search editor uses.

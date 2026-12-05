@@ -588,6 +588,81 @@ async fn assert_tempo_summary_fidelity_and_windowed_tags(mode: WorkspaceScopeMod
         "expected span-only http.request.method values in trailing window: {method_vals:?}"
     );
 
+    let grafana_search = format!(
+        "/api/search?q=%7Bresource.service.name%3D%22checkout-api%22%26%26span.http.request.method%3D%22POST%22%26%26status%3Derror%26%26kind%3Dserver%26%26duration%3E100ms%26%26name%3D%22POST%20%2Fcheckout%22%7D&spss=3&start={recent_start_sec}&end={recent_end_sec}&limit=20"
+    );
+    let (status, grafana_hits) = get_json(&router, &read_tok, &grafana_search).await;
+    assert_eq!(status, StatusCode::OK, "grafana_hits={grafana_hits}");
+    assert_eq!(grafana_hits["traces"].as_array().unwrap().len(), 1);
+    assert_eq!(grafana_hits["traces"][0]["traceID"], error_trace_hex);
+
+    let (status, v2_tags) = get_json(&router, &read_tok, "/api/v2/search/tags").await;
+    assert!(
+        status.is_client_error() || status.is_server_error(),
+        "Grafana tag autocomplete must fall back from v2, got {status} {v2_tags}"
+    );
+
+    let tag_values = |tag: &str, window: &str| {
+        let router = router.clone();
+        let read_tok = read_tok.clone();
+        let path = format!("/api/search/tag/{tag}/values{window}");
+        async move {
+            let (status, body) = get_json(&router, &read_tok, &path).await;
+            assert_eq!(status, StatusCode::OK, "{path} {body}");
+            body["tagValues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        }
+    };
+    let recent_window = format!("?start={recent_start_sec}&end={recent_end_sec}");
+    let omitted_service = tag_values("service.name", "").await;
+    assert!(omitted_service.iter().any(|v| v == "checkout-api"));
+    assert!(omitted_service.iter().any(|v| v == "legacy-svc"));
+    let recent_service = tag_values("service.name", &recent_window).await;
+    assert!(recent_service.iter().any(|v| v == "checkout-api"));
+    assert!(
+        !recent_service.iter().any(|v| v == "legacy-svc"),
+        "trailing service.name values must exclude the 3-day-old service: {recent_service:?}"
+    );
+    for (tag, expected) in [
+        ("deployment.environment", vec!["staging"]),
+        ("http.request.method", vec!["GET", "POST"]),
+        ("http.response.status_code", vec!["200", "502"]),
+        (
+            "name",
+            vec!["GET /catalog", "POST /checkout", "rrweb.chunk"],
+        ),
+        ("kind", vec!["server"]),
+        ("status", vec!["error", "ok"]),
+        ("statusMessage", vec!["upstream 502"]),
+        ("exception.type", vec!["GatewayTimeout"]),
+        ("link.kind", vec!["upstream-retry"]),
+        ("sp.session.id", vec!["sess-checkout-1"]),
+        ("sp.observation.type", vec!["recording"]),
+    ] {
+        let values = tag_values(tag, &recent_window).await;
+        for needle in &expected {
+            assert!(
+                values.iter().any(|value| value == needle),
+                "trailing {tag} values missing {needle}: {values:?}"
+            );
+        }
+        assert!(
+            !values
+                .iter()
+                .any(|value| value == "GET /legacy" || value == "legacy-fail"),
+            "trailing {tag} values included a 3-day-old value: {values:?}"
+        );
+    }
+    let omitted_names = tag_values("name", "").await;
+    assert!(omitted_names.iter().any(|value| value == "GET /legacy"));
+    let omitted_messages = tag_values("statusMessage", "").await;
+    assert!(omitted_messages.iter().any(|value| value == "legacy-fail"));
+
     let (status, legacy_event_vals) = get_json(
         &router,
         &read_tok,

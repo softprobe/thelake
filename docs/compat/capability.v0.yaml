@@ -221,6 +221,8 @@ protocols:
       search:
         status: supported_subset
         supported: [tags, minDuration, maxDuration, start, end, limit, q]
+        ignored: [spss]
+        notes: Grafana 11.2 sends spss on every TraceQL search. It is accepted and does not change which traces match.
       tag_filters:
         status: unsupported_feature
         applies_to: ["/api/search/tags", "/api/search/tag/{tag}/values"]

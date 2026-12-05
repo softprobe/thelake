@@ -14,9 +14,9 @@ operators, metrics, and exemplars remain out of scope.
 |---|---|---|
 | `/api/traces/{traceID}` | supported subset | v1 trace lookup |
 | `/api/v2/traces/{traceID}` | supported subset | v2 trace lookup |
-| `/api/search` | supported subset | Bounds, duration, limit, tags, and selector-oriented `q` |
+| `/api/search` | supported subset | Bounds, duration, limit, tags, and selector-oriented `q`. Grafana's `spss` parameter is accepted and ignored |
 | `/api/search/tags` | supported subset | Deterministic tag-name discovery |
-| `/api/search/tag/{tag}/values` | supported subset | Deterministic values for projected tags |
+| `/api/search/tag/{tag}/values` | supported subset | Values for resource attributes, span attributes, event and link attributes, and intrinsics `name`, `kind`, `status`, and `statusMessage` |
 
 The accepted TraceQL subset supports boolean selector expressions over stored
 span attributes, stored resource attributes (including `resource.service.name`),
@@ -26,6 +26,11 @@ supported where the field is projected. Unsupported TraceQL operators, arbitrary
 instrumentation-scope fields, and tag-discovery query filters return an explicit
 `501 unsupported_feature`.
 Malformed selectors, bounds, durations, and limits use the bad-request contract.
+Kind comparisons accept Tempo words (`server`, `client`, `internal`, `producer`,
+`consumer`, `unspecified`) and `SPAN_KIND_*` aliases. Status tag values use
+`error`, `ok`, and `unset`. Grafana 11.2 Explore sends `spss` on `/api/search`
+and calls `/api/v2/search/tags` before falling back to `/api/search/tags` and
+`/api/search/tag/{tag}/values` with no time range.
 
 ## Explicit fidelity boundary
 

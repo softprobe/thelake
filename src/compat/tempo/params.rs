@@ -91,6 +91,9 @@ pub fn parse_tempo_search_params(
             "start" => start_ns = Some(parse_tempo_time_ns(value)?),
             "end" => end_ns = Some(parse_tempo_time_ns(value)?),
             "limit" => limit = value.parse().map_err(|_| bad("invalid limit"))?,
+            // Grafana 11.2 sends spans-per-spanset on every Explore search.
+            // It only caps how many spans are drawn and does not change matches.
+            "spss" => {}
             "workspace_id" => {}
             _ => {
                 return Err(unsupported(format!(
@@ -340,6 +343,21 @@ mod tests {
             &QueryLimits::default(),
         )
         .expect("workspace_id is discarded and does not bind scope");
+    }
+
+    #[test]
+    fn accepts_grafana_spans_per_spanset_without_changing_the_selector() {
+        let params = parse_tempo_search_params(
+            &[
+                ("q".into(), "{ kind = server }".into()),
+                ("spss".into(), "3".into()),
+                ("limit".into(), "20".into()),
+            ],
+            &QueryLimits::default(),
+        )
+        .expect("Grafana search params");
+        assert_eq!(params.limit, 20);
+        assert!(params.selector.is_some());
     }
 
     #[test]
