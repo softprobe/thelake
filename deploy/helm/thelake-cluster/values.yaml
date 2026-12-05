@@ -58,3 +58,10 @@ postgres:
     limits:
       cpu: "2"
       memory: "4Gi"
+
+pgbouncer:
+  enabled: true
+  image: edoburu/pgbouncer:latest
+  poolMode: transaction
+  maxClientConn: 1000
+  defaultPoolSize: 80

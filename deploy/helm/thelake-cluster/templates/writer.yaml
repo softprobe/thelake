@@ -74,7 +74,7 @@ spec:
                 metadata_enabled: true
                 reader_safety_grace_seconds: 300
               ducklake:
-                metadata_path: "host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=ducklake sslmode=disable"
+                metadata_path: "host={{ if .Values.pgbouncer.enabled }}thelake-pgbouncer{{ else }}thelake-postgres{{ end }} port=5432 dbname=ducklake user=ducklake password=ducklake sslmode=disable"
                 data_path: "gs://{{ .Values.gcs.bucket }}/{{ .Values.gcs.prefix }}/"
                 catalog_alias: "{{ .Values.ducklake.catalogAlias }}"
                 metadata_schema: "{{ .Values.ducklake.metadataSchema }}"
@@ -83,7 +83,7 @@ spec:
                 data_inlining_row_limit: {{ .Values.ducklake.dataInliningRowLimit }}
                 writer_pool_size: {{ .Values.writer.writerPoolSize }}
               EOF
-              exec /app/thelake
+              exec /app/thelake --roles=ingest,admin,maintenance,session-summary
           ports:
             - name: http
               containerPort: 8080
@@ -116,9 +116,12 @@ spec:
                   key: GCS_HMAC_SECRET
           resources:
             {{- toYaml .Values.writer.resources | nindent 12 }}
+          volumeMounts:
+            - name: duckdb-cache
+              mountPath: /tmp/thelake-query-cache
           readinessProbe:
             httpGet:
-              path: /health
+              path: /ready
               port: 8080
             initialDelaySeconds: 10
             periodSeconds: 5
@@ -128,3 +131,6 @@ spec:
               port: 8080
             initialDelaySeconds: 20
             periodSeconds: 10
+      volumes:
+        - name: duckdb-cache
+          emptyDir: {}
