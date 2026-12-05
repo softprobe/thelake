@@ -60,6 +60,7 @@ spec:
                 flush_interval_seconds: {{ .Values.writer.flushIntervalSeconds }}
                 buffer_size_mb: {{ .Values.writer.bufferSizeMb }}
                 write_timeout_seconds: 60
+                max_concurrent_flushes: {{ .Values.writer.maxConcurrentFlushes }}
               async_jobs:
                 lease_ttl_seconds: 120
                 heartbeat_seconds: 30
