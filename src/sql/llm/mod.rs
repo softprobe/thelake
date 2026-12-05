@@ -288,6 +288,15 @@ pub(crate) fn session_detail(
     approve(compile_session_detail_sql(session_id, from, to)?)
 }
 
+/// Compile and approve legacy session detail for pre-canonicalization rows.
+pub(crate) fn session_detail_legacy(
+    session_id: &str,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<crate::sql::trusted::TrustedSql, String> {
+    approve(compile_session_detail_legacy_sql(session_id, from, to)?)
+}
+
 /// Compile and approve session recording for trusted execution.
 pub(crate) fn session_recording(
     session_id: &str,
@@ -489,9 +498,28 @@ pub fn compile_session_detail_sql(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Result<String, String> {
-    let window = QueryWindow::try_new(from, to)?;
+    let sid = sql_string_literal(session_id);
+    compile_session_detail_with_predicate(session_id, from, to, &format!("session_id = {sid}"))
+}
+
+pub fn compile_session_detail_legacy_sql(
+    session_id: &str,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<String, String> {
     let sid = sql_string_literal(session_id);
     let session_predicate = format!("{} = {sid}", expr_session_id());
+    compile_session_detail_with_predicate(session_id, from, to, &session_predicate)
+}
+
+fn compile_session_detail_with_predicate(
+    session_id: &str,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    session_predicate: &str,
+) -> Result<String, String> {
+    let window = QueryWindow::try_new(from, to)?;
+    let sid = sql_string_literal(session_id);
     let exclude = exclude_recording_observation_sql();
     let projection = observation_projection(true);
     let scores_proj = score_columns("CAST(metadata AS JSON)");
@@ -500,7 +528,7 @@ pub fn compile_session_detail_sql(
         .scan_with_timestamp_filter("", |bound| {
             SESSION_DETAIL_SQL
                 .replace("{{projection}}", &projection)
-                .replace("{{session_predicate}}", &session_predicate)
+                .replace("{{session_predicate}}", session_predicate)
                 .replace("{{exclude_recording}}", &exclude)
                 .replace("{{timestamp_filter}}", bound)
                 .replace("{{usage_leaf_ctes}}", &usage_leaf_ctes)
@@ -927,7 +955,8 @@ mod tests {
         let from = Utc.with_ymd_and_hms(2026, 7, 18, 0, 0, 0).unwrap();
         let to = Utc.with_ymd_and_hms(2026, 7, 19, 0, 0, 0).unwrap();
 
-        let detail_sql = compile_session_detail_sql("ses_hist_1", from, to).expect("detail sql");
+        let detail_sql =
+            compile_session_detail_legacy_sql("ses_hist_1", from, to).expect("detail sql");
         crate::sql::ensure_fact_scan_uses_timestamp_pruning(&conn, &detail_sql)
             .expect("detail pruning gate");
         struct DetailRow {
@@ -1274,5 +1303,16 @@ mod tests {
             .query_row(&sql, [], |row| row.get("agent_name"))
             .expect("query row");
         assert_eq!(got.as_deref(), Some("concierge-agent"));
+    }
+
+    #[test]
+    fn session_detail_uses_direct_session_id_predicate_for_pruning() {
+        let from = Utc.with_ymd_and_hms(2026, 7, 18, 0, 0, 0).unwrap();
+        let to = Utc.with_ymd_and_hms(2026, 7, 19, 0, 0, 0).unwrap();
+        let sql = compile_session_detail_sql("ses_direct", from, to).expect("detail sql");
+        assert!(
+            sql.contains("WHERE session_id = 'ses_direct'"),
+            "expected direct session_id predicate for Parquet/DuckLake pruning, got: {sql}"
+        );
     }
 }

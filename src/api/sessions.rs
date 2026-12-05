@@ -7,7 +7,9 @@ use crate::api::{map_execute_result, AppState};
 use crate::async_jobs::LeaseStore;
 use crate::authn::WorkspaceAuth;
 use crate::models::Score;
-use crate::sql::llm::{clamp_limit, session_detail, session_recording, DEFAULT_SESSION_LIMIT};
+use crate::sql::llm::{
+    clamp_limit, session_detail, session_detail_legacy, session_recording, DEFAULT_SESSION_LIMIT,
+};
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -126,13 +128,23 @@ pub async fn get_session(
     let lake_start = std::time::Instant::now();
     let ws = resolve_workspace(&state, tenant_ref).await?;
     let lake = map_execute_result(ws.query().execute_trusted(detail_sql).await);
+    let mut detail_result = lake.map_err(storage_error)?;
+    let has_spans = detail_result
+        .rows
+        .first()
+        .and_then(|row| map_session_aggregate(&detail_result.columns, row))
+        .is_some_and(|agg| agg.span_count > 0);
+    if !has_spans {
+        let legacy_sql = session_detail_legacy(&session_id, from, to).map_err(bad_request)?;
+        detail_result = map_execute_result(ws.query().execute_trusted(legacy_sql).await)
+            .map_err(storage_error)?;
+    }
     let lake_elapsed = lake_start.elapsed();
     crate::self_monitoring::record_session_detail_stage(
         tenant_label,
         crate::self_monitoring::session_detail_stage::LAKE_SQL,
         lake_elapsed,
     );
-    let detail_result = lake.map_err(storage_error)?;
 
     let detail_row = detail_result.rows.first().ok_or_else(not_found)?;
     let aggregate =

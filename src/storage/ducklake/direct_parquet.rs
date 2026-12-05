@@ -2,6 +2,7 @@ use super::PhysicalScope;
 use crate::config::Config;
 use crate::storage::schema::attribute_map::is_variant_column;
 use ::arrow::array::{ArrayRef, StringArray, TimestampNanosecondArray};
+use ::arrow::compute::{lexsort_to_indices, take, SortColumn, SortOptions};
 use ::arrow::datatypes::{DataType, Field, Schema};
 use ::arrow::record_batch::RecordBatch;
 use anyhow::{anyhow, Context, Result};
@@ -47,7 +48,8 @@ pub(super) fn encode_otlp_variant_parquet(
     }
 
     let partition = extract_partition_date(batch);
-    let converted = convert_variant_columns(table_name, batch)?;
+    let sorted = sort_batch_for_otlp_layout(batch)?;
+    let converted = convert_variant_columns(table_name, &sorted)?;
 
     let schema = converted.schema();
     let mut buffer = Vec::new();
@@ -77,6 +79,34 @@ pub(super) fn encode_otlp_variant_parquet(
         bytes: Bytes::from(buffer),
         partition,
     })
+}
+
+fn sort_batch_for_otlp_layout(batch: &RecordBatch) -> Result<RecordBatch> {
+    if batch.num_rows() <= 1 {
+        return Ok(batch.clone());
+    }
+    let schema = batch.schema();
+    let sort_columns: Vec<SortColumn> = ["session_id", "timestamp", "trace_id"]
+        .into_iter()
+        .filter_map(|name| schema.index_of(name).ok())
+        .map(|idx| SortColumn {
+            values: batch.column(idx).clone(),
+            options: Some(SortOptions {
+                descending: false,
+                nulls_first: false,
+            }),
+        })
+        .collect();
+    if sort_columns.is_empty() {
+        return Ok(batch.clone());
+    }
+    let indices = lexsort_to_indices(&sort_columns, None)?;
+    let sorted_columns = batch
+        .columns()
+        .iter()
+        .map(|col| take(col.as_ref(), &indices, None))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    RecordBatch::try_new(schema, sorted_columns).map_err(Into::into)
 }
 
 fn convert_variant_columns(table_name: &str, batch: &RecordBatch) -> Result<RecordBatch> {
@@ -300,5 +330,44 @@ mod tests {
             )
             .unwrap();
         assert_eq!(method.trim_matches('"'), "POST");
+    }
+
+    #[test]
+    fn direct_variant_parquet_sorts_by_session_id_and_timestamp() {
+        let mut s_b2 = span_at("sess-b", 1_764_790_020);
+        s_b2.span_id = "sp-b2".into();
+        let mut s_a1 = span_at("sess-a", 1_764_790_005);
+        s_a1.span_id = "sp-a1".into();
+        let mut s_b1 = span_at("sess-b", 1_764_790_010);
+        s_b1.span_id = "sp-b1".into();
+        let mut s_a2 = span_at("sess-a", 1_764_790_015);
+        s_a2.span_id = "sp-a2".into();
+
+        let schema = TraceTable::schema_with_promoted_columns(&[]);
+        let batches =
+            Span::to_record_batches_by_date(vec![s_b2, s_a1, s_b1, s_a2], &schema).unwrap();
+        let sorted = sort_batch_for_otlp_layout(&batches[0]).unwrap();
+        let sid_col = sorted
+            .column(sorted.schema().index_of("session_id").unwrap())
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let span_col = sorted
+            .column(sorted.schema().index_of("span_id").unwrap())
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let got: Vec<(&str, &str)> = (0..sorted.num_rows())
+            .map(|i| (sid_col.value(i), span_col.value(i)))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("sess-a", "sp-a1"),
+                ("sess-a", "sp-a2"),
+                ("sess-b", "sp-b1"),
+                ("sess-b", "sp-b2"),
+            ]
+        );
     }
 }

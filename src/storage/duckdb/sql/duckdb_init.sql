@@ -28,6 +28,7 @@ SET threads = {{threads}};
 SET memory_limit = '{{memory_limit}}';
 {{#temp_directory}}
 SET temp_directory = '{{temp_directory}}';
+SET max_temp_directory_size = '1GB';
 {{/temp_directory}}
 
 -- Read-after-write visibility: never serve a guessed/stale DuckLake snapshot.
