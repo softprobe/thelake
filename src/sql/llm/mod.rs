@@ -288,15 +288,6 @@ pub(crate) fn session_detail(
     approve(compile_session_detail_sql(session_id, from, to)?)
 }
 
-/// Compile and approve legacy session detail for pre-canonicalization rows.
-pub(crate) fn session_detail_legacy(
-    session_id: &str,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
-) -> Result<crate::sql::trusted::TrustedSql, String> {
-    approve(compile_session_detail_legacy_sql(session_id, from, to)?)
-}
-
 /// Compile and approve session recording for trusted execution.
 pub(crate) fn session_recording(
     session_id: &str,
@@ -498,24 +489,6 @@ pub fn compile_session_detail_sql(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Result<String, String> {
-    compile_session_detail_with_lhs(session_id, from, to, "session_id")
-}
-
-pub fn compile_session_detail_legacy_sql(
-    session_id: &str,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
-) -> Result<String, String> {
-    let session_lhs = expr_session_id();
-    compile_session_detail_with_lhs(session_id, from, to, &session_lhs)
-}
-
-fn compile_session_detail_with_lhs(
-    session_id: &str,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
-    session_lhs: &str,
-) -> Result<String, String> {
     let window = QueryWindow::try_new(from, to)?;
     let sid = sql_string_literal(session_id);
     let exclude = exclude_recording_observation_sql();
@@ -529,7 +502,6 @@ fn compile_session_detail_with_lhs(
         .scan_with_timestamp_filter("", |bound| {
             SESSION_DETAIL_SQL
                 .replace("{{projection}}", &projection)
-                .replace("{{session_lhs}}", session_lhs)
                 .replace("{{exclude_recording}}", &exclude)
                 .replace("{{timestamp_filter}}", bound)
                 .replace(
@@ -969,7 +941,7 @@ mod tests {
                timestamp, end_timestamp, attributes, resource_attributes, events, status_code, status_message
              ) VALUES
              (
-               't_hist_1', 't_hist_1', 'sp_agent', NULL, 'fallback-app', 'concierge.run', 'Internal',
+               'ses_hist_1', 't_hist_1', 'sp_agent', NULL, 'fallback-app', 'concierge.run', 'Internal',
                TIMESTAMP_NS '2026-07-18 12:00:00', TIMESTAMP_NS '2026-07-18 12:00:05',
                JSON '{
                  "traceloop.span.kind": "agent",
@@ -984,7 +956,7 @@ mod tests {
                JSON '[]'::VARIANT, 'OK', NULL
              ),
              (
-               't_hist_1', 't_hist_1', 'sp_gen', 'sp_agent', 'fallback-app', 'ChatVertexAI', 'Client',
+               'ses_hist_1', 't_hist_1', 'sp_gen', 'sp_agent', 'fallback-app', 'ChatVertexAI', 'Client',
                TIMESTAMP_NS '2026-07-18 12:00:01', TIMESTAMP_NS '2026-07-18 12:00:04',
                JSON '{
                  "openinference.span.kind": "llm",
@@ -999,7 +971,7 @@ mod tests {
                JSON '[]'::VARIANT, 'ERROR', 'upstream rate limit'
              ),
              (
-               't_hist_1', 't_hist_1', 'sp_body', 'sp_agent', 'fallback-app', 'softprobe.http.body.capture', 'Unspecified',
+               'ses_hist_1', 't_hist_1', 'sp_body', 'sp_agent', 'fallback-app', 'softprobe.http.body.capture', 'Unspecified',
                TIMESTAMP_NS '2026-07-18 12:00:02', TIMESTAMP_NS '2026-07-18 12:00:02',
                JSON '{"traceloop.association.properties.session_id": "ses_hist_1"}'::VARIANT,
                JSON '{}'::VARIANT,
@@ -1011,8 +983,7 @@ mod tests {
         let from = Utc.with_ymd_and_hms(2026, 7, 18, 0, 0, 0).unwrap();
         let to = Utc.with_ymd_and_hms(2026, 7, 19, 0, 0, 0).unwrap();
 
-        let detail_sql =
-            compile_session_detail_legacy_sql("ses_hist_1", from, to).expect("detail sql");
+        let detail_sql = compile_session_detail_sql("ses_hist_1", from, to).expect("detail sql");
         crate::sql::ensure_fact_scan_uses_timestamp_pruning(&conn, &detail_sql)
             .expect("detail pruning gate");
         struct DetailRow {
