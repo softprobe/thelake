@@ -78,8 +78,12 @@ pub async fn ingest_traces(
         .to_ascii_lowercase();
 
     if content_type.contains("protobuf") || content_type.contains("application/x-protobuf") {
-        match prost::Message::decode(body.as_ref()) {
-            Ok(request) => {
+        let decode_res = tokio::task::spawn_blocking(move || {
+            <ExportTraceServiceRequest as prost::Message>::decode(body.as_ref())
+        })
+        .await;
+        match decode_res {
+            Ok(Ok(request)) => {
                 match process_traces_with_capture(
                     state,
                     request,
@@ -111,10 +115,16 @@ pub async fn ingest_traces(
                 error!("Failed to decode protobuf: {}", e);
                 (StatusCode::BAD_REQUEST, "Protobuf decode failed").into_response()
             }
+            Ok(Err(e)) => {
+                record_ingest_decode_failure(tenant_info.as_ref(), "traces", start);
+                error!("Failed to decode protobuf: {}", e);
+                (StatusCode::BAD_REQUEST, "Protobuf decode failed").into_response()
+            }
         }
     } else {
-        match decode_otlp_traces_json(&body) {
-            Ok(request) => {
+        let decode_res = tokio::task::spawn_blocking(move || decode_otlp_traces_json(&body)).await;
+        match decode_res {
+            Ok(Ok(request)) => {
                 match process_traces_with_capture(
                     state,
                     request,
@@ -141,7 +151,7 @@ pub async fn ingest_traces(
                     }
                 }
             }
-            Err(_) => {
+            Ok(Err(_)) | Err(_) => {
                 record_ingest_decode_failure(tenant_info.as_ref(), "traces", start);
                 (StatusCode::BAD_REQUEST, "Invalid JSON").into_response()
             }
@@ -166,8 +176,12 @@ pub async fn ingest_logs(
         .to_ascii_lowercase();
 
     if content_type.contains("protobuf") || content_type.contains("application/x-protobuf") {
-        match prost::Message::decode(body.as_ref()) {
-            Ok(request) => {
+        let decode_res = tokio::task::spawn_blocking(move || {
+            <ExportLogsServiceRequest as prost::Message>::decode(body.as_ref())
+        })
+        .await;
+        match decode_res {
+            Ok(Ok(request)) => {
                 match process_logs(state, request, body_size, workspace_auth.clone()).await {
                     Ok(count) => Json(IngestResponse {
                         success: true,
@@ -180,6 +194,11 @@ pub async fn ingest_logs(
                         ingest_write_failed(format!("Ingestion failed: {}", e))
                     }
                 }
+            }
+            Ok(Err(e)) => {
+                record_ingest_decode_failure(workspace_auth.as_ref(), "logs", start);
+                error!("Failed to decode protobuf: {}", e);
+                (StatusCode::BAD_REQUEST, "Protobuf decode failed").into_response()
             }
             Err(e) => {
                 record_ingest_decode_failure(workspace_auth.as_ref(), "logs", start);
@@ -188,8 +207,9 @@ pub async fn ingest_logs(
             }
         }
     } else {
-        match decode_otlp_logs_json(&body) {
-            Ok(request) => {
+        let decode_res = tokio::task::spawn_blocking(move || decode_otlp_logs_json(&body)).await;
+        match decode_res {
+            Ok(Ok(request)) => {
                 match process_logs(state, request, body_size, workspace_auth.clone()).await {
                     Ok(count) => Json(IngestResponse {
                         success: true,
@@ -202,6 +222,11 @@ pub async fn ingest_logs(
                         ingest_write_failed(format!("Ingestion failed: {}", e))
                     }
                 }
+            }
+            Ok(Err(e)) => {
+                record_ingest_decode_failure(workspace_auth.as_ref(), "logs", start);
+                error!("Failed to decode JSON: {}", e);
+                (StatusCode::BAD_REQUEST, format!("Invalid JSON: {}", e)).into_response()
             }
             Err(e) => {
                 record_ingest_decode_failure(workspace_auth.as_ref(), "logs", start);
@@ -270,61 +295,66 @@ async fn process_traces_inner(
     auth_tenant: Option<WorkspaceAuth>,
     baggage_headers: &[String],
 ) -> Result<(usize, Option<String>)> {
-    let mut spans = Vec::new();
-    let mut app: Option<String> = None;
-
-    for resource_spans in request.resource_spans {
-        let resource_attributes = SpanData::extract_resource_attributes(&resource_spans);
-        if app.is_none() {
-            app = resource_attributes.get("service.name").cloned();
-        }
-
-        for scope_spans in resource_spans.scope_spans {
-            let instrumentation_scope = scope_spans
-                .scope
-                .as_ref()
-                .map(crate::models::span::encode_instrumentation_scope);
-            for span in scope_spans.spans {
-                let links = crate::models::span::encode_links(&span.links);
-                let mut span_data = SpanData::from_otlp(span, &resource_attributes)?;
-                span_data.attributes.retain(|key, _| {
-                    !key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX)
-                });
-                if let Some(scope) = &instrumentation_scope {
-                    span_data.attributes.insert(
-                        crate::models::span::INSTRUMENTATION_SCOPE_ATTRIBUTE.into(),
-                        scope.clone(),
-                    );
-                }
-                if links != "[]" {
-                    span_data
-                        .attributes
-                        .insert(crate::models::span::LINKS_ATTRIBUTE.into(), links);
-                }
-                spans.push(span_data);
-            }
-        }
-    }
-
     let tid = auth_tenant
         .as_ref()
         .map(|t| t.workspace_id.clone())
         .unwrap_or_default();
     let agent_id = auth_tenant.as_ref().and_then(|t| t.agent_id.clone());
     let agent_name = auth_tenant.as_ref().and_then(|t| t.agent_name.clone());
+    let baggage_owned = baggage_headers.to_vec();
+    let tid_clone = tid.clone();
 
-    for span in &mut spans {
-        span.workspace_id = Some(tid.clone());
-        span.agent_id = agent_id.clone();
-        if let Some(ref stamped_agent_name) = agent_name {
-            span.agent_name = Some(stamped_agent_name.clone());
-        }
-    }
+    let (spans, app) =
+        tokio::task::spawn_blocking(move || -> Result<(Vec<SpanData>, Option<String>)> {
+            let mut spans = Vec::new();
+            let mut app: Option<String> = None;
 
-    crate::models::span::validate_and_normalize_ingest_batch_with_baggage(
-        &mut spans,
-        baggage_headers,
-    )?;
+            for resource_spans in request.resource_spans {
+                let resource_attributes = SpanData::extract_resource_attributes(&resource_spans);
+                if app.is_none() {
+                    app = resource_attributes.get("service.name").cloned();
+                }
+
+                for scope_spans in resource_spans.scope_spans {
+                    let instrumentation_scope = scope_spans
+                        .scope
+                        .as_ref()
+                        .map(crate::models::span::encode_instrumentation_scope);
+                    for span in scope_spans.spans {
+                        let links = crate::models::span::encode_links(&span.links);
+                        let mut span_data = SpanData::from_otlp(span, &resource_attributes)?;
+                        span_data.attributes.retain(|key, _| {
+                            !key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX)
+                        });
+                        if let Some(scope) = &instrumentation_scope {
+                            span_data.attributes.insert(
+                                crate::models::span::INSTRUMENTATION_SCOPE_ATTRIBUTE.into(),
+                                scope.clone(),
+                            );
+                        }
+                        if links != "[]" {
+                            span_data
+                                .attributes
+                                .insert(crate::models::span::LINKS_ATTRIBUTE.into(), links);
+                        }
+                        span_data.workspace_id = Some(tid_clone.clone());
+                        span_data.agent_id = agent_id.clone();
+                        if let Some(ref stamped_agent_name) = agent_name {
+                            span_data.agent_name = Some(stamped_agent_name.clone());
+                        }
+                        spans.push(span_data);
+                    }
+                }
+            }
+
+            crate::models::span::validate_and_normalize_ingest_batch_with_baggage(
+                &mut spans,
+                &baggage_owned,
+            )?;
+            Ok((spans, app))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("ingest trace conversion task failed: {e}"))??;
 
     let span_count = spans.len();
 
