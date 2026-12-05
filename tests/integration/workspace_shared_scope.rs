@@ -592,7 +592,7 @@ async fn shared_scope_stamps_writes_filters_queries_and_shares_promotions() {
     raw_request.extensions_mut().insert(mock_auth(&workspace_a));
     let (raw_status, raw_body) =
         json_response(router.clone().oneshot(raw_request).await.unwrap()).await;
-    assert_eq!(raw_status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(raw_status, StatusCode::FORBIDDEN);
     assert!(raw_body
         .to_string()
         .contains("shared_scope_raw_sql_forbidden"));
