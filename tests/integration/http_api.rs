@@ -2080,13 +2080,21 @@ async fn sigterm_triggers_graceful_zero_exit() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert!(ready, "thelake child did not serve /health within 15s");
+    if !ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("thelake child did not serve /health within 15s");
+    }
 
     let kill_status = std::process::Command::new("kill")
         .args(["-s", "TERM", &child.id().to_string()])
         .status()
         .expect("send SIGTERM");
-    assert!(kill_status.success(), "kill -s TERM failed");
+    if !kill_status.success() {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("kill -s TERM failed");
+    }
 
     let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut exit_status = None;
@@ -2099,6 +2107,7 @@ async fn sigterm_triggers_graceful_zero_exit() {
     }
     let Some(status) = exit_status else {
         let _ = child.kill();
+        let _ = child.wait();
         panic!("thelake child ignored SIGTERM past 10s deadline");
     };
     assert_eq!(

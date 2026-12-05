@@ -27,17 +27,19 @@ impl DuckLakeWriter {
         }
         let scope = self.physical_scope().clone();
         let prefix = scope.catalog_prefix();
-        let ddls = self.with_attached_conn(|conn| {
-            super::attach::with_scope_ddl_lock(conn, &scope, || {
-                let ddls = telemetry_column_add_ddls(&prefix, spec)
-                    .map_err(|err| anyhow!("telemetry promotion validation failed: {err}"))?;
-                for ddl in &ddls {
-                    conn.execute_batch(ddl)?;
-                }
+        let ddls = telemetry_column_add_ddls(&prefix, spec)
+            .map_err(|err| anyhow!("telemetry promotion validation failed: {err}"))?;
+        self.pool
+            .with_writer(move |conn| {
+                super::attach::with_scope_ddl_lock(conn, &scope, || {
+                    for ddl in &ddls {
+                        conn.execute_batch(ddl)?;
+                    }
+                    Ok(())
+                })?;
                 Ok(ddls)
             })
-        })?;
-        Ok(ddls)
+            .await
     }
 
     /// Apply generated business table DDL inside the bound DuckLake scope.
@@ -49,23 +51,25 @@ impl DuckLakeWriter {
         spec: &BusinessTableManifest,
     ) -> Result<Vec<String>> {
         let scope = self.physical_scope().clone();
-        let ddls = self.with_attached_conn(|conn| {
-            super::attach::with_scope_ddl_lock(conn, &scope, || {
-                let prefix = format!(
-                    "{}.{}",
-                    quote_duckdb_ident(scope.attach_alias()),
-                    quote_duckdb_ident(scope.pg_namespace())
-                );
-                let ddls = business_table_create_ddls(&prefix, spec)
-                    .map_err(|err| anyhow!("business table promotion validation failed: {err}"))?;
-                for ddl in &ddls {
-                    conn.execute_batch(ddl).map_err(|err| {
-                        anyhow!("business table promotion failed with prefix {prefix}: {err}")
-                    })?;
-                }
+        let prefix = format!(
+            "{}.{}",
+            quote_duckdb_ident(scope.attach_alias()),
+            quote_duckdb_ident(scope.pg_namespace())
+        );
+        let ddls = business_table_create_ddls(&prefix, spec)
+            .map_err(|err| anyhow!("business table promotion validation failed: {err}"))?;
+        self.pool
+            .with_writer(move |conn| {
+                super::attach::with_scope_ddl_lock(conn, &scope, || {
+                    for ddl in &ddls {
+                        conn.execute_batch(ddl).map_err(|err| {
+                            anyhow!("business table promotion failed with prefix {prefix}: {err}")
+                        })?;
+                    }
+                    Ok(())
+                })?;
                 Ok(ddls)
             })
-        })?;
-        Ok(ddls)
+            .await
     }
 }

@@ -1,9 +1,9 @@
 //! One attached DuckLake catalog and every DuckDB session that serves it.
 //!
-//! A [`CatalogPool`] owns three private lanes sized once from config: writer
-//! sessions, query slots, and one maintenance session. Workspaces are filters
-//! over the catalog, never owners of sessions. Query slots follow
-//! [`SlotBinding`]: user SQL runs only after a slot serves the calling
+//! A [`CatalogPool`] owns private lanes sized from config for writer sessions,
+//! query slots, maintenance, and session-summary reduction. Workspaces are
+//! filters over the catalog, never owners of sessions. Query slots follow
+//! [`SlotBinding`] so user SQL runs only after a slot serves the calling
 //! workspace.
 
 use super::{
@@ -168,6 +168,29 @@ impl Drop for MarkDoneOnDrop {
     }
 }
 
+pub(crate) struct CancelOnDrop {
+    token: QueryCancelToken,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    pub(crate) fn new(token: QueryCancelToken) -> Self {
+        Self { token, armed: true }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.token.cancel();
+        }
+    }
+}
+
 pub(crate) static CACHE_HTTPFS_CONFIG_WARNED: Lazy<AtomicBool> =
     Lazy::new(|| AtomicBool::new(false));
 
@@ -176,6 +199,7 @@ pub(crate) static CACHE_HTTPFS_CONFIG_WARNED: Lazy<AtomicBool> =
 /// host that completes the TCP handshake and then goes silent) must surface as
 /// a failure instead of hanging startup.
 const SLOT_READY_TIMEOUT: Duration = Duration::from_secs(30);
+const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -267,9 +291,14 @@ impl CatalogPool {
         let writers = if lanes.writer_pool || reset.is_some() {
             let opened = WriterPool::open(config, &access)?;
             if let Some(reset) = &reset {
-                DuckLakeWriter::reset_lake(&opened, &scope, reset)?;
+                opened
+                    .with_conn_blocking(|conn| DuckLakeWriter::reset_lake(conn, &scope, reset))?;
+                opened.clear_ready();
+                for table_name in ["traces", "logs"] {
+                    opened.mark_table_ready(table_name);
+                }
             }
-            DuckLakeWriter::ensure_shared_schema(&opened, &scope)?;
+            opened.with_conn_blocking(|conn| DuckLakeWriter::ensure_shared_schema(conn, &scope))?;
             if lanes.writer_pool {
                 opened
             } else {
@@ -315,19 +344,46 @@ impl CatalogPool {
         self.lanes
     }
 
-    pub(crate) fn probe_non_query_ready(&self, readiness_sql: &str) -> Result<()> {
+    pub(crate) async fn probe_non_query_ready(self: &Arc<Self>, readiness_sql: &str) -> Result<()> {
+        let sql = readiness_sql.to_owned();
         if self.lanes.writer_pool {
-            self.with_writer(|conn| {
-                conn.execute_batch(readiness_sql)?;
+            self.with_writer(move |conn| {
+                conn.execute_batch(&sql)?;
                 Ok(())
-            })?;
+            })
+            .await?;
             return Ok(());
         }
         if self.lanes.maintenance_lane {
-            self.with_maintenance(|conn| {
-                conn.execute_batch(readiness_sql)?;
+            // A worker-only pod has one maintenance DuckDB connection. Probe it
+            // directly when idle, skip queuing when an open pass holds the
+            // permit, and await reconnect only if the connection is closed.
+            if let Ok(permit) = Arc::clone(&self.maintenance.permit).try_acquire_owned() {
+                let pool = Arc::clone(self);
+                return tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let ((), _cold, _elapsed) = pool.maintenance.with_conn_cancellable_blocking(
+                        &pool.config,
+                        &pool.access,
+                        None,
+                        move |conn| {
+                            conn.execute_batch(&sql)?;
+                            Ok(())
+                        },
+                    )?;
+                    Ok(())
+                })
+                .await
+                .map_err(|error| anyhow!("DuckLake readiness probe join failed: {error}"))?;
+            }
+            if self.maintenance.is_open() {
+                return Ok(());
+            }
+            self.with_maintenance(move |conn| {
+                conn.execute_batch(&sql)?;
                 Ok(())
-            })?;
+            })
+            .await?;
             return Ok(());
         }
         Ok(())
@@ -346,12 +402,36 @@ impl CatalogPool {
             .await
     }
 
-    pub(super) fn writers(&self) -> &WriterPool {
-        &self.writers
+    pub(super) fn is_table_ready(&self, table_name: &str) -> bool {
+        self.writers.is_table_ready(table_name)
     }
 
-    pub(crate) fn with_writer<R>(&self, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
-        self.writers.with_conn(f)
+    pub(super) fn mark_table_ready(&self, table_name: &str) {
+        self.writers.mark_table_ready(table_name);
+    }
+
+    pub(super) fn table_lock(&self, table_name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.writers.table_lock(table_name)
+    }
+
+    pub(crate) async fn with_writer<R: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl FnOnce(&Connection) -> Result<R> + Send + 'static,
+    ) -> Result<R> {
+        if self.writers.conns.is_empty() {
+            bail!("DuckLake writer pool is empty");
+        }
+        let permit = Arc::clone(&self.writers.permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow!("DuckLake writer pool closed"))?;
+        let pool = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            pool.writers.with_conn_blocking(f)
+        })
+        .await
+        .map_err(|error| anyhow!("DuckLake writer blocking task join failed: {error}"))?
     }
 
     /// Run `job` on a query slot that serves `workspace_id`.
@@ -374,33 +454,84 @@ impl CatalogPool {
         self.queries.run(caller, cancel_token, job).await
     }
 
-    /// Borrow the maintenance session.
-    ///
     /// Returns `(result, cold_open, checkout_elapsed)`. On a catalog or
     /// connection failure the session is dropped so the next borrow reopens it.
-    pub(crate) fn with_maintenance<R>(
-        &self,
-        f: impl FnOnce(&Connection) -> Result<R>,
+    pub(crate) async fn with_maintenance<R: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl FnOnce(&Connection) -> Result<R> + Send + 'static,
     ) -> Result<(R, bool, Duration)> {
         if !self.lanes.maintenance_lane {
             bail!("DuckLake maintenance lane is disabled for this role");
         }
-        self.maintenance.with_conn(&self.config, &self.access, f)
+        self.run_maintenance_lane(false, None, f).await
     }
 
-    /// Borrow the dedicated session-summary DuckDB session (isolated from
-    /// compaction/metadata maintenance) with optional DuckDB `InterruptHandle`
-    /// cancellation bound to `cancel_token`.
-    pub(crate) fn with_session_summary_cancellable<R>(
-        &self,
-        cancel_token: Option<&QueryCancelToken>,
-        f: impl FnOnce(&Connection) -> Result<R>,
+    pub(crate) async fn with_session_summary_cancellable<R: Send + 'static>(
+        self: &Arc<Self>,
+        cancel_token: Option<QueryCancelToken>,
+        f: impl FnOnce(&Connection) -> Result<R> + Send + 'static,
     ) -> Result<(R, bool, Duration)> {
-        self.session_summary
-            .with_conn_cancellable(&self.config, &self.access, cancel_token, f)
+        self.run_maintenance_lane(true, cancel_token, f).await
     }
 
-    /// Opened DuckDB sessions across all lanes.
+    async fn run_maintenance_lane<R: Send + 'static>(
+        self: &Arc<Self>,
+        use_session_summary: bool,
+        cancel_token: Option<QueryCancelToken>,
+        f: impl FnOnce(&Connection) -> Result<R> + Send + 'static,
+    ) -> Result<(R, bool, Duration)> {
+        let token = cancel_token.unwrap_or_else(QueryCancelToken::new);
+        let mut cancel_on_drop = CancelOnDrop::new(token.clone());
+        let mut done_on_drop = MarkDoneOnDrop::new(token.clone());
+        let lane = if use_session_summary {
+            &self.session_summary
+        } else {
+            &self.maintenance
+        };
+        let queued_at = Instant::now();
+        let permit = tokio::select! {
+            biased;
+            _ = token.wait_cancelled() => {
+                return Err(anyhow!(QUERY_CANCELLED_MESSAGE));
+            }
+            res = Arc::clone(&lane.permit).acquire_owned() => {
+                res.map_err(|_| anyhow!("DuckLake maintenance lane closed"))?
+            }
+        };
+        if token.is_cancelled() {
+            return Err(anyhow!(QUERY_CANCELLED_MESSAGE));
+        }
+        let wait_elapsed = queued_at.elapsed();
+        let pool = Arc::clone(self);
+        let worker_token = token.clone();
+        let worker_done = done_on_drop.take_into_worker();
+        let handle = tokio::task::spawn_blocking(move || {
+            // Hold the lane permit inside the blocking closure so a cancelled
+            // caller cannot hand the DuckDB connection to a next caller until
+            // the interrupted C++ call unwinds.
+            let _permit = permit;
+            let _worker_done = worker_done;
+            let lane = if use_session_summary {
+                &pool.session_summary
+            } else {
+                &pool.maintenance
+            };
+            let (value, cold, checkout_elapsed) = lane.with_conn_cancellable_blocking(
+                &pool.config,
+                &pool.access,
+                Some(&worker_token),
+                f,
+            )?;
+            Ok((value, cold, wait_elapsed + checkout_elapsed))
+        });
+        let res = handle
+            .await
+            .map_err(|error| anyhow!("DuckLake maintenance blocking task join failed: {error}"))?;
+        cancel_on_drop.disarm();
+        res
+    }
+
+    /// Opened eager DuckDB sessions across writer, query, and maintenance lanes.
     pub(crate) fn session_count_for_test(&self) -> usize {
         self.writers.conns.len()
             + self.queries.shared.sessions.load(Ordering::Relaxed)
@@ -447,8 +578,9 @@ impl TableReadinessRegistry {
     }
 }
 
-pub(super) struct WriterPool {
+struct WriterPool {
     conns: Vec<Mutex<Connection>>,
+    permits: Arc<Semaphore>,
     next: AtomicUsize,
     registry: TableReadinessRegistry,
     table_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -458,14 +590,15 @@ impl WriterPool {
     fn empty() -> Self {
         Self {
             conns: Vec::new(),
+            permits: Arc::new(Semaphore::new(0)),
             next: AtomicUsize::new(0),
             registry: TableReadinessRegistry::new(),
             table_locks: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Attach sequentially: the first session initializes DuckLake metadata
-    /// tables; later ones ATTACH the already-initialized Postgres schema.
+    /// Attach sequentially. The first session initializes DuckLake metadata
+    /// tables, and later sessions attach the initialized Postgres schema.
     fn open(config: &Config, access: &DuckLakeAccess) -> Result<Self> {
         let factory = DuckLakeSessionFactory::new(config);
         let size = config.ducklake.effective_writer_pool_size();
@@ -478,13 +611,14 @@ impl WriterPool {
         }
         Ok(Self {
             conns,
+            permits: Arc::new(Semaphore::new(size)),
             next: AtomicUsize::new(0),
             registry: TableReadinessRegistry::new(),
             table_locks: Mutex::new(HashMap::new()),
         })
     }
 
-    pub(super) fn with_conn<R>(&self, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
+    fn with_conn_blocking<R>(&self, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
         let n = self.conns.len();
         if n == 0 {
             return Err(anyhow!("DuckLake writer pool is empty"));
@@ -502,19 +636,19 @@ impl WriterPool {
         f(&guard)
     }
 
-    pub(super) fn is_table_ready(&self, table_name: &str) -> bool {
+    fn is_table_ready(&self, table_name: &str) -> bool {
         self.registry.is_ready(table_name)
     }
 
-    pub(super) fn mark_table_ready(&self, table_name: &str) {
+    fn mark_table_ready(&self, table_name: &str) {
         self.registry.mark_ready(table_name);
     }
 
-    pub(super) fn clear_ready(&self) {
+    fn clear_ready(&self) {
         self.registry.clear();
     }
 
-    pub(super) fn table_lock(&self, table_name: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn table_lock(&self, table_name: &str) -> Arc<tokio::sync::Mutex<()>> {
         lock_ignoring_poison(&self.table_locks)
             .entry(table_name.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
@@ -528,12 +662,16 @@ struct MaintenanceSession {
 }
 
 struct MaintenanceLane {
+    permit: Arc<Semaphore>,
+    open: AtomicBool,
     session: Mutex<MaintenanceSession>,
 }
 
 impl MaintenanceLane {
     fn empty() -> Self {
         Self {
+            permit: Arc::new(Semaphore::new(1)),
+            open: AtomicBool::new(false),
             session: Mutex::new(MaintenanceSession {
                 conn: None,
                 cold: true,
@@ -542,9 +680,12 @@ impl MaintenanceLane {
     }
 
     fn open(config: &Config, access: &DuckLakeAccess) -> Result<Self> {
+        let conn = Self::open_attached(config, access)?;
         Ok(Self {
+            permit: Arc::new(Semaphore::new(1)),
+            open: AtomicBool::new(true),
             session: Mutex::new(MaintenanceSession {
-                conn: Some(Self::open_attached(config, access)?),
+                conn: Some(conn),
                 cold: true,
             }),
         })
@@ -572,19 +713,10 @@ impl MaintenanceLane {
     }
 
     fn is_open(&self) -> bool {
-        lock_ignoring_poison(&self.session).conn.is_some()
+        self.open.load(Ordering::Acquire)
     }
 
-    fn with_conn<R>(
-        &self,
-        config: &Config,
-        access: &DuckLakeAccess,
-        f: impl FnOnce(&Connection) -> Result<R>,
-    ) -> Result<(R, bool, Duration)> {
-        self.with_conn_cancellable(config, access, None, f)
-    }
-
-    fn with_conn_cancellable<R>(
+    fn with_conn_cancellable_blocking<R>(
         &self,
         config: &Config,
         access: &DuckLakeAccess,
@@ -604,6 +736,7 @@ impl MaintenanceLane {
         if session.conn.is_none() {
             session.conn = Some(Self::open_attached(config, access)?);
             session.cold = true;
+            self.open.store(true, Ordering::Release);
         }
         let cold = std::mem::take(&mut session.cold);
         let checkout = started.elapsed();
@@ -622,6 +755,7 @@ impl MaintenanceLane {
                     || msg.contains("not open")
                 {
                     session.conn = None;
+                    self.open.store(false, Ordering::Release);
                 }
                 Err(err)
             }
@@ -746,6 +880,8 @@ struct SlotCell {
 
 struct QueryLaneShared {
     cells: Mutex<Vec<SlotCell>>,
+    interrupts: Mutex<Vec<Option<Arc<InterruptHandle>>>>,
+    shutting_down: AtomicBool,
     permits: Arc<Semaphore>,
     sessions: AtomicUsize,
 }
@@ -817,6 +953,8 @@ impl QuerySlot {
     }
 
     fn install_session(&mut self, session: Option<QuerySession>) {
+        let interrupt = session.as_ref().map(|s| Arc::clone(&s.interrupt_handle));
+        lock_ignoring_poison(&self.lane.interrupts)[self.index] = interrupt;
         match (self.session.is_some(), session.is_some()) {
             (false, true) => {
                 self.lane.sessions.fetch_add(1, Ordering::Relaxed);
@@ -913,6 +1051,8 @@ impl QueryLane {
         Self {
             shared: Arc::new(QueryLaneShared {
                 cells: Mutex::new(Vec::new()),
+                interrupts: Mutex::new(Vec::new()),
+                shutting_down: AtomicBool::new(false),
                 permits: Arc::new(Semaphore::new(0)),
                 sessions: AtomicUsize::new(0),
             }),
@@ -932,6 +1072,8 @@ impl QueryLane {
                     })
                     .collect(),
             ),
+            interrupts: Mutex::new(vec![None; slot_count]),
+            shutting_down: AtomicBool::new(false),
             permits: Arc::new(Semaphore::new(slot_count)),
             sessions: AtomicUsize::new(0),
         });
@@ -1020,19 +1162,61 @@ impl QueryLane {
         ))
     }
 
+    fn interrupt_all(&self) {
+        let handles: Vec<Arc<InterruptHandle>> = lock_ignoring_poison(&self.shared.interrupts)
+            .iter()
+            .filter_map(|h| h.as_ref().map(Arc::clone))
+            .collect();
+        for handle in handles {
+            handle.interrupt();
+        }
+    }
+
     fn stop_workers(&mut self, join: bool) {
+        self.shared.shutting_down.store(true, Ordering::Release);
         for worker in &mut self.workers {
             worker.sender.take();
         }
-        for worker in &mut self.workers {
-            let Some(handle) = worker.join.take() else {
-                continue;
-            };
-            if join {
-                if let Err(err) = handle.join() {
-                    warn!("DuckDB query worker panicked during shutdown: {:?}", err);
+        self.interrupt_all();
+        if !join {
+            for worker in &mut self.workers {
+                worker.join.take();
+            }
+            return;
+        }
+        let deadline = Instant::now() + WORKER_STOP_TIMEOUT;
+        loop {
+            let mut pending = 0usize;
+            for worker in &mut self.workers {
+                let finished = worker
+                    .join
+                    .as_ref()
+                    .is_some_and(std::thread::JoinHandle::is_finished);
+                if finished {
+                    if let Some(handle) = worker.join.take() {
+                        if let Err(err) = handle.join() {
+                            warn!("DuckDB query worker panicked during shutdown: {:?}", err);
+                        }
+                    }
+                } else if worker.join.is_some() {
+                    pending += 1;
                 }
             }
+            if pending == 0 {
+                break;
+            }
+            if Instant::now() >= deadline {
+                for worker in &mut self.workers {
+                    worker.join.take();
+                }
+                warn!(
+                    "detaching {pending} DuckDB query worker thread(s) after {}s shutdown timeout",
+                    WORKER_STOP_TIMEOUT.as_secs()
+                );
+                break;
+            }
+            self.interrupt_all();
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -1110,6 +1294,9 @@ fn run_slot(
     }
     drop(ready);
     while let Some(job) = jobs.blocking_recv() {
+        if slot.lane.shutting_down.load(Ordering::Acquire) {
+            break;
+        }
         job(&mut slot);
     }
 }
@@ -1178,5 +1365,58 @@ mod tests {
         assert_eq!(d3, Duration::from_millis(40));
         assert_eq!(d4, Duration::from_millis(50));
         assert_eq!(d5, Duration::from_millis(50));
+    }
+
+    #[tokio::test]
+    async fn dropping_catalog_pool_interrupts_active_query_worker_and_returns_promptly() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let mut config = crate::test_support::file_backed_test_config(&temp);
+        config.query.max_connections = 1;
+        let scope = PhysicalScope::from_ducklake(&config.ducklake);
+        let pool = CatalogPool::open_with_lanes(
+            &config,
+            &scope,
+            None,
+            CatalogPoolLanes {
+                writer_pool: false,
+                query_lane: true,
+                maintenance_lane: false,
+            },
+        )
+        .await
+        .expect("open query pool");
+
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let pool_in_query = Arc::clone(&pool);
+        let query_task = tokio::spawn(async move {
+            pool_in_query
+                .with_query(
+                    "ws-drop",
+                    QueryCancelToken::new(),
+                    move |slot, caller, _| {
+                        slot.bind(caller).expect("bind slot");
+                        let _ = entered_tx.send(());
+                        let _ = slot
+                            .session()
+                            .expect("session")
+                            .conn
+                            .execute_batch("SELECT sum(range) FROM range(10000000000);");
+                    },
+                )
+                .await
+        });
+
+        entered_rx.await.expect("query worker entered DuckDB");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        query_task.abort();
+        let _ = query_task.await;
+
+        let started = Instant::now();
+        drop(pool);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "CatalogPool::drop must interrupt active query workers promptly, took {:?}",
+            started.elapsed()
+        );
     }
 }

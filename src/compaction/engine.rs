@@ -72,13 +72,16 @@ impl MaintenanceEngine {
         }
     }
 
-    /// Borrow the maintenance session of a physical scope's catalog pool.
-    async fn with_maintenance_conn<R>(
+    async fn with_maintenance_conn<R: Send + 'static>(
         &self,
         physical: &PhysicalScope,
-        f: impl FnOnce(&Connection) -> Result<R>,
+        f: impl FnOnce(&Connection) -> Result<R> + Send + 'static,
     ) -> Result<(R, bool, std::time::Duration)> {
-        self.sessions.pool_for(physical).await?.with_maintenance(f)
+        self.sessions
+            .pool_for(physical)
+            .await?
+            .with_maintenance(f)
+            .await
     }
 
     /// Validate every physical scope before the service reports readiness.
@@ -186,39 +189,47 @@ impl MaintenanceEngine {
         lease_lost: watch::Receiver<bool>,
     ) -> Result<()> {
         ensure_maintenance_lease_active(&lease_lost)?;
-        let lease_job = crate::compaction::PHYSICAL_SCOPE_MAINTENANCE_JOB;
-        let registry_schema = self.scope_registry.registry_schema();
-        let holder_id = token.holder_id.as_str();
+        let upsert_sql =
+            crate::sql::maintenance::scope_config_upsert_sql(self.scope_registry.registry_schema());
+        let registry_schema = self.scope_registry.registry_schema().to_owned();
+        let scope_key_owned = scope_key.to_owned();
+        let workspace_id_owned = workspace_id.to_owned();
+        let physical_owned = physical.clone();
+        let holder_id_owned = token.holder_id.clone();
         let lease_epoch = token.epoch;
+        let maint_enabled = self.config.maintenance.enabled;
+        let meta_enabled = self.config.maintenance.metadata_enabled;
+        let grace_secs = self.config.maintenance.reader_safety_grace_seconds as i64;
+        let script_lease_lost = lease_lost.clone();
         let ((), cold, open_elapsed) = self
-            .with_maintenance_conn(physical, |conn| {
+            .with_maintenance_conn(physical, move |conn| {
                 conn.execute(
-                    &crate::sql::maintenance::scope_config_upsert_sql(registry_schema),
+                    &upsert_sql,
                     duckdb::params![
-                        scope_key,
-                        physical.attach_alias(),
-                        physical.pg_namespace(),
-                        self.config.maintenance.enabled,
-                        self.config.maintenance.metadata_enabled,
-                        self.config.maintenance.reader_safety_grace_seconds as i64,
-                        Some(lease_job),
-                        Some(holder_id),
+                        scope_key_owned.as_str(),
+                        physical_owned.attach_alias(),
+                        physical_owned.pg_namespace(),
+                        maint_enabled,
+                        meta_enabled,
+                        grace_secs,
+                        Some(crate::compaction::PHYSICAL_SCOPE_MAINTENANCE_JOB),
+                        Some(holder_id_owned.as_str()),
                         lease_epoch,
                     ],
                 )?;
                 let statements =
                     crate::storage::ducklake::workspace_views::workspace_purge_statements(
                         conn,
-                        physical,
-                        workspace_id,
-                        registry_schema,
-                        scope_key,
-                        holder_id,
+                        &physical_owned,
+                        &workspace_id_owned,
+                        &registry_schema,
+                        &scope_key_owned,
+                        &holder_id_owned,
                         lease_epoch,
                     )?;
                 for sql in statements {
-                    ensure_maintenance_lease_active(&lease_lost)?;
-                    execute_maintenance_script(conn, &sql, Some(&lease_lost))?;
+                    ensure_maintenance_lease_active(&script_lease_lost)?;
+                    execute_maintenance_script(conn, &sql, Some(&script_lease_lost))?;
                 }
                 Ok(())
             })
@@ -307,6 +318,7 @@ impl MaintenanceEngine {
                 .await
                 .map_err(|_| anyhow!("unknown maintenance scope {scope_key}"))?
         };
+        self.sessions.bind_workspace(&scope_key, &physical);
         Ok(MaintenanceScope {
             scope_key,
             physical,
@@ -370,7 +382,7 @@ impl MaintenanceEngine {
             &scope.scope_key,
             &self.config,
             &scope.physical,
-            self.sessions.pool_for(&scope.physical).await?,
+            &self.sessions,
             max_sessions,
         )
         .await
@@ -405,9 +417,11 @@ impl MaintenanceEngine {
             if scope.same_warehouse_as(&default) {
                 saw_default = true;
             }
+            self.sessions.bind_workspace(&scope_id, &scope);
             scopes.push((scope_id, scope));
         }
         if !saw_default {
+            self.sessions.bind_workspace(DEFAULT_WORKSPACE_ID, &default);
             scopes.insert(0, (DEFAULT_WORKSPACE_ID.to_string(), default));
         }
         Ok(scopes)
@@ -499,28 +513,34 @@ impl MaintenanceEngine {
                 lease_epoch,
             },
         );
+        let upsert_sql =
+            crate::sql::maintenance::scope_config_upsert_sql(self.scope_registry.registry_schema());
+        let scope_key_owned = scope_key.to_owned();
+        let attach_alias = physical.attach_alias().to_owned();
+        let pg_namespace = physical.pg_namespace().to_owned();
+        let maint_enabled = self.config.maintenance.enabled;
+        let meta_enabled = self.config.maintenance.metadata_enabled || force_metadata_cleanup;
+        let grace_secs = self.config.maintenance.reader_safety_grace_seconds as i64;
+        let lease_job = lease_token.map(|_| crate::compaction::PHYSICAL_SCOPE_MAINTENANCE_JOB);
+        let lease_holder = lease_token.map(|token| token.holder_id.clone());
+        let script_lease_lost = lease_lost;
         let ((), cold, open_elapsed) = self
-            .with_maintenance_conn(physical, |conn| {
-                let lease_job =
-                    lease_token.map(|_| crate::compaction::PHYSICAL_SCOPE_MAINTENANCE_JOB);
-                let lease_holder = lease_token.map(|token| token.holder_id.as_str());
+            .with_maintenance_conn(physical, move |conn| {
                 conn.execute(
-                    &crate::sql::maintenance::scope_config_upsert_sql(
-                        self.scope_registry.registry_schema(),
-                    ),
+                    &upsert_sql,
                     duckdb::params![
-                        scope_key,
-                        physical.attach_alias(),
-                        physical.pg_namespace(),
-                        self.config.maintenance.enabled,
-                        self.config.maintenance.metadata_enabled || force_metadata_cleanup,
-                        self.config.maintenance.reader_safety_grace_seconds as i64,
+                        scope_key_owned.as_str(),
+                        attach_alias.as_str(),
+                        pg_namespace.as_str(),
+                        maint_enabled,
+                        meta_enabled,
+                        grace_secs,
                         lease_job,
-                        lease_holder,
+                        lease_holder.as_deref(),
                         lease_epoch,
                     ],
                 )?;
-                execute_maintenance_script(conn, &sql, lease_lost.as_ref())?;
+                execute_maintenance_script(conn, &sql, script_lease_lost.as_ref())?;
                 Ok(())
             })
             .await?;
@@ -565,7 +585,7 @@ fn execute_maintenance_script(
     let lease_lost = lease_lost.clone();
     let watcher_lease_lost = lease_lost.clone();
     let watcher = std::thread::spawn(move || loop {
-        if *watcher_lease_lost.borrow() {
+        if *watcher_lease_lost.borrow() || watcher_lease_lost.has_changed().is_err() {
             interrupt.interrupt();
             break;
         }
@@ -777,6 +797,7 @@ mod tests {
             })
             .await
             .expect("provision scope");
+        state.workspaces.invalidate(&ws_id);
         assert_eq!(state.workspaces.catalog_pool_count_for_test(), 0);
 
         let engine = state.workspaces.maintenance_engine().await.expect("engine");
@@ -808,16 +829,24 @@ mod tests {
             "second maintenance borrow must reuse the cached isolated CatalogPool"
         );
 
-        let _ = state
-            .workspaces
-            .workspace_for(&ws_id)
-            .await
-            .expect("bind workspace context");
         state.workspaces.invalidate(&ws_id);
         assert_eq!(
             state.workspaces.catalog_pool_count_for_test(),
             0,
-            "invalidating an isolated workspace must evict its CatalogPool"
+            "invalidating an isolated workspace without a cached facade must still evict its CatalogPool"
+        );
+
+        let resolved_again = engine
+            .resolve_scope(&ws_id)
+            .await
+            .expect("re-resolve scope");
+        let (_, cold_third, _) = engine
+            .with_maintenance_conn(&resolved_again.physical, |_| Ok(()))
+            .await
+            .expect("third maintenance borrow");
+        assert!(
+            cold_third,
+            "maintenance borrow after eviction must open a fresh session"
         );
     }
 }

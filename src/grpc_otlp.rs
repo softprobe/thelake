@@ -157,13 +157,24 @@ pub async fn run_trace_grpc_server(
     addr: std::net::SocketAddr,
     state: AppState,
 ) -> anyhow::Result<()> {
+    run_trace_grpc_server_with_shutdown(addr, state, std::future::pending()).await
+}
+
+pub async fn run_trace_grpc_server_with_shutdown<F>(
+    addr: std::net::SocketAddr,
+    state: AppState,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     if state.workspaces.control_plane().is_none() {
         anyhow::bail!("gRPC ingest requires control-plane runtime");
     }
     let svc = GrpcTraceService { state };
     Server::builder()
         .add_service(TraceServiceServer::new(svc))
-        .serve(addr)
+        .serve_with_shutdown(addr, shutdown)
         .await?;
     Ok(())
 }

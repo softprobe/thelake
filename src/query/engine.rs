@@ -7,8 +7,9 @@ use crate::storage::duckdb::cache::CacheSettings;
 #[cfg(test)]
 use crate::storage::ducklake::PhysicalScope;
 use crate::storage::ducklake::{
-    ducklake_qualified_table_name, CatalogPool, DuckLakeAccess, QueryCaller, QueryCancelToken,
-    QuerySession, QuerySlot, WorkspaceBinding, WorkspaceScopeMode, QUERY_CANCELLED_MESSAGE,
+    ducklake_qualified_table_name, CancelOnDrop, CatalogPool, DuckLakeAccess, QueryCaller,
+    QueryCancelToken, QuerySession, QuerySlot, WorkspaceBinding, WorkspaceScopeMode,
+    QUERY_CANCELLED_MESSAGE,
 };
 use crate::workspace_scope::{SharedScopeError, SharedScopeErrorCode};
 use anyhow::{anyhow, Result};
@@ -396,29 +397,6 @@ fn lock_inflight_map(inflight: &Mutex<InflightMap>) -> std::sync::MutexGuard<'_,
 
 fn lock_inflight_entry(entry: &Mutex<InflightEntry>) -> std::sync::MutexGuard<'_, InflightEntry> {
     entry.lock().unwrap_or_else(|p| p.into_inner())
-}
-
-struct CancelOnDrop {
-    token: QueryCancelToken,
-    armed: bool,
-}
-
-impl CancelOnDrop {
-    fn new(token: QueryCancelToken) -> Self {
-        Self { token, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        if self.armed {
-            self.token.cancel();
-        }
-    }
 }
 
 /// Decrements active subscriber count on caller drop; interrupts DuckDB only

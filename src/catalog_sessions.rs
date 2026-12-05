@@ -1,9 +1,9 @@
 //! Process-wide registry of [`CatalogPool`]s, owned by `WorkspaceManager`.
 //!
-//! Shared mode serves one physical catalog, so it holds exactly one pool and
-//! rejects any other scope. Isolated mode keeps a weak pool per scope: the
-//! workspace facades hold the strong references, so invalidating a workspace
-//! drops its catalog's sessions.
+//! Shared mode serves one physical catalog, so it holds one pool and rejects
+//! any other scope. Isolated mode retains one pool per physical scope so
+//! background maintenance and session-summary passes reuse attached DuckDB
+//! sessions across ticks until `WorkspaceManager::invalidate` evicts the scope.
 
 use crate::config::Config;
 use crate::roles::ThelakeRoleSet;
@@ -13,11 +13,17 @@ use crate::workspace::DuckLakeScopeResolver;
 use crate::workspace_scope::WorkspaceScopeMode;
 use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
+
+struct IsolatedRegistry {
+    pools: HashMap<ScopeId, Arc<CatalogPool>>,
+    by_workspace: HashMap<String, ScopeId>,
+    evict_epoch: u64,
+}
 
 enum Registry {
     Shared(OnceLock<Arc<CatalogPool>>),
-    Isolated(Mutex<HashMap<ScopeId, Weak<CatalogPool>>>),
+    Isolated(Mutex<IsolatedRegistry>),
 }
 
 struct Inner {
@@ -48,7 +54,11 @@ impl CatalogSessions {
     ) -> Self {
         let registry = match config.ducklake.workspace_scope_mode {
             WorkspaceScopeMode::Shared => Registry::Shared(OnceLock::new()),
-            WorkspaceScopeMode::Isolated => Registry::Isolated(Mutex::new(HashMap::new())),
+            WorkspaceScopeMode::Isolated => Registry::Isolated(Mutex::new(IsolatedRegistry {
+                pools: HashMap::new(),
+                by_workspace: HashMap::new(),
+                evict_epoch: 0,
+            })),
         };
         Self {
             inner: Arc::new(Inner {
@@ -80,27 +90,68 @@ impl CatalogSessions {
                 let pool = self.create(scope).await?;
                 Ok(Arc::clone(cell.get_or_init(|| pool)))
             }
-            Registry::Isolated(pools) => {
+            Registry::Isolated(reg) => {
                 let id = scope.id();
-                if let Some(pool) = live_pool(pools, &id) {
+                if let Some(pool) = live_pool(reg, &id) {
                     return Ok(pool);
                 }
                 let _creating = self.inner.creating.lock().await;
-                if let Some(pool) = live_pool(pools, &id) {
-                    return Ok(pool);
-                }
+                let epoch = {
+                    let reg = reg.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(pool) = reg.pools.get(&id).cloned() {
+                        return Ok(pool);
+                    }
+                    reg.evict_epoch
+                };
                 let pool = self.create(scope).await?;
-                let mut pools = pools.lock().unwrap_or_else(|p| p.into_inner());
-                pools.retain(|_, weak| weak.strong_count() > 0);
-                pools.insert(id, Arc::downgrade(&pool));
+                let mut reg = reg.lock().unwrap_or_else(|p| p.into_inner());
+                if reg.evict_epoch == epoch {
+                    reg.pools.insert(id, Arc::clone(&pool));
+                }
                 Ok(pool)
             }
         }
     }
 
+    pub(crate) fn bind_workspace(&self, workspace_id: &str, scope: &PhysicalScope) {
+        if let Registry::Isolated(reg) = &self.inner.registry {
+            let bound_id = crate::workspace_scope::effective_workspace_id(workspace_id);
+            let mut reg = reg.lock().unwrap_or_else(|p| p.into_inner());
+            let next_id = scope.id();
+            if let Some(prev_id) = reg
+                .by_workspace
+                .insert(bound_id.to_string(), next_id.clone())
+            {
+                if prev_id != next_id {
+                    reg.pools.remove(&prev_id);
+                    reg.evict_epoch = reg.evict_epoch.wrapping_add(1);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn evict(&self, scope: &PhysicalScope) {
+        if let Registry::Isolated(reg) = &self.inner.registry {
+            let mut reg = reg.lock().unwrap_or_else(|p| p.into_inner());
+            reg.pools.remove(&scope.id());
+            reg.evict_epoch = reg.evict_epoch.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn evict_workspace(&self, workspace_id: &str) {
+        if let Registry::Isolated(reg) = &self.inner.registry {
+            let bound_id = crate::workspace_scope::effective_workspace_id(workspace_id);
+            let mut reg = reg.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(id) = reg.by_workspace.remove(bound_id) {
+                reg.pools.remove(&id);
+            }
+            reg.evict_epoch = reg.evict_epoch.wrapping_add(1);
+        }
+    }
+
     /// The dev reset belongs to the first pool open on this registry. A second
-    /// workspace, and a later reopen after the last facade drops the pool,
-    /// must not wipe the lake. A new `CatalogSessions` still resets once.
+    /// workspace, and a later reopen after eviction, must not wipe the lake. A
+    /// new `CatalogSessions` still resets once.
     async fn create(&self, scope: &PhysicalScope) -> Result<Arc<CatalogPool>> {
         let already_reset = self
             .inner
@@ -140,11 +191,12 @@ impl CatalogSessions {
     fn live_pools(&self) -> Vec<Arc<CatalogPool>> {
         match &self.inner.registry {
             Registry::Shared(cell) => cell.get().cloned().into_iter().collect(),
-            Registry::Isolated(pools) => pools
+            Registry::Isolated(reg) => reg
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
+                .pools
                 .values()
-                .filter_map(Weak::upgrade)
+                .cloned()
                 .collect(),
         }
     }
@@ -161,13 +213,10 @@ impl CatalogSessions {
     }
 }
 
-fn live_pool(
-    pools: &Mutex<HashMap<ScopeId, Weak<CatalogPool>>>,
-    id: &ScopeId,
-) -> Option<Arc<CatalogPool>> {
-    pools
-        .lock()
+fn live_pool(reg: &Mutex<IsolatedRegistry>, id: &ScopeId) -> Option<Arc<CatalogPool>> {
+    reg.lock()
         .unwrap_or_else(|p| p.into_inner())
+        .pools
         .get(id)
-        .and_then(Weak::upgrade)
+        .cloned()
 }

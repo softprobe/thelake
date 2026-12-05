@@ -26,45 +26,42 @@ fn json_u64(v: &Value) -> u64 {
 }
 
 /// Periodically refresh inventory + process gauges for cached engines.
-pub fn spawn_inventory_loop(state: AppState, interval_secs: u64) {
+pub async fn run_inventory_loop(state: AppState, interval_secs: u64) {
     // Floor at 60s: sub-minute open+attach scrapes pegged one core once tenants
     // were cached (demo Softprobe sat at ~100% CPU with no OTLP/Grafana).
     let interval = std::time::Duration::from_secs(interval_secs.max(60));
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            ticker.tick().await;
-            super::instruments::refresh_process_gauges();
-            gauge_store::WRITER_POOL_SIZE.store(
-                state.workspaces.config().ducklake.writer_pool_size,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            // Interval fires immediately; skip DuckDB attach on that first tick so
-            // Softprobe is not pegged at startup / after every process restart.
-            static SKIP_FIRST: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(true);
-            if SKIP_FIRST.swap(false, std::sync::atomic::Ordering::Relaxed) {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        super::instruments::refresh_process_gauges();
+        gauge_store::WRITER_POOL_SIZE.store(
+            state.workspaces.config().ducklake.writer_pool_size,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        // Interval fires immediately; skip DuckDB attach on that first tick so
+        // Softprobe is not pegged at startup / after every process restart.
+        static SKIP_FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        if SKIP_FIRST.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            continue;
+        }
+        let workspaces = state.workspaces.list_cached_workspace_ids();
+        for workspace in workspaces {
+            if workspace.trim().is_empty() {
                 continue;
             }
-            let workspaces = state.workspaces.list_cached_workspace_ids();
-            for workspace in workspaces {
-                if workspace.trim().is_empty() {
-                    continue;
-                }
-                // Ops scope inventory feeds the same writer; skip the feedback loop.
-                if crate::self_monitoring::is_reserved_workspace_id(&workspace) {
-                    continue;
-                }
-                let Ok(ws) = state.workspaces.workspace_for(&workspace).await else {
-                    continue;
-                };
-                // One attach per workspace (not per SQL) — each uninstrumented query
-                // used to open+INSTALL+ATTACH and dominated Softprobe CPU.
-                scrape_workspace(ws.as_ref()).await;
+            // Ops scope inventory feeds the same writer; skip the feedback loop.
+            if crate::self_monitoring::is_reserved_workspace_id(&workspace) {
+                continue;
             }
+            let Ok(ws) = state.workspaces.workspace_for(&workspace).await else {
+                continue;
+            };
+            // One attach per workspace rather than per SQL statement. Each
+            // uninstrumented query used to open, install, and attach on its own.
+            scrape_workspace(ws.as_ref()).await;
         }
-    });
+    }
 }
 
 async fn scrape_workspace(ws: &crate::workspace::WorkspaceContext) {
