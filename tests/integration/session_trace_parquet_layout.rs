@@ -15,6 +15,8 @@ const UNASSIGNED_WINDOW_EXPLAIN_SQL: &str =
     include_str!("../fixtures/session_trace_parquet_unassigned_window_explain.sql");
 const SESSION_EXPLAIN_SQL: &str =
     include_str!("../fixtures/session_trace_parquet_session_explain.sql");
+const SINGLE_THREAD_SQL: &str = include_str!("../fixtures/session_trace_parquet_single_thread.sql");
+const PHYSICAL_ROWS_SQL: &str = include_str!("../fixtures/session_trace_parquet_physical_rows.sql");
 
 #[derive(Debug, Clone)]
 struct RowGroupStats {
@@ -379,7 +381,7 @@ async fn flushed_parquet_splits_row_groups_and_sorts_by_session_timestamp_trace(
     );
 
     let conn = duckdb::Connection::open_in_memory().expect("in-memory duckdb");
-    conn.execute_batch("PRAGMA threads=1;")
+    conn.execute_batch(SINGLE_THREAD_SQL)
         .expect("set single thread for physical scan order");
 
     let mut total_rows = 0i64;
@@ -423,7 +425,7 @@ async fn flushed_parquet_splits_row_groups_and_sorts_by_session_timestamp_trace(
             for pair in pure_unassigned.windows(2) {
                 assert!(
                     pair[0].ts_max <= pair[1].ts_min,
-                    "unassigned row groups must sort by timestamp before trace_id in {flushed_parquet}: {:?} vs {:?}",
+                    "unassigned row-group timestamp bounds must be non-decreasing in {flushed_parquet}: {:?} vs {:?}",
                     pair[0],
                     pair[1]
                 );
@@ -431,7 +433,7 @@ async fn flushed_parquet_splits_row_groups_and_sorts_by_session_timestamp_trace(
         }
 
         let mut stmt = conn
-            .prepare("SELECT session_id, epoch_ns(timestamp), trace_id FROM read_parquet(?)")
+            .prepare(PHYSICAL_ROWS_SQL)
             .expect("prepare physical row scan");
         let rows = stmt
             .query_map([flushed_parquet], |row| {
