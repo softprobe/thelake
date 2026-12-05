@@ -175,7 +175,7 @@ spec:
 EOF
 
 echo "[bench] waiting for in-cluster job/thelake-bench-driver (sessions=${SESSIONS}, batch=${BATCH_SESSIONS}, days=${DAYS}, concurrency=${CONCURRENCY})..."
-DEADLINE=$(( $(date +%s) + 1200 ))
+DEADLINE=$(( $(date +%s) + 2400 ))
 SAMPLE_TICK=0
 while true; do
   COMPLETE=$(kubectl -n "${NS}" get job thelake-bench-driver -o jsonpath='{.status.conditions[?(@.type=="Complete")].status}' 2>/dev/null || true)
@@ -242,6 +242,65 @@ echo "[metrics] collecting GCS size, pod resource usage, and PostgreSQL stats...
     FROM pg_stat_user_tables
     ORDER BY pg_total_relation_size(relid) DESC
     LIMIT 15;
+  " 2>&1 || true
+  echo ""
+  echo "=== Compaction outcomes (thelake_bench.maintenance_outcome) ==="
+  kubectl exec -n "${NS}" thelake-postgres-0 -- psql -U ducklake -d ducklake -c "
+    SELECT scope_key, pass_started_at, table_name, action, status, files_processed, files_created
+    FROM thelake_bench.maintenance_outcome
+    ORDER BY pass_started_at DESC, table_name
+    LIMIT 30;
+  " 2>&1 || true
+  echo ""
+  echo "=== Small-file & partition stats (ducklake_data_file) ==="
+  kubectl exec -n "${NS}" thelake-postgres-0 -- psql -U ducklake -d ducklake -c "
+    DO \$\$
+    DECLARE
+      s text;
+    BEGIN
+      FOR s IN
+        SELECT table_schema FROM information_schema.tables
+        WHERE table_name = 'ducklake_data_file' AND table_schema LIKE 'bench_%'
+      LOOP
+        RAISE NOTICE '=== Schema: % ===', s;
+        EXECUTE format('CREATE OR REPLACE TEMP VIEW _v_df AS SELECT * FROM %I.ducklake_data_file', s);
+      END LOOP;
+    END \$\$;
+    SELECT
+      count(*) FILTER (WHERE end_snapshot IS NULL) AS active_files,
+      count(*) FILTER (WHERE end_snapshot IS NOT NULL) AS expired_files,
+      round(sum(file_size_bytes) FILTER (WHERE end_snapshot IS NULL) / 1048576.0, 2) AS active_mb,
+      round(min(file_size_bytes) FILTER (WHERE end_snapshot IS NULL) / 1048576.0, 2) AS min_mb,
+      round((percentile_cont(0.5) WITHIN GROUP (ORDER BY file_size_bytes) FILTER (WHERE end_snapshot IS NULL)) / 1048576.0, 2) AS p50_mb,
+      round((percentile_cont(0.95) WITHIN GROUP (ORDER BY file_size_bytes) FILTER (WHERE end_snapshot IS NULL)) / 1048576.0, 2) AS p95_mb,
+      round(max(file_size_bytes) FILTER (WHERE end_snapshot IS NULL) / 1048576.0, 2) AS max_mb
+    FROM _v_df;
+    SELECT
+      CASE
+        WHEN file_size_bytes < 1048576 THEN '<1MB'
+        WHEN file_size_bytes < 10485760 THEN '1-10MB'
+        WHEN file_size_bytes < 52428800 THEN '10-50MB'
+        WHEN file_size_bytes < 104857600 THEN '50-100MB'
+        ELSE '>=100MB'
+      END AS size_bucket,
+      count(*) AS files,
+      round(sum(file_size_bytes) / 1048576.0, 2) AS total_mb,
+      sum(record_count) AS total_rows
+    FROM _v_df
+    WHERE end_snapshot IS NULL
+    GROUP BY 1
+    ORDER BY min(file_size_bytes);
+    SELECT
+      regexp_replace(path, '/[^/]+$', '') AS partition_dir,
+      count(*) FILTER (WHERE end_snapshot IS NULL) AS active_files,
+      count(*) FILTER (WHERE end_snapshot IS NOT NULL) AS expired_files,
+      round(sum(file_size_bytes) FILTER (WHERE end_snapshot IS NULL) / 1048576.0, 2) AS active_mb,
+      round(avg(file_size_bytes) FILTER (WHERE end_snapshot IS NULL) / 1048576.0, 2) AS avg_mb,
+      sum(record_count) FILTER (WHERE end_snapshot IS NULL) AS active_rows
+    FROM _v_df
+    GROUP BY 1
+    ORDER BY 1 DESC
+    LIMIT 20;
   " 2>&1 || true
 } | tee "${METRICS_OUT}"
 
