@@ -1,0 +1,187 @@
+=== GCS total size (gs://softprobe-thelake/bench/20261205-070055-865958) ===
+3179821874   gs://softprobe-thelake/bench/20261205-070055-865958
+
+=== kubectl top pods (thelake-bench-20261205-070055-865958) ===
+NAME                              CPU(cores)   MEMORY(bytes)   
+thelake-postgres-0                40m          268Mi           
+thelake-reader-74b876cfc8-2dtr2   789m         4820Mi          
+thelake-reader-74b876cfc8-xxr99   330m         5004Mi          
+thelake-writer-7b8969d58b-9pddf   1170m        2316Mi          
+thelake-writer-7b8969d58b-dpc9m   1m           1480Mi          
+thelake-writer-7b8969d58b-kmgmp   8m           462Mi           
+thelake-writer-7b8969d58b-qb2xv   8m           1947Mi          
+
+=== kubectl get pods (thelake-bench-20261205-070055-865958) ===
+NAME                              READY   STATUS      RESTARTS      AGE   IP               NODE                                                  NOMINATED NODE   READINESS GATES
+thelake-bench-driver-pglw7        0/1     Completed   0             14m   192.168.20.66    gk3-sp-k8s-1-autopilot-c-nap-d15umy1s-6235bdee-8kt7   <none>           <none>
+thelake-postgres-0                1/1     Running     0             17m   192.168.17.131   gk3-sp-k8s-1-autopilot-c-nap-n4qve99e-8ab03e39-xksx   <none>           <none>
+thelake-reader-74b876cfc8-2dtr2   1/1     Running     2 (14m ago)   17m   192.168.16.131   gk3-sp-k8s-1-autopilot-c-nap-n4qve99e-8ab03e39-9xfq   <none>           <none>
+thelake-reader-74b876cfc8-xxr99   1/1     Running     1 (15m ago)   17m   192.168.18.66    gk3-sp-k8s-1-autopilot-c-nap-n4qve99e-cf844b45-nkqx   <none>           <none>
+thelake-writer-7b8969d58b-9pddf   1/1     Running     3 (15m ago)   17m   192.168.17.81    gk3-sp-k8s-1-autopilot-c-nap-n4qve99e-6a186169-cvzt   <none>           <none>
+thelake-writer-7b8969d58b-dpc9m   1/1     Running     2 (14m ago)   17m   192.168.18.130   gk3-sp-k8s-1-autopilot-c-nap-n4qve99e-cf844b45-m5cb   <none>           <none>
+thelake-writer-7b8969d58b-kmgmp   1/1     Running     2 (15m ago)   17m   192.168.18.2     gk3-sp-k8s-1-autopilot-c-nap-n4qve99e-d131a06a-fbp8   <none>           <none>
+thelake-writer-7b8969d58b-qb2xv   1/1     Running     1 (15m ago)   17m   192.168.17.194   gk3-sp-k8s-1-autopilot-c-nap-n4qve99e-d131a06a-hxjc   <none>           <none>
+
+=== Pod termination / restart diagnostics (thelake-bench-20261205-070055-865958) ===
+thelake-bench-driver-pglw7 restarts=0 lastReason= exitCode=
+thelake-postgres-0 restarts=0 lastReason= exitCode=
+thelake-reader-74b876cfc8-2dtr2 restarts=2 lastReason=Error exitCode=137
+thelake-reader-74b876cfc8-xxr99 restarts=1 lastReason=Error exitCode=1
+thelake-writer-7b8969d58b-9pddf restarts=3 lastReason=Error exitCode=1
+thelake-writer-7b8969d58b-dpc9m restarts=2 lastReason=Error exitCode=137
+thelake-writer-7b8969d58b-kmgmp restarts=2 lastReason=Error exitCode=1
+thelake-writer-7b8969d58b-qb2xv restarts=1 lastReason=Error exitCode=1
+
+=== Writer logs (tail 30) ===
+Possible solutions:
+* Reducing the number of threads (SET threads=X)
+* Disabling insertion-order preservation (SET preserve_insertion_order=false)
+* Increasing the memory limit (SET memory_limit='...GB')
+
+See also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads [3mjob[0m[2m=[0m"physical_scope_maintenance" [3mscope[0m[2m=[0mducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=*** sslmode=disable79:gs://softprobe-thelake/bench/20261205-070055-865958/bench_prom_d868049029a04e9315:softprobe_bench27:bench_prom_d868049029a04e93
+[2m2026-12-05T07:18:12.670024Z[0m [33m WARN[0m [2msoftprobe_runtime::async_jobs[0m[2m:[0m job failed: maintenance SQL script failed: Out of Memory Error: failed to allocate data of size 2.0 MiB (1.8 GiB/1.8 GiB used)
+
+Possible solutions:
+* Reducing the number of threads (SET threads=X)
+* Disabling insertion-order preservation (SET preserve_insertion_order=false)
+* Increasing the memory limit (SET memory_limit='...GB')
+
+See also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads [3mjob[0m[2m=[0m"physical_scope_maintenance" [3mscope[0m[2m=[0mducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=*** sslmode=disable79:gs://softprobe-thelake/bench/20261205-070055-865958/bench_prom_d868049029a04e9315:softprobe_bench27:bench_prom_d868049029a04e93
+[2m2026-12-05T07:18:17.518455Z[0m [33m WARN[0m [2msoftprobe_runtime::async_jobs[0m[2m:[0m job failed: maintenance SQL script failed: Out of Memory Error: failed to allocate data of size 1.0 MiB (1.8 GiB/1.8 GiB used)
+
+Possible solutions:
+* Reducing the number of threads (SET threads=X)
+* Disabling insertion-order preservation (SET preserve_insertion_order=false)
+* Increasing the memory limit (SET memory_limit='...GB')
+
+See also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads [3mjob[0m[2m=[0m"physical_scope_maintenance" [3mscope[0m[2m=[0mducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=*** sslmode=disable79:gs://softprobe-thelake/bench/20261205-070055-865958/bench_prom_d868049029a04e9315:softprobe_bench27:bench_prom_d868049029a04e93
+[2m2026-12-05T07:18:22.587644Z[0m [33m WARN[0m [2msoftprobe_runtime::async_jobs[0m[2m:[0m job failed: maintenance SQL script failed: Out of Memory Error: could not allocate block of size 256.0 KiB (1.8 GiB/1.8 GiB used)
+
+Possible solutions:
+* Reducing the number of threads (SET threads=X)
+* Disabling insertion-order preservation (SET preserve_insertion_order=false)
+* Increasing the memory limit (SET memory_limit='...GB')
+
+See also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads [3mjob[0m[2m=[0m"physical_scope_maintenance" [3mscope[0m[2m=[0mducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=*** sslmode=disable79:gs://softprobe-thelake/bench/20261205-070055-865958/bench_prom_d868049029a04e9315:softprobe_bench27:bench_prom_d868049029a04e93
+Possible solutions:
+* Reducing the number of threads (SET threads=X)
+* Disabling insertion-order preservation (SET preserve_insertion_order=false)
+* Increasing the memory limit (SET memory_limit='...GB')
+
+See also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads [3mjob[0m[2m=[0m"physical_scope_maintenance" [3mscope[0m[2m=[0mducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=*** sslmode=disable79:gs://softprobe-thelake/bench/20261205-070055-865958/bench_prom_d868049029a04e9315:softprobe_bench27:bench_prom_d868049029a04e93
+[2m2026-12-05T07:16:36.524642Z[0m [33m WARN[0m [2msoftprobe_runtime::async_jobs[0m[2m:[0m job failed: maintenance SQL script failed: Out of Memory Error: could not allocate block of size 256.0 KiB (1.8 GiB/1.8 GiB used)
+
+Possible solutions:
+* Reducing the number of threads (SET threads=X)
+* Disabling insertion-order preservation (SET preserve_insertion_order=false)
+* Increasing the memory limit (SET memory_limit='...GB')
+
+See also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads [3mjob[0m[2m=[0m"physical_scope_maintenance" [3mscope[0m[2m=[0mducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=*** sslmode=disable79:gs://softprobe-thelake/bench/20261205-070055-865958/bench_prom_d868049029a04e9315:softprobe_bench27:bench_prom_d868049029a04e93
+[2m2026-12-05T07:16:46.801183Z[0m [33m WARN[0m [2msoftprobe_runtime::async_jobs[0m[2m:[0m job failed: maintenance SQL script failed: Out of Memory Error: failed to allocate data of size 1.0 MiB (1.8 GiB/1.8 GiB used)
+
+Possible solutions:
+* Reducing the number of threads (SET threads=X)
+* Disabling insertion-order preservation (SET preserve_insertion_order=false)
+* Increasing the memory limit (SET memory_limit='...GB')
+
+See also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads [3mjob[0m[2m=[0m"physical_scope_maintenance" [3mscope[0m[2m=[0mducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=*** sslmode=disable79:gs://softprobe-thelake/bench/20261205-070055-865958/bench_prom_d868049029a04e9315:softprobe_bench27:bench_prom_d868049029a04e93
+[2m2026-12-05T07:16:49.135003Z[0m [33m WARN[0m [2msoftprobe_runtime::async_jobs[0m[2m:[0m job failed: maintenance SQL script failed: Out of Memory Error: could not allocate block of size 256.0 KiB (1.8 GiB/1.8 GiB used)
+
+Possible solutions:
+* Reducing the number of threads (SET threads=X)
+* Disabling insertion-order preservation (SET preserve_insertion_order=false)
+* Increasing the memory limit (SET memory_limit='...GB')
+
+See also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads [3mjob[0m[2m=[0m"physical_scope_maintenance" [3mscope[0m[2m=[0mducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=*** sslmode=disable79:gs://softprobe-thelake/bench/20261205-070055-865958/bench_prom_d868049029a04e9315:softprobe_bench27:bench_prom_d868049029a04e93
+[2m2026-12-05T07:06:17.462655Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325072 bytes)
+[2m2026-12-05T07:06:17.462578Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325072 bytes)
+[2m2026-12-05T07:06:17.462791Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325072 bytes)
+[2m2026-12-05T07:06:17.462886Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325008 bytes)
+[2m2026-12-05T07:06:17.462921Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325040 bytes)
+[2m2026-12-05T07:06:17.463036Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325040 bytes)
+[2m2026-12-05T07:06:17.463199Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325008 bytes)
+[2m2026-12-05T07:06:17.997854Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::writer[0m[2m:[0m direct_parquet_ingest [3mtable[0m[2m=[0m"traces" [3mrows[0m[2m=[0m2080 [3mparquet_bytes[0m[2m=[0m103352505 [3mencode_ms[0m[2m=[0m325 [3mupload_ms[0m[2m=[0m2404 [3mregister_ms[0m[2m=[0m336 [3mtotal_ms[0m[2m=[0m3066
+[2m2026-12-05T07:06:18.001669Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325008 bytes)
+[2m2026-12-05T07:06:18.002691Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325008 bytes)
+[2m2026-12-05T07:06:18.003618Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325040 bytes)
+[2m2026-12-05T07:06:18.004395Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325040 bytes)
+[2m2026-12-05T07:06:18.005223Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325040 bytes)
+[2m2026-12-05T07:06:18.006032Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325072 bytes)
+[2m2026-12-05T07:06:18.006831Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325040 bytes)
+[2m2026-12-05T07:06:18.007673Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325040 bytes)
+[2m2026-12-05T07:06:18.008381Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325072 bytes)
+[2m2026-12-05T07:06:18.009136Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325040 bytes)
+[2m2026-12-05T07:06:18.009944Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325040 bytes)
+[2m2026-12-05T07:06:18.010740Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325008 bytes)
+[2m2026-12-05T07:06:18.011346Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325072 bytes)
+[2m2026-12-05T07:06:18.891469Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::writer[0m[2m:[0m direct_parquet_ingest [3mtable[0m[2m=[0m"traces" [3mrows[0m[2m=[0m2080 [3mparquet_bytes[0m[2m=[0m103344022 [3mencode_ms[0m[2m=[0m357 [3mupload_ms[0m[2m=[0m729 [3mregister_ms[0m[2m=[0m212 [3mtotal_ms[0m[2m=[0m1299
+[2m2026-12-05T07:06:18.895330Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325072 bytes)
+[2m2026-12-05T07:06:18.895475Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325072 bytes)
+[2m2026-12-05T07:06:18.895612Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325008 bytes)
+[2m2026-12-05T07:06:18.895905Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325040 bytes)
+[2m2026-12-05T07:06:18.896053Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 160 spans from OTLP request (5325040 bytes)
+[2m2026-12-05T07:06:19.424593Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::writer[0m[2m:[0m direct_parquet_ingest [3mtable[0m[2m=[0m"traces" [3mrows[0m[2m=[0m2080 [3mparquet_bytes[0m[2m=[0m103343230 [3mencode_ms[0m[2m=[0m338 [3mupload_ms[0m[2m=[0m644 [3mregister_ms[0m[2m=[0m326 [3mtotal_ms[0m[2m=[0m1309
+[2m2026-12-05T07:06:20.233608Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::writer[0m[2m:[0m direct_parquet_ingest [3mtable[0m[2m=[0m"traces" [3mrows[0m[2m=[0m2080 [3mparquet_bytes[0m[2m=[0m103333441 [3mencode_ms[0m[2m=[0m318 [3mupload_ms[0m[2m=[0m790 [3mregister_ms[0m[2m=[0m109 [3mtotal_ms[0m[2m=[0m1219
+[2m2026-12-05T07:06:22.184028Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::writer[0m[2m:[0m direct_parquet_ingest [3mtable[0m[2m=[0m"traces" [3mrows[0m[2m=[0m800 [3mparquet_bytes[0m[2m=[0m39753711 [3mencode_ms[0m[2m=[0m144 [3mupload_ms[0m[2m=[0m450 [3mregister_ms[0m[2m=[0m262 [3mtotal_ms[0m[2m=[0m857
+Possible solutions:
+* Reducing the number of threads (SET threads=X)
+* Disabling insertion-order preservation (SET preserve_insertion_order=false)
+* Increasing the memory limit (SET memory_limit='...GB')
+
+See also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads [3mjob[0m[2m=[0m"physical_scope_maintenance" [3mscope[0m[2m=[0mducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=*** sslmode=disable79:gs://softprobe-thelake/bench/20261205-070055-865958/bench_prom_d868049029a04e9315:softprobe_bench27:bench_prom_d868049029a04e93
+[2m2026-12-05T07:16:23.946859Z[0m [33m WARN[0m [2msoftprobe_runtime::async_jobs[0m[2m:[0m job failed: maintenance SQL script failed: Out of Memory Error: could not allocate block of size 256.0 KiB (1.8 GiB/1.8 GiB used)
+
+Possible solutions:
+* Reducing the number of threads (SET threads=X)
+* Disabling insertion-order preservation (SET preserve_insertion_order=false)
+* Increasing the memory limit (SET memory_limit='...GB')
+
+See also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads [3mjob[0m[2m=[0m"physical_scope_maintenance" [3mscope[0m[2m=[0mducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=*** sslmode=disable79:gs://softprobe-thelake/bench/20261205-070055-865958/bench_prom_d868049029a04e9315:softprobe_bench27:bench_prom_d868049029a04e93
+[2m2026-12-05T07:16:29.099789Z[0m [33m WARN[0m [2msoftprobe_runtime::async_jobs[0m[2m:[0m job failed: maintenance SQL script failed: Out of Memory Error: failed to allocate data of size 2.0 MiB (1.8 GiB/1.8 GiB used)
+
+Possible solutions:
+* Reducing the number of threads (SET threads=X)
+* Disabling insertion-order preservation (SET preserve_insertion_order=false)
+* Increasing the memory limit (SET memory_limit='...GB')
+
+See also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads [3mjob[0m[2m=[0m"physical_scope_maintenance" [3mscope[0m[2m=[0mducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=*** sslmode=disable79:gs://softprobe-thelake/bench/20261205-070055-865958/bench_prom_d868049029a04e9315:softprobe_bench27:bench_prom_d868049029a04e93
+[2m2026-12-05T07:16:38.724259Z[0m [33m WARN[0m [2msoftprobe_runtime::async_jobs[0m[2m:[0m job failed: maintenance SQL script failed: Out of Memory Error: could not allocate block of size 256.0 KiB (1.8 GiB/1.8 GiB used)
+
+Possible solutions:
+* Reducing the number of threads (SET threads=X)
+* Disabling insertion-order preservation (SET preserve_insertion_order=false)
+* Increasing the memory limit (SET memory_limit='...GB')
+
+See also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads [3mjob[0m[2m=[0m"physical_scope_maintenance" [3mscope[0m[2m=[0mducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=*** sslmode=disable79:gs://softprobe-thelake/bench/20261205-070055-865958/bench_prom_d868049029a04e9315:softprobe_bench27:bench_prom_d868049029a04e93
+
+=== PostgreSQL stats ===
+ state  | wait_event_type | wait_event | count 
+--------+-----------------+------------+-------
+ idle   | Client          | ClientRead |    30
+ active |                 |            |     1
+(2 rows)
+
+ db_size | xact_commit | xact_rollback | blks_read | blks_hit | tup_returned | tup_fetched | tup_inserted 
+---------+-------------+---------------+-----------+----------+--------------+-------------+--------------
+ 13 MB   |      123033 |            43 |       519 |  2457466 |     34024380 |      915064 |        26504
+(1 row)
+
+         schemaname          |            relname            | total_size | n_live_tup 
+-----------------------------+-------------------------------+------------+------------
+ bench_prom_d868049029a04e93 | session_summary               | 1472 kB    |       2000
+ bench_prom_d868049029a04e93 | ducklake_file_column_stats    | 328 kB     |       1938
+ bench_prom_d868049029a04e93 | session_summary_dirty         | 304 kB     |          0
+ bench_prom_d868049029a04e93 | ducklake_table_column_stats   | 128 kB     |         38
+ thelake_bench               | maintenance_scope_config      | 128 kB     |          2
+ bench_prom_d868049029a04e93 | tag_value_index               | 120 kB     |        171
+ bench_prom_d868049029a04e93 | ducklake_data_file            | 120 kB     |         51
+ bench_prom_d868049029a04e93 | ducklake_file_partition_value | 80 kB      |        153
+ thelake_bench               | thelake_job_lease             | 80 kB      |          4
+ thelake_bench               | physical_scope                | 48 kB      |          2
+ thelake_bench               | ducklake_column               | 48 kB      |         82
+ bench_prom_d868049029a04e93 | ducklake_column               | 48 kB      |         84
+ thelake_bench               | promotion_specs               | 48 kB      |          1
+ bench_prom_d868049029a04e93 | promotion_specs               | 48 kB      |          2
+ bench_prom_d868049029a04e93 | tag_index                     | 48 kB      |         14
+(15 rows)
+

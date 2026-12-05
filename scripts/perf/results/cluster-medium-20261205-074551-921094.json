@@ -1,0 +1,118 @@
+
+[notice] A new release of pip is available: 25.0.1 -> 26.3
+[notice] To update, run: pip install --upgrade pip
+{
+  "mode": "stress_high_ingest_low_query",
+  "stress_seconds": 480,
+  "workspace_id": "790922c3-3bf0-46a6-bf13-4937ca114d51",
+  "ingest": {
+    "wall_s": 498.337,
+    "drain_s": 0.0,
+    "durable_wall_s": 498.337,
+    "sessions_ok": 5131,
+    "errors": 4,
+    "spans": 1121888,
+    "raw_json_mb": 10051.811,
+    "body_mb": 8788.288,
+    "http_throughput_mb_s": 20.171,
+    "durable_throughput_mb_s": 20.171,
+    "spans_per_s": 2251.3,
+    "driver_cpu_cores": 0.941,
+    "count": 5135,
+    "p50_ms": 1284.8010530000238,
+    "p95_ms": 3129.311441000027,
+    "p99_ms": 28605.529931000034
+  },
+  "background_query": {
+    "session_get_ok": 14,
+    "session_get_errors": 5,
+    "count": 19,
+    "p50_ms": 31543.186101000003,
+    "p95_ms": 108032.43286499998,
+    "p99_ms": 108032.43286499998,
+    "sql_ok": 2,
+    "sql_errors": 3,
+    "sql_p50_ms": 43722.28300199998,
+    "sql_p95_ms": 60265.875868000025
+  },
+  "minute_buckets": [
+    {
+      "elapsed_s": 60.0,
+      "ingest_mb_s": 24.82,
+      "ingest_spans_s": 2770.2,
+      "ingest_errors": 0,
+      "query_qps": 0.03,
+      "query_errors": 0
+    },
+    {
+      "elapsed_s": 120.1,
+      "ingest_mb_s": 24.78,
+      "ingest_spans_s": 2765.5,
+      "ingest_errors": 0,
+      "query_qps": 0.07,
+      "query_errors": 0
+    },
+    {
+      "elapsed_s": 180.3,
+      "ingest_mb_s": 21.07,
+      "ingest_spans_s": 2352.2,
+      "ingest_errors": 0,
+      "query_qps": 0.05,
+      "query_errors": 0
+    },
+    {
+      "elapsed_s": 240.3,
+      "ingest_mb_s": 25.55,
+      "ingest_spans_s": 2851.7,
+      "ingest_errors": 0,
+      "query_qps": 0.03,
+      "query_errors": 0
+    },
+    {
+      "elapsed_s": 300.5,
+      "ingest_mb_s": 22.62,
+      "ingest_spans_s": 2524.3,
+      "ingest_errors": 0,
+      "query_qps": 0.02,
+      "query_errors": 0
+    },
+    {
+      "elapsed_s": 360.7,
+      "ingest_mb_s": 11.81,
+      "ingest_spans_s": 1318.5,
+      "ingest_errors": 0,
+      "query_qps": 0.05,
+      "query_errors": 1
+    },
+    {
+      "elapsed_s": 420.7,
+      "ingest_mb_s": 21.63,
+      "ingest_spans_s": 2413.6,
+      "ingest_errors": 4,
+      "query_qps": 0.0,
+      "query_errors": 4
+    },
+    {
+      "elapsed_s": 480.7,
+      "ingest_mb_s": 14.62,
+      "ingest_spans_s": 1631.9,
+      "ingest_errors": 0,
+      "query_qps": 0.0,
+      "query_errors": 2
+    }
+  ],
+  "end_completeness_sample_50": {
+    "wall_s": 283.804,
+    "errors": 44,
+    "completeness_failures": 0,
+    "read_mb": 9.995,
+    "throughput_mb_s": 0.035,
+    "qps": 0.18,
+    "cpu_cores": 0.001,
+    "driver_cpu_cores": 0.001,
+    "count": 50,
+    "p50_ms": 43933.861995999905,
+    "p95_ms": 60066.751695999985,
+    "p99_ms": 60071.142431
+  }
+}
