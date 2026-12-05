@@ -4,9 +4,11 @@ writer:
     requests:
       cpu: "4"
       memory: "8Gi"
+      ephemeral-storage: "10Gi"
     limits:
       cpu: "4"
       memory: "8Gi"
+      ephemeral-storage: "10Gi"
   writerPoolSize: 4
   flushIntervalSeconds: 1
   bufferSizeMb: 64
@@ -17,9 +19,11 @@ reader:
     requests:
       cpu: "4"
       memory: "8Gi"
+      ephemeral-storage: "10Gi"
     limits:
       cpu: "4"
       memory: "8Gi"
+      ephemeral-storage: "10Gi"
   queryMaxConnections: 4
 
 postgres:

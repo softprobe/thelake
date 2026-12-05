@@ -133,4 +133,5 @@ spec:
             periodSeconds: 10
       volumes:
         - name: duckdb-cache
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 8Gi
