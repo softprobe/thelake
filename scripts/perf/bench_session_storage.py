@@ -908,7 +908,7 @@ def main() -> None:
                     continue
                 q_idx += 1
                 if q_idx % 4 == 0:
-                    sql = "SELECT sp_workflow, count(*) AS cnt FROM traces GROUP BY 1 ORDER BY 2 DESC LIMIT 10"
+                    sql = "SELECT workflow, count(*) AS cnt FROM traces GROUP BY 1 ORDER BY 2 DESC LIMIT 10"
                     t0 = time.perf_counter()
                     try:
                         resp = sess.post(
@@ -997,6 +997,7 @@ def main() -> None:
             token=tok,
             manifests=sample_manifests,
             concurrency=8,
+            pid=driver_pid,
             no_keepalive=args.no_keepalive,
         ) if sample_manifests else None
 
