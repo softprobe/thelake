@@ -495,6 +495,9 @@ pub fn compile_session_detail_sql(
     let exclude = exclude_recording_observation_sql();
     let projection = observation_projection(true);
     let scores_proj = score_columns("CAST(metadata AS JSON)");
+    // Reviews may be written long after the session; allow one day of clock
+    // skew while keeping the trace scan confined to the observed window.
+    let score_window = session_score_window(from, to, Utc::now())?;
     let usage_leaf_ctes = crate::sql::render_usage_leaf_ctes("session_id", "start_time");
     Ok(window
         .scan_with_timestamp_filter("", |bound| {
@@ -503,11 +506,32 @@ pub fn compile_session_detail_sql(
                 .replace("{{session_predicate}}", &session_predicate)
                 .replace("{{exclude_recording}}", &exclude)
                 .replace("{{timestamp_filter}}", bound)
+                .replace(
+                    "{{score_timestamp_filter}}",
+                    &score_window.timestamp_filter_sql(""),
+                )
                 .replace("{{usage_leaf_ctes}}", &usage_leaf_ctes)
                 .replace("{{score_columns}}", &scores_proj)
                 .replace("{{session_id_literal}}", &sid)
         })
         .into_sql())
+}
+
+fn session_score_window(
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<QueryWindow, String> {
+    let day = chrono::Duration::days(1);
+    let min = DateTime::from_timestamp_nanos(i64::MIN + 86_400_000_000_000);
+    let max = DateTime::from_timestamp_nanos(i64::MAX - 86_400_000_000_000);
+    let start = from.checked_sub_signed(day).unwrap_or(min).clamp(min, max);
+    let end = to
+        .max(now)
+        .checked_add_signed(day)
+        .unwrap_or(max)
+        .clamp(min, max);
+    QueryWindow::try_new(start, end)
 }
 
 /// Recording spans share `session_id` with LLM work but must not inflate
@@ -873,6 +897,40 @@ mod tests {
         conn.execute_batch(include_str!("../schema/scores.sql"))
             .expect("create scores");
         conn
+    }
+
+    #[test]
+    fn session_detail_includes_later_session_labels() {
+        let conn = open_duckdb_with_traces_and_scores();
+        conn.execute_batch(r#"
+            INSERT INTO traces (session_id, trace_id, span_id, app_id, message_type, timestamp, end_timestamp, attributes, resource_attributes, events)
+            VALUES ('session-1', 'trace-1', 'span-1', 'app', 'request', TIMESTAMP_NS '2025-01-01 12:00:00', TIMESTAMP_NS '2025-01-01 12:00:01', JSON '{}'::VARIANT, JSON '{}'::VARIANT, JSON '[]'::VARIANT);
+            INSERT INTO scores (score_id, timestamp, session_id, name, data_type, boolean_value, source, metadata)
+            VALUES ('later-label', TIMESTAMP_NS '2025-01-02 12:00:00', 'session-1', 'correctness', 'boolean', true, 'annotation', JSON '{}'::VARIANT);
+        "#).expect("insert session and score");
+        let from = Utc.with_ymd_and_hms(2025, 1, 1, 12, 0, 0).unwrap();
+        let to = Utc.with_ymd_and_hms(2025, 1, 1, 12, 0, 1).unwrap();
+        let sql = compile_session_detail_sql("session-1", from, to).unwrap();
+        crate::sql::ensure_fact_scan_uses_timestamp_pruning(&conn, &sql).unwrap();
+        let mut statement = conn.prepare(&sql).unwrap();
+        let scores: String = statement
+            .query_row([], |row| row.get("session_scores"))
+            .unwrap();
+        assert!(scores.contains("later-label"), "{scores}");
+    }
+
+    #[test]
+    fn session_score_window_covers_late_reviews_and_future_sessions() {
+        let from = Utc.with_ymd_and_hms(2025, 1, 1, 12, 0, 0).unwrap();
+        let to = from + chrono::Duration::hours(1);
+        let now = to + chrono::Duration::days(90);
+        let historical = session_score_window(from, to, now).unwrap();
+        assert_eq!(historical.from, from - chrono::Duration::days(1));
+        assert_eq!(historical.to, now + chrono::Duration::days(1));
+        let future = session_score_window(from, to, from - chrono::Duration::days(5)).unwrap();
+        assert_eq!(future.to, to + chrono::Duration::days(1));
+        let edge = DateTime::from_timestamp_nanos(i64::MAX);
+        assert!(session_score_window(edge, edge, edge).is_ok());
     }
 
     #[test]
