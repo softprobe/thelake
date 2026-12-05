@@ -2040,3 +2040,70 @@ async fn invalid_vendor_token_strings_do_not_reject_promoted_otlp_ingest_batch()
         "unknown"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_triggers_graceful_zero_exit() {
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve ephemeral port");
+    let addr = listener.local_addr().expect("ephemeral addr");
+    drop(listener);
+
+    let mut cfg = file_backed_test_config(&temp);
+    cfg.self_monitoring.enabled = false;
+    let cfg_path = temp.path().join("thelake-sigterm.yaml");
+    std::fs::write(
+        &cfg_path,
+        serde_yaml::to_string(&cfg).expect("serialize test config"),
+    )
+    .expect("write test config");
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_thelake"))
+        .env("CONFIG_FILE", &cfg_path)
+        .env("SOFTPROBE_LISTEN_ADDR", addr.to_string())
+        .env("SOFTPROBE_GRPC_DISABLE", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn thelake binary");
+
+    let client = reqwest::Client::new();
+    let health_url = format!("http://{addr}/health");
+    let boot_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut ready = false;
+    while std::time::Instant::now() < boot_deadline {
+        if let Ok(resp) = client.get(&health_url).send().await {
+            if resp.status() == StatusCode::OK {
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(ready, "thelake child did not serve /health within 15s");
+
+    let kill_status = std::process::Command::new("kill")
+        .args(["-s", "TERM", &child.id().to_string()])
+        .status()
+        .expect("send SIGTERM");
+    assert!(kill_status.success(), "kill -s TERM failed");
+
+    let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut exit_status = None;
+    while std::time::Instant::now() < exit_deadline {
+        if let Some(status) = child.try_wait().expect("poll child exit") {
+            exit_status = Some(status);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let Some(status) = exit_status else {
+        let _ = child.kill();
+        panic!("thelake child ignored SIGTERM past 10s deadline");
+    };
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "expected clean exit code 0 on SIGTERM, got status: {status}"
+    );
+}
