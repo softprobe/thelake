@@ -38,34 +38,27 @@ impl<'a> PostgresAttachLock<'a> {
             "SELECT pg_advisory_xact_lock(hashtextextended('{}', 0))",
             escape_sql_literal(&scope_key)
         );
-        conn.execute_batch(&format!(
-            "ATTACH '{}' AS {POSTGRES_ATTACH_LOCK_ALIAS} (TYPE postgres);\n\
-             SELECT * FROM postgres_execute('{POSTGRES_ATTACH_LOCK_ALIAS}', 'BEGIN');\n\
-             SELECT * FROM postgres_execute('{POSTGRES_ATTACH_LOCK_ALIAS}', '{}');",
-            escape_sql_literal(target),
-            escape_sql_literal(&remote_lock),
-        ))?;
+        let sql = crate::sql::ducklake::attach_lock_acquire_sql(
+            POSTGRES_ATTACH_LOCK_ALIAS,
+            &escape_sql_literal(target),
+            &escape_sql_literal(&remote_lock),
+        );
+        conn.execute_batch(&sql)?;
         Ok(Self { conn })
     }
 }
 
 impl Drop for PostgresAttachLock<'_> {
     fn drop(&mut self) {
-        if self
-            .conn
-            .execute_batch(&format!(
-                "SELECT * FROM postgres_execute('{POSTGRES_ATTACH_LOCK_ALIAS}', 'COMMIT');"
-            ))
-            .is_err()
-        {
-            let _ = self
-                .conn
-                .execute_batch(&format!("DETACH IF EXISTS {POSTGRES_ATTACH_LOCK_ALIAS};"));
+        let commit_sql = crate::sql::ducklake::attach_lock_commit_sql(POSTGRES_ATTACH_LOCK_ALIAS);
+        if self.conn.execute_batch(&commit_sql).is_err() {
+            let detach_if_exists =
+                crate::sql::ducklake::detach_sql(POSTGRES_ATTACH_LOCK_ALIAS, true);
+            let _ = self.conn.execute_batch(&detach_if_exists);
             return;
         }
-        let _ = self
-            .conn
-            .execute_batch(&format!("DETACH {POSTGRES_ATTACH_LOCK_ALIAS};"));
+        let detach = crate::sql::ducklake::detach_sql(POSTGRES_ATTACH_LOCK_ALIAS, false);
+        let _ = self.conn.execute_batch(&detach);
     }
 }
 
