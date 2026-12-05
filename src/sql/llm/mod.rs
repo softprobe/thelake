@@ -498,8 +498,7 @@ pub fn compile_session_detail_sql(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Result<String, String> {
-    let sid = sql_string_literal(session_id);
-    compile_session_detail_with_predicate(session_id, from, to, &format!("session_id = {sid}"))
+    compile_session_detail_with_lhs(session_id, from, to, "session_id")
 }
 
 pub fn compile_session_detail_legacy_sql(
@@ -507,16 +506,15 @@ pub fn compile_session_detail_legacy_sql(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Result<String, String> {
-    let sid = sql_string_literal(session_id);
-    let session_predicate = format!("{} = {sid}", expr_session_id());
-    compile_session_detail_with_predicate(session_id, from, to, &session_predicate)
+    let session_lhs = expr_session_id();
+    compile_session_detail_with_lhs(session_id, from, to, &session_lhs)
 }
 
-fn compile_session_detail_with_predicate(
+fn compile_session_detail_with_lhs(
     session_id: &str,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
-    session_predicate: &str,
+    session_lhs: &str,
 ) -> Result<String, String> {
     let window = QueryWindow::try_new(from, to)?;
     let sid = sql_string_literal(session_id);
@@ -528,7 +526,7 @@ fn compile_session_detail_with_predicate(
         .scan_with_timestamp_filter("", |bound| {
             SESSION_DETAIL_SQL
                 .replace("{{projection}}", &projection)
-                .replace("{{session_predicate}}", session_predicate)
+                .replace("{{session_lhs}}", session_lhs)
                 .replace("{{exclude_recording}}", &exclude)
                 .replace("{{timestamp_filter}}", bound)
                 .replace("{{usage_leaf_ctes}}", &usage_leaf_ctes)
