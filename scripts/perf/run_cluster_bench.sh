@@ -172,7 +172,24 @@ spec:
 EOF
 
 echo "[bench] waiting for in-cluster job/thelake-bench-driver (sessions=${SESSIONS}, batch=${BATCH_SESSIONS}, days=${DAYS}, concurrency=${CONCURRENCY})..."
-kubectl -n "${NS}" wait --for=condition=complete --timeout=600s job/thelake-bench-driver
+DEADLINE=$(( $(date +%s) + 1200 ))
+while true; do
+  COMPLETE=$(kubectl -n "${NS}" get job thelake-bench-driver -o jsonpath='{.status.conditions[?(@.type=="Complete")].status}' 2>/dev/null || true)
+  FAILED=$(kubectl -n "${NS}" get job thelake-bench-driver -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null || true)
+  if [[ "${COMPLETE}" == "True" ]]; then
+    break
+  fi
+  if [[ "${FAILED}" == "True" ]]; then
+    echo "ERROR: job/thelake-bench-driver failed" >&2
+    kubectl -n "${NS}" logs job/thelake-bench-driver --tail=100 >&2 || true
+    exit 1
+  fi
+  if [[ $(date +%s) -ge ${DEADLINE} ]]; then
+    echo "ERROR: timed out waiting for job/thelake-bench-driver" >&2
+    exit 1
+  fi
+  sleep 5
+done
 kubectl -n "${NS}" logs job/thelake-bench-driver > "${BENCH_OUT}"
 cat "${BENCH_OUT}"
 
