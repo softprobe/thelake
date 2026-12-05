@@ -26,9 +26,11 @@ writer:
     requests:
       cpu: "2"
       memory: "4Gi"
+      ephemeral-storage: "10Gi"
     limits:
       cpu: "2"
       memory: "4Gi"
+      ephemeral-storage: "10Gi"
   writerPoolSize: 4
   flushIntervalSeconds: 2
   bufferSizeMb: 256
@@ -41,9 +43,11 @@ reader:
     requests:
       cpu: "2"
       memory: "4Gi"
+      ephemeral-storage: "10Gi"
     limits:
       cpu: "2"
       memory: "4Gi"
+      ephemeral-storage: "10Gi"
   queryMaxConnections: 10
 
 postgres:
@@ -55,9 +59,11 @@ postgres:
     requests:
       cpu: "2"
       memory: "4Gi"
+      ephemeral-storage: "10Gi"
     limits:
       cpu: "2"
       memory: "4Gi"
+      ephemeral-storage: "10Gi"
 
 pgbouncer:
   enabled: true
