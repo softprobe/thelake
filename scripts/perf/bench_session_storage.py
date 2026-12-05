@@ -775,6 +775,8 @@ def main() -> None:
     parser.add_argument("--resp-body-bytes", type=int, default=None, help="Override response body bytes per span")
     parser.add_argument("--no-keepalive", action="store_true", help="Set Connection: close for L4 Service load balancing")
     parser.add_argument("--format", choices=["protobuf", "json"], default="protobuf", help="OTLP wire encoding")
+    parser.add_argument("--stress-seconds", type=int, default=0, help="Run continuous high-ingest + low-query stress test for N seconds")
+    parser.add_argument("--query-concurrency", type=int, default=2, help="Background query workers during --stress-seconds")
     parser.add_argument("--pid", type=int, default=None)
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
@@ -789,6 +791,253 @@ def main() -> None:
     from_rfc = (now - timedelta(days=args.days, hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     to_rfc = (now + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     now_ns = int(now.timestamp() * 1_000_000_000)
+
+    if args.stress_seconds > 0:
+        from collections import deque
+        ws_id, tok, data_path = provision_workspace(
+            base_url=write_url,
+            admin_key=args.admin_key,
+            assertion_secret=args.assertion_secret,
+            data_root=args.data_root,
+            tag="stress",
+        )
+        apply_promotion(write_url, tok)
+
+        # Varied real-world multi-action, multi-service session shapes (48..384 spans/session).
+        stress_profiles = [
+            PayloadProfile("stress_4x12", traces_per_session=4, spans_per_trace=12, request_body_bytes=2048, response_body_bytes=6144),
+            PayloadProfile("stress_8x16", traces_per_session=8, spans_per_trace=16, request_body_bytes=2048, response_body_bytes=6144),
+            PayloadProfile("stress_12x20", traces_per_session=12, spans_per_trace=20, request_body_bytes=2048, response_body_bytes=6144),
+            PayloadProfile("stress_16x24", traces_per_session=16, spans_per_trace=24, request_body_bytes=2048, response_body_bytes=6144),
+            PayloadProfile("stress_20x16", traces_per_session=20, spans_per_trace=16, request_body_bytes=2048, response_body_bytes=6144),
+            PayloadProfile("stress_6x32", traces_per_session=6, spans_per_trace=32, request_body_bytes=2048, response_body_bytes=6144),
+        ]
+        workflows = ["checkout", "search", "booking", "support"]
+        users = [f"user-{i:03d}" for i in range(40)]
+        headers_base = {"Authorization": f"Bearer {tok}"}
+        if args.no_keepalive:
+            headers_base["Connection"] = "close"
+
+        # Pre-generate a pool of 24 encoded payloads (4 per shape) and mutate only IDs/timestamps per send?
+        # Even simpler: build_payload_session + encode_otlp_payload per send on worker threads keeps unique IDs.
+        t_start = time.perf_counter()
+        deadline = t_start + args.stress_seconds
+        driver_pid = args.pid or os.getpid()
+        dj0 = read_jiffies(driver_pid)
+
+        stats_lock = threading.Lock()
+        ingest_latencies: list[float] = []
+        ingest_errors = 0
+        ingest_ok = 0
+        ingest_spans = 0
+        ingest_raw_bytes = 0
+        ingest_body_bytes = 0
+        seq_counter = 0
+
+        query_latencies: list[float] = []
+        query_errors = 0
+        query_ok = 0
+        sql_latencies: list[float] = []
+        sql_errors = 0
+        sql_ok = 0
+
+        recent_manifests: deque[tuple[float, SessionManifest]] = deque(maxlen=500)
+        last_manifest: SessionManifest | None = None
+        buckets: list[dict[str, Any]] = []
+        stop_event = threading.Event()
+
+        def ingest_worker(worker_id: int) -> None:
+            nonlocal ingest_errors, ingest_ok, ingest_spans, ingest_raw_bytes, ingest_body_bytes, seq_counter, last_manifest
+            sess = requests.Session()
+            while not stop_event.is_set() and time.perf_counter() < deadline:
+                with stats_lock:
+                    idx = seq_counter
+                    seq_counter += 1
+                prof = stress_profiles[idx % len(stress_profiles)]
+                # 80% in current flying hour (0..45m ago), 20% in previous hour (70..110m ago)
+                cur_ns = int(time.time() * 1_000_000_000)
+                if idx % 5 == 0:
+                    offset_s = 4200 + (idx % 2400)
+                else:
+                    offset_s = idx % 2700
+                ts_ns = cur_ns - offset_s * 1_000_000_000
+                body, manifest = build_payload_session(
+                    profile=prof,
+                    session_idx=idx,
+                    user_id=users[idx % len(users)],
+                    workflow=workflows[idx % len(workflows)],
+                    now_ns=ts_ns,
+                    entropy=args.entropy,
+                )
+                raw_len = len(json.dumps(body).encode("utf-8"))
+                payload, ctype = encode_otlp_payload(body, args.format)
+                req_headers = {**headers_base, "Content-Type": ctype}
+                t0 = time.perf_counter()
+                ok = False
+                try:
+                    resp = sess.post(f"{write_url}/v1/traces", data=payload, headers=req_headers, timeout=60)
+                    ok = resp.status_code < 300
+                except Exception:
+                    ok = False
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                with stats_lock:
+                    ingest_latencies.append(dt_ms)
+                    if ok:
+                        ingest_ok += 1
+                        ingest_spans += manifest.expected_spans
+                        ingest_raw_bytes += raw_len
+                        ingest_body_bytes += manifest.expected_body_bytes
+                        recent_manifests.append((time.perf_counter(), manifest))
+                        last_manifest = manifest
+                    else:
+                        ingest_errors += 1
+
+        def query_worker(worker_id: int) -> None:
+            nonlocal query_errors, query_ok, sql_errors, sql_ok
+            sess = requests.Session()
+            q_idx = 0
+            while not stop_event.is_set() and time.perf_counter() < deadline:
+                time.sleep(0.25)
+                candidate: SessionManifest | None = None
+                now_p = time.perf_counter()
+                with stats_lock:
+                    eligible = [m for ts, m in recent_manifests if now_p - ts >= 12.0]
+                    if eligible:
+                        candidate = eligible[q_idx % len(eligible)]
+                if candidate is None:
+                    continue
+                q_idx += 1
+                if q_idx % 4 == 0:
+                    sql = "SELECT sp_workflow, count(*) AS cnt FROM traces GROUP BY 1 ORDER BY 2 DESC LIMIT 10"
+                    t0 = time.perf_counter()
+                    try:
+                        resp = sess.post(
+                            f"{read_url}/v1/query/sql",
+                            json={"sql": sql, "workspace_id": ws_id},
+                            headers=headers_base,
+                            timeout=60,
+                        )
+                        ok = resp.status_code == 200
+                    except Exception:
+                        ok = False
+                    dt_ms = (time.perf_counter() - t0) * 1000.0
+                    with stats_lock:
+                        sql_latencies.append(dt_ms)
+                        if ok:
+                            sql_ok += 1
+                        else:
+                            sql_errors += 1
+                else:
+                    t0 = time.perf_counter()
+                    try:
+                        resp = sess.get(
+                            f"{read_url}/v1/sessions/{candidate.session_id}",
+                            headers=headers_base,
+                            timeout=60,
+                        )
+                        ok = resp.status_code == 200
+                    except Exception:
+                        ok = False
+                    dt_ms = (time.perf_counter() - t0) * 1000.0
+                    with stats_lock:
+                        query_latencies.append(dt_ms)
+                        if ok:
+                            query_ok += 1
+                        else:
+                            query_errors += 1
+
+        def sampler() -> None:
+            prev_t = t_start
+            prev_raw = 0
+            prev_spans = 0
+            prev_err = 0
+            prev_q = 0
+            prev_q_err = 0
+            while not stop_event.wait(60.0):
+                now_p = time.perf_counter()
+                with stats_lock:
+                    cur_raw = ingest_raw_bytes
+                    cur_spans = ingest_spans
+                    cur_err = ingest_errors
+                    cur_q = query_ok + sql_ok
+                    cur_q_err = query_errors + sql_errors
+                dt = max(now_p - prev_t, 1e-6)
+                buckets.append({
+                    "elapsed_s": round(now_p - t_start, 1),
+                    "ingest_mb_s": round(((cur_raw - prev_raw) / (1024 * 1024)) / dt, 2),
+                    "ingest_spans_s": round((cur_spans - prev_spans) / dt, 1),
+                    "ingest_errors": cur_err - prev_err,
+                    "query_qps": round((cur_q - prev_q) / dt, 2),
+                    "query_errors": cur_q_err - prev_q_err,
+                })
+                prev_t, prev_raw, prev_spans, prev_err, prev_q, prev_q_err = now_p, cur_raw, cur_spans, cur_err, cur_q, cur_q_err
+
+        sampler_thread = threading.Thread(target=sampler, daemon=True)
+        sampler_thread.start()
+        with ThreadPoolExecutor(max_workers=args.concurrency + max(1, args.query_concurrency)) as pool:
+            futs = [pool.submit(ingest_worker, i) for i in range(args.concurrency)]
+            futs += [pool.submit(query_worker, i) for i in range(max(1, args.query_concurrency))]
+            for f in futs:
+                f.result()
+        stop_event.set()
+        wall_s = time.perf_counter() - t_start
+
+        drain_start = time.perf_counter()
+        if last_manifest is not None and ingest_errors == 0:
+            wait_until_session_readable(read_url=read_url, token=tok, manifest=last_manifest, timeout_s=120.0)
+        drain_s = time.perf_counter() - drain_start
+        durable_wall_s = wall_s + drain_s
+        dj1 = read_jiffies(driver_pid)
+        driver_cpu_cores = cpu_ratio(dj0, dj1, wall_s) if (dj0 is not None and dj1 is not None) else None
+
+        # Verify a sample of 50 ingested sessions for completeness.
+        sample_manifests = [m for _, m in list(recent_manifests)[-50:]]
+        verify_res = bench_read_by_session(
+            base_url=read_url,
+            token=tok,
+            manifests=sample_manifests,
+            concurrency=8,
+            no_keepalive=args.no_keepalive,
+        ) if sample_manifests else None
+
+        raw_mb = ingest_raw_bytes / (1024 * 1024)
+        report = {
+            "mode": "stress_high_ingest_low_query",
+            "stress_seconds": args.stress_seconds,
+            "workspace_id": ws_id,
+            "ingest": {
+                "wall_s": round(wall_s, 3),
+                "drain_s": round(drain_s, 3),
+                "durable_wall_s": round(durable_wall_s, 3),
+                "sessions_ok": ingest_ok,
+                "errors": ingest_errors,
+                "spans": ingest_spans,
+                "raw_json_mb": round(raw_mb, 3),
+                "body_mb": round(ingest_body_bytes / (1024 * 1024), 3),
+                "http_throughput_mb_s": round(raw_mb / max(wall_s, 1e-6), 3),
+                "durable_throughput_mb_s": round(raw_mb / max(durable_wall_s, 1e-6), 3),
+                "spans_per_s": round(ingest_spans / max(wall_s, 1e-6), 1),
+                "driver_cpu_cores": round(driver_cpu_cores, 3) if driver_cpu_cores is not None else None,
+                **summarize(ingest_latencies),
+            },
+            "background_query": {
+                "session_get_ok": query_ok,
+                "session_get_errors": query_errors,
+                **summarize(query_latencies),
+                "sql_ok": sql_ok,
+                "sql_errors": sql_errors,
+                "sql_p50_ms": summarize(sql_latencies).get("p50_ms"),
+                "sql_p95_ms": summarize(sql_latencies).get("p95_ms"),
+            },
+            "minute_buckets": buckets,
+            "end_completeness_sample_50": verify_res,
+        }
+        text = json.dumps(report, indent=2)
+        print(text)
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(text + "\n")
+        return
 
     if args.ingest_only:
         ws_count = max(1, args.ingest_workspaces)
