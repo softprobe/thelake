@@ -9,7 +9,7 @@ WITH raw_spans AS MATERIALIZED (
 session_scores AS MATERIALIZED (
     SELECT {{score_columns}}
     FROM scores
-    WHERE {{timestamp_filter}}
+    WHERE {{score_timestamp_filter}}
       AND (session_id = {{session_id_literal}}
         OR trace_id IN (SELECT DISTINCT trace_id FROM deduped_spans)
         OR span_id IN (SELECT span_id FROM deduped_spans))

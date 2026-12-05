@@ -578,7 +578,10 @@ paths:
       description: |
         Does not accept query `from`/`to`. The lake window is taken from the
         tenant's `session_summary` row for `session_id`. Returns all session spans,
-        trace and token totals, and scores in one response.
+        trace and token totals, and associated scores in one response. Scores
+        may be recorded outside the session time window, including later reviews.
+        The score time window extends from one day before the session start to
+        one day after the later of the session end and the current time.
       operationId: getSession
       parameters:
         - name: session_id
