@@ -24,6 +24,8 @@ pub struct DuckDbInitParams<'a> {
     pub enable_query_tuning: bool,
     /// When set, INSTALL/LOAD `cache_httpfs` and point it at this directory.
     pub cache_directory: Option<&'a Path>,
+    /// Optional DuckDB out-of-core spill directory (`SET temp_directory`).
+    pub temp_directory: Option<&'a Path>,
 }
 
 impl<'a> DuckDbInitParams<'a> {
@@ -34,6 +36,7 @@ impl<'a> DuckDbInitParams<'a> {
             ducklake_extension_path: None,
             enable_query_tuning: false,
             cache_directory: None,
+            temp_directory: None,
         }
     }
 
@@ -44,6 +47,7 @@ impl<'a> DuckDbInitParams<'a> {
             ducklake_extension_path: None,
             enable_query_tuning: true,
             cache_directory,
+            temp_directory: None,
         }
     }
 }
@@ -51,9 +55,11 @@ impl<'a> DuckDbInitParams<'a> {
 /// Render [`DUCKDB_INIT_SQL`] with `params` (no DuckDB I/O).
 pub fn render_duckdb_init(params: &DuckDbInitParams<'_>) -> String {
     let cache_dir_sql = params.cache_directory.map(escape_sql_path);
+    let temp_dir_sql = params.temp_directory.map(escape_sql_path);
     let mut sql = DUCKDB_INIT_SQL.to_string();
     sql = render_section(&sql, "enable_query_tuning", params.enable_query_tuning);
     sql = render_section(&sql, "cache_directory", cache_dir_sql.is_some());
+    sql = render_section(&sql, "temp_directory", temp_dir_sql.is_some());
     sql = render_section(
         &sql,
         "custom_ducklake",
@@ -68,6 +74,9 @@ pub fn render_duckdb_init(params: &DuckDbInitParams<'_>) -> String {
     sql = sql.replace("{{memory_limit}}", params.memory_limit);
     if let Some(dir) = &cache_dir_sql {
         sql = sql.replace("{{cache_directory}}", dir);
+    }
+    if let Some(dir) = &temp_dir_sql {
+        sql = sql.replace("{{temp_directory}}", dir);
     }
     if let Some(path) = params.ducklake_extension_path {
         sql = sql.replace("{{ducklake_extension_path}}", &escape_sql_path(path));
@@ -145,6 +154,16 @@ mod tests {
         let quoted = PathBuf::from("/tmp/o'brian");
         let sql = render_duckdb_init(&DuckDbInitParams::query(1, "512MB", Some(quoted.as_path())));
         assert!(sql.contains("SET cache_httpfs_cache_directory = '/tmp/o''brian';"));
+    }
+
+    #[test]
+    fn render_temp_directory_spill_setting() {
+        let dir = PathBuf::from("/var/cache/thelake/duckdb_tmp");
+        let mut params = DuckDbInitParams::query(1, "512MB", None);
+        params.temp_directory = Some(dir.as_path());
+        let sql = render_duckdb_init(&params);
+        assert!(sql.contains("SET temp_directory = '/var/cache/thelake/duckdb_tmp';"));
+        assert!(!sql.contains("{{temp_directory}}"));
     }
 
     #[test]

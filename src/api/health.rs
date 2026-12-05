@@ -72,8 +72,9 @@ pub async fn health_check() -> (StatusCode, Json<serde_json::Value>) {
 pub async fn ready_check(State(state): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
     let probe = tokio::spawn(async move {
         let ws = state.workspace_for_id("").await?;
-        ws.query()
-            .execute_trusted(crate::sql::health::readiness_sql())
+        state
+            .workspaces
+            .probe_ready(&ws, crate::sql::health::readiness_sql())
             .await
     });
     let reason = match tokio::time::timeout(std::time::Duration::from_secs(30), probe).await {

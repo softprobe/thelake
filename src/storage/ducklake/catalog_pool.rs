@@ -12,6 +12,7 @@ use super::{
 };
 use crate::config::Config;
 use crate::promotion::{BusinessTableManifest, TelemetryColumnsManifest};
+use crate::roles::ThelakeRoleSet;
 use crate::storage::duckdb::cache::{
     cache_httpfs_disabled_by_env, wrap_one, CacheSettings, WrapAttempt,
 };
@@ -188,10 +189,37 @@ pub(crate) struct DevReset {
     pub(crate) business: Vec<BusinessTableManifest>,
 }
 
+/// Which persistent DuckDB lanes a [`CatalogPool`] opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CatalogPoolLanes {
+    pub(crate) writer_pool: bool,
+    pub(crate) query_lane: bool,
+    pub(crate) maintenance_lane: bool,
+}
+
+impl CatalogPoolLanes {
+    pub(crate) fn all() -> Self {
+        Self {
+            writer_pool: true,
+            query_lane: true,
+            maintenance_lane: true,
+        }
+    }
+
+    pub(crate) fn for_roles(roles: &ThelakeRoleSet) -> Self {
+        Self {
+            writer_pool: roles.has_ingest(),
+            query_lane: roles.has_query(),
+            maintenance_lane: roles.has_maintenance(),
+        }
+    }
+}
+
 pub(crate) struct CatalogPool {
     config: Config,
     access: DuckLakeAccess,
     mode: WorkspaceScopeMode,
+    lanes: CatalogPoolLanes,
     writers: WriterPool,
     queries: QueryLane,
     maintenance: MaintenanceLane,
@@ -205,16 +233,25 @@ impl CatalogPool {
     }
 
     /// Attach the catalog, run schema compatibility (and the dev reset when
-    /// one is supplied) exactly once, then open the query and maintenance
-    /// lanes.
+    /// one is supplied) exactly once, then open all lanes.
     pub(crate) async fn open(
         config: &Config,
         scope: &PhysicalScope,
         reset: Option<DevReset>,
     ) -> Result<Arc<Self>> {
+        Self::open_with_lanes(config, scope, reset, CatalogPoolLanes::all()).await
+    }
+
+    /// Open only the DuckDB lanes required by `lanes`.
+    pub(crate) async fn open_with_lanes(
+        config: &Config,
+        scope: &PhysicalScope,
+        reset: Option<DevReset>,
+        lanes: CatalogPoolLanes,
+    ) -> Result<Arc<Self>> {
         let config = config.clone();
         let scope = scope.clone();
-        tokio::task::spawn_blocking(move || Self::open_blocking(&config, scope, reset))
+        tokio::task::spawn_blocking(move || Self::open_blocking(&config, scope, reset, lanes))
             .await
             .map_err(|error| anyhow!("catalog pool open join: {error}"))?
     }
@@ -223,25 +260,45 @@ impl CatalogPool {
         config: &Config,
         scope: PhysicalScope,
         reset: Option<DevReset>,
+        lanes: CatalogPoolLanes,
     ) -> Result<Arc<Self>> {
         let access = DuckLakeAccess::Physical(scope.clone());
         let mode = config.ducklake.workspace_scope_mode;
-        let writers = WriterPool::open(config, &access)?;
-        if let Some(reset) = &reset {
-            DuckLakeWriter::reset_lake(&writers, &scope, reset)?;
-        }
-        DuckLakeWriter::ensure_shared_schema(&writers, &scope)?;
-        let maintenance = MaintenanceLane::open(config, &access)?;
-        let queries = QueryLane::open(config, &access, mode)?;
+        let writers = if lanes.writer_pool || reset.is_some() {
+            let opened = WriterPool::open(config, &access)?;
+            if let Some(reset) = &reset {
+                DuckLakeWriter::reset_lake(&opened, &scope, reset)?;
+            }
+            DuckLakeWriter::ensure_shared_schema(&opened, &scope)?;
+            if lanes.writer_pool {
+                opened
+            } else {
+                WriterPool::empty()
+            }
+        } else {
+            WriterPool::empty()
+        };
+        let maintenance = if lanes.maintenance_lane {
+            MaintenanceLane::open(config, &access)?
+        } else {
+            MaintenanceLane::empty()
+        };
+        let queries = if lanes.query_lane {
+            QueryLane::open(config, &access, mode)?
+        } else {
+            QueryLane::empty()
+        };
         info!(
-            "DuckLake catalog pool opened (writer_slots={}, query_slots={})",
+            "DuckLake catalog pool opened (writer_slots={}, query_slots={}, maintenance_lane={})",
             writers.conns.len(),
-            queries.workers.len()
+            queries.workers.len(),
+            lanes.maintenance_lane,
         );
         Ok(Arc::new(Self {
             config: config.clone(),
             access,
             mode,
+            lanes,
             writers,
             queries,
             maintenance,
@@ -252,6 +309,28 @@ impl CatalogPool {
 
     pub(crate) fn scope(&self) -> &PhysicalScope {
         self.access.physical_scope()
+    }
+
+    pub(crate) fn lanes(&self) -> CatalogPoolLanes {
+        self.lanes
+    }
+
+    pub(crate) fn probe_non_query_ready(&self, readiness_sql: &str) -> Result<()> {
+        if self.lanes.writer_pool {
+            self.with_writer(|conn| {
+                conn.execute_batch(readiness_sql)?;
+                Ok(())
+            })?;
+            return Ok(());
+        }
+        if self.lanes.maintenance_lane {
+            self.with_maintenance(|conn| {
+                conn.execute_batch(readiness_sql)?;
+                Ok(())
+            })?;
+            return Ok(());
+        }
+        Ok(())
     }
 
     pub(crate) fn config(&self) -> &Config {
@@ -285,6 +364,9 @@ impl CatalogPool {
         cancel_token: QueryCancelToken,
         job: impl FnOnce(&mut QuerySlot, &QueryCaller, &QueryCancelToken) -> R + Send + 'static,
     ) -> Result<R> {
+        if !self.lanes.query_lane {
+            bail!("DuckLake query lane is disabled for this role");
+        }
         let caller = match self.mode {
             WorkspaceScopeMode::Shared => QueryCaller::Workspace(workspace_id.to_string()),
             WorkspaceScopeMode::Isolated => QueryCaller::Catalog,
@@ -300,6 +382,9 @@ impl CatalogPool {
         &self,
         f: impl FnOnce(&Connection) -> Result<R>,
     ) -> Result<(R, bool, Duration)> {
+        if !self.lanes.maintenance_lane {
+            bail!("DuckLake maintenance lane is disabled for this role");
+        }
         self.maintenance.with_conn(&self.config, &self.access, f)
     }
 
@@ -370,6 +455,15 @@ pub(super) struct WriterPool {
 }
 
 impl WriterPool {
+    fn empty() -> Self {
+        Self {
+            conns: Vec::new(),
+            next: AtomicUsize::new(0),
+            registry: TableReadinessRegistry::new(),
+            table_locks: Mutex::new(HashMap::new()),
+        }
+    }
+
     /// Attach sequentially: the first session initializes DuckLake metadata
     /// tables; later ones ATTACH the already-initialized Postgres schema.
     fn open(config: &Config, access: &DuckLakeAccess) -> Result<Self> {
@@ -815,6 +909,17 @@ struct QueryLane {
 }
 
 impl QueryLane {
+    fn empty() -> Self {
+        Self {
+            shared: Arc::new(QueryLaneShared {
+                cells: Mutex::new(Vec::new()),
+                permits: Arc::new(Semaphore::new(0)),
+                sessions: AtomicUsize::new(0),
+            }),
+            workers: Vec::new(),
+        }
+    }
+
     fn open(config: &Config, access: &DuckLakeAccess, mode: WorkspaceScopeMode) -> Result<Self> {
         let slot_count = std::cmp::max(1, config.query.max_connections);
         crate::self_monitoring::gauge_store::QUERY_WORKERS.store(slot_count, Ordering::Relaxed);
@@ -1012,6 +1117,54 @@ fn run_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_pool_lanes_match_runtime_roles() {
+        let query = CatalogPoolLanes::for_roles(&ThelakeRoleSet::parse("query").unwrap());
+        assert_eq!(
+            query,
+            CatalogPoolLanes {
+                writer_pool: false,
+                query_lane: true,
+                maintenance_lane: false,
+            }
+        );
+
+        let ingest = CatalogPoolLanes::for_roles(&ThelakeRoleSet::parse("ingest").unwrap());
+        assert_eq!(
+            ingest,
+            CatalogPoolLanes {
+                writer_pool: true,
+                query_lane: false,
+                maintenance_lane: false,
+            }
+        );
+
+        let worker = CatalogPoolLanes::for_roles(&ThelakeRoleSet::parse("worker").unwrap());
+        assert_eq!(
+            worker,
+            CatalogPoolLanes {
+                writer_pool: false,
+                query_lane: false,
+                maintenance_lane: true,
+            }
+        );
+
+        let admin = CatalogPoolLanes::for_roles(&ThelakeRoleSet::parse("admin").unwrap());
+        assert_eq!(
+            admin,
+            CatalogPoolLanes {
+                writer_pool: false,
+                query_lane: false,
+                maintenance_lane: false,
+            }
+        );
+
+        assert_eq!(
+            CatalogPoolLanes::for_roles(&ThelakeRoleSet::all()),
+            CatalogPoolLanes::all()
+        );
+    }
 
     #[test]
     fn cancel_backoff_doubles_from_5ms_and_caps_at_50ms() {

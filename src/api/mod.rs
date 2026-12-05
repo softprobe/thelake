@@ -122,7 +122,7 @@ pub async fn create_router_with_roles(
     let shared_mode =
         config.ducklake.workspace_scope_mode == crate::workspace_scope::WorkspaceScopeMode::Shared;
     let workspace_manager =
-        Arc::new(WorkspaceManager::connect(config, control_plane.clone()).await?);
+        Arc::new(WorkspaceManager::connect_with_roles(config, control_plane.clone(), roles).await?);
     let state = AppState {
         workspaces: workspace_manager,
     };

@@ -6,8 +6,9 @@
 //! drops its catalog's sessions.
 
 use crate::config::Config;
+use crate::roles::ThelakeRoleSet;
 use crate::storage::ducklake::physical_scope::ScopeId;
-use crate::storage::ducklake::{CatalogPool, DevReset, PhysicalScope};
+use crate::storage::ducklake::{CatalogPool, CatalogPoolLanes, DevReset, PhysicalScope};
 use crate::workspace::DuckLakeScopeResolver;
 use crate::workspace_scope::WorkspaceScopeMode;
 use anyhow::{bail, Result};
@@ -22,6 +23,7 @@ enum Registry {
 struct Inner {
     config: Arc<Config>,
     resolver: DuckLakeScopeResolver,
+    lanes: CatalogPoolLanes,
     registry: Registry,
     creating: tokio::sync::Mutex<()>,
     /// Scopes whose dev reset already ran on this registry. A later pool open
@@ -36,6 +38,14 @@ pub(crate) struct CatalogSessions {
 
 impl CatalogSessions {
     pub(crate) fn new(config: Arc<Config>, resolver: DuckLakeScopeResolver) -> Self {
+        Self::new_with_roles(config, resolver, &ThelakeRoleSet::all())
+    }
+
+    pub(crate) fn new_with_roles(
+        config: Arc<Config>,
+        resolver: DuckLakeScopeResolver,
+        roles: &ThelakeRoleSet,
+    ) -> Self {
         let registry = match config.ducklake.workspace_scope_mode {
             WorkspaceScopeMode::Shared => Registry::Shared(OnceLock::new()),
             WorkspaceScopeMode::Isolated => Registry::Isolated(Mutex::new(HashMap::new())),
@@ -44,6 +54,7 @@ impl CatalogSessions {
             inner: Arc::new(Inner {
                 config,
                 resolver,
+                lanes: CatalogPoolLanes::for_roles(roles),
                 registry,
                 creating: tokio::sync::Mutex::new(()),
                 reset_done: Mutex::new(HashSet::new()),
@@ -114,7 +125,8 @@ impl CatalogSessions {
         } else {
             None
         };
-        let pool = CatalogPool::open(&self.inner.config, scope, reset).await?;
+        let pool = CatalogPool::open_with_lanes(&self.inner.config, scope, reset, self.inner.lanes)
+            .await?;
         if CatalogPool::dev_reset_requested() {
             self.inner
                 .reset_done
