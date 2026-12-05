@@ -1,0 +1,86 @@
+{{- if .Values.pgbouncer.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: thelake-pgbouncer
+  labels:
+    app: thelake-pgbouncer
+    app.kubernetes.io/part-of: thelake-cluster
+spec:
+  selector:
+    app: thelake-pgbouncer
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: thelake-pgbouncer
+  labels:
+    app: thelake-pgbouncer
+    app.kubernetes.io/part-of: thelake-cluster
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: thelake-pgbouncer
+  template:
+    metadata:
+      labels:
+        app: thelake-pgbouncer
+      annotations:
+        sidecar.istio.io/inject: "false"
+    spec:
+      containers:
+        - name: pgbouncer
+          image: {{ .Values.pgbouncer.image }}
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: DB_HOST
+              value: thelake-postgres
+            - name: DB_PORT
+              value: "5432"
+            - name: DB_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: thelake-bench-secrets
+                  key: POSTGRES_DB
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: thelake-bench-secrets
+                  key: POSTGRES_USER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: thelake-bench-secrets
+                  key: POSTGRES_PASSWORD
+            - name: LISTEN_PORT
+              value: "5432"
+            - name: POOL_MODE
+              value: {{ .Values.pgbouncer.poolMode | quote }}
+            - name: AUTH_TYPE
+              value: scram-sha-256
+            - name: MAX_CLIENT_CONN
+              value: {{ .Values.pgbouncer.maxClientConn | quote }}
+            - name: DEFAULT_POOL_SIZE
+              value: {{ .Values.pgbouncer.defaultPoolSize | quote }}
+            - name: IGNORE_STARTUP_PARAMETERS
+              value: "extra_float_digits"
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1"
+              memory: "512Mi"
+          readinessProbe:
+            tcpSocket:
+              port: 5432
+            initialDelaySeconds: 2
+            periodSeconds: 3
+{{- end }}
