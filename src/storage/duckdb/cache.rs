@@ -128,31 +128,43 @@ fn ensure_disk_cache_reaper(base_cache_dir: &Path) {
     });
 }
 
+fn collect_files_recursive(
+    dir: &Path,
+    total_bytes: &mut u64,
+    files: &mut Vec<(PathBuf, u64, SystemTime)>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_files_recursive(&path, total_bytes, files);
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        *total_bytes = total_bytes.saturating_add(len);
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        files.push((path, len, modified));
+    }
+}
+
 fn evict_oldest_cache_files(
     dir: &Path,
     max_bytes: u64,
     target_bytes: u64,
     min_age: Duration,
 ) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
     let now = SystemTime::now();
     let mut total_bytes: u64 = 0;
     let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let len = meta.len();
-        total_bytes = total_bytes.saturating_add(len);
-        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        files.push((path, len, modified));
-    }
+    collect_files_recursive(dir, &mut total_bytes, &mut files);
     if total_bytes <= max_bytes {
         return 0;
     }
@@ -187,7 +199,9 @@ mod tests {
     #[test]
     fn evict_oldest_cache_files_caps_directory_size() {
         let dir = tempfile::tempdir().unwrap();
-        let old1 = dir.path().join("old1.bin");
+        let nested = dir.path().join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let old1 = nested.join("old1.bin");
         let old2 = dir.path().join("old2.bin");
         std::fs::write(&old1, vec![b'a'; 600]).unwrap();
         std::fs::write(&old2, vec![b'b'; 600]).unwrap();

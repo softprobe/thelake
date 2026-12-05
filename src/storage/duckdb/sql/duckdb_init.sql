@@ -47,7 +47,7 @@ SET experimental_metadata_reuse = true;
 -- On-disk HTTP/S3 cache (community extension). Directory is templated.
 INSTALL cache_httpfs FROM community;
 LOAD cache_httpfs;
-SET cache_httpfs_cache_block_size = 8388608;
+SET cache_httpfs_cache_block_size = 1048576;
 SET cache_httpfs_disk_cache_reader_enable_memory_cache = 0;
 SET cache_httpfs_type = 'on_disk';
 SET cache_httpfs_min_disk_bytes_for_cache = 10737418240;
