@@ -91,9 +91,9 @@ pub(super) fn catalog_is_attached(conn: &Connection, alias: &str) -> bool {
     conn.query_row(&sql, [], |_| Ok(())).is_ok()
 }
 
-/// Query workers: one DuckDB thread each. Default `threads = nproc` on every
-/// connection made Grafana refresh occupy hundreds of OS threads and 15s timeouts.
-pub(crate) const QUERY_DUCKDB_THREADS: i64 = 1;
+/// Query workers: cap DuckDB threads per connection to avoid thread explosion
+/// across concurrent query slots while still parallelizing remote Parquet reads.
+pub(crate) const QUERY_DUCKDB_THREADS: i64 = 4;
 pub(crate) const QUERY_DUCKDB_MEMORY: &str = "512MB";
 /// Writers / maintenance: classic Prom dual-write + live OTEL need more than 512MB.
 pub(crate) const WRITER_DUCKDB_THREADS: i64 = 1;
