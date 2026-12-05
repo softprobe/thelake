@@ -28,6 +28,7 @@ SET threads = {{threads}};
 SET memory_limit = '{{memory_limit}}';
 {{#temp_directory}}
 SET temp_directory = '{{temp_directory}}';
+SET max_temp_directory_size = '1GB';
 {{/temp_directory}}
 
 -- Read-after-write visibility: never serve a guessed/stale DuckLake snapshot.
@@ -36,7 +37,7 @@ SET unsafe_enable_version_guessing = false;
 {{#enable_query_tuning}}
 -- Query-path caches (required when the query section is enabled).
 SET enable_object_cache = true;
-SET enable_external_file_cache = true;
+SET enable_external_file_cache = false;
 SET enable_http_metadata_cache = true;
 SET parquet_metadata_cache = true;
 SET experimental_metadata_reuse = true;
@@ -46,7 +47,7 @@ SET experimental_metadata_reuse = true;
 -- On-disk HTTP/S3 cache (community extension). Directory is templated.
 INSTALL cache_httpfs FROM community;
 LOAD cache_httpfs;
-SET cache_httpfs_cache_block_size = 8388608;
+SET cache_httpfs_cache_block_size = 1048576;
 SET cache_httpfs_disk_cache_reader_enable_memory_cache = 0;
 SET cache_httpfs_type = 'on_disk';
 SET cache_httpfs_min_disk_bytes_for_cache = 10737418240;
