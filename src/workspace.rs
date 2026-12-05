@@ -177,9 +177,22 @@ impl WorkspaceManager {
         config: Arc<Config>,
         control_plane: Option<ControlPlaneRuntime>,
     ) -> Result<Self> {
+        Self::connect_with_roles(config, control_plane, &crate::roles::ThelakeRoleSet::all()).await
+    }
+
+    /// Connect the catalog registry and build a role-scoped workspace cache.
+    pub async fn connect_with_roles(
+        config: Arc<Config>,
+        control_plane: Option<ControlPlaneRuntime>,
+        roles: &crate::roles::ThelakeRoleSet,
+    ) -> Result<Self> {
         let scope_registry = DuckLakeScopeResolver::connect(config.as_ref()).await?;
         Ok(Self {
-            catalog_sessions: CatalogSessions::new(Arc::clone(&config), scope_registry.clone()),
+            catalog_sessions: CatalogSessions::new_with_roles(
+                Arc::clone(&config),
+                scope_registry.clone(),
+                roles,
+            ),
             promotion_usage: Arc::new(crate::promotion_recommendations::AttrUsageTracker::new()),
             config,
             workspaces: DashMap::new(),
@@ -203,6 +216,21 @@ impl WorkspaceManager {
 
     pub fn config(&self) -> &Config {
         self.config.as_ref()
+    }
+
+    /// Role-aware readiness probe: probes `query` when enabled, otherwise
+    /// `writer` or `maintenance` when enabled.
+    pub(crate) async fn probe_ready(
+        &self,
+        ws: &WorkspaceContext,
+        readiness_sql: crate::sql::trusted::TrustedSql,
+    ) -> Result<()> {
+        let pool = self.catalog_sessions.pool_for(&ws.physical).await?;
+        if pool.lanes().query_lane {
+            ws.query().execute_trusted(readiness_sql).await?;
+            return Ok(());
+        }
+        pool.probe_non_query_ready(readiness_sql.as_str())
     }
 
     /// Open the physical lake from process config. Shared mode has one lake;
@@ -666,6 +694,20 @@ pub(crate) struct DuckLakeScopeResolver {
     workspace_scope_mode: WorkspaceScopeMode,
 }
 
+fn is_transient_postgres_startup_error(error: &anyhow::Error) -> bool {
+    let msg = format!("{error:#}").to_ascii_lowercase();
+    msg.contains("connection refused")
+        || msg.contains("error connecting to server")
+        || msg.contains("starting up")
+        || msg.contains("connection reset")
+        || msg.contains("closed")
+        || msg.contains("timed out")
+        || msg.contains("timeout")
+        || msg.contains("dns")
+        || msg.contains("failed to lookup address")
+        || msg.contains("broken pipe")
+}
+
 impl DuckLakeScopeResolver {
     pub(crate) fn default_physical_scope(&self) -> &PhysicalScope {
         &self.default_physical_scope
@@ -685,12 +727,37 @@ impl DuckLakeScopeResolver {
     pub(crate) async fn connect(config: &Config) -> Result<Self> {
         let dl = &config.ducklake;
         let resolver = Self::build_pool(dl)?;
-        resolver.ensure_registry().await?;
         let default_scope = resolver.default_physical_scope.clone();
-        resolver
-            .with_scope_initialization_lock(&default_scope, async { resolver.ensure_scope().await })
-            .await?;
-        Ok(resolver)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut backoff = std::time::Duration::from_millis(250);
+        loop {
+            let attempt = async {
+                resolver
+                    .with_scope_initialization_lock(&default_scope, async {
+                        resolver.ensure_registry().await?;
+                        resolver.ensure_scope().await
+                    })
+                    .await?;
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+            match attempt {
+                Ok(()) => return Ok(resolver),
+                Err(error)
+                    if is_transient_postgres_startup_error(&error)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    tracing::warn!(
+                        error = %error,
+                        retry_in_ms = backoff.as_millis() as u64,
+                        "Postgres registry not ready yet; retrying connect"
+                    );
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(std::time::Duration::from_secs(2));
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     fn build_pool(dl: &DuckLakeConfig) -> Result<Self> {

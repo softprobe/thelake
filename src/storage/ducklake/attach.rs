@@ -35,25 +35,30 @@ impl<'a> PostgresAttachLock<'a> {
         let target = scope.catalog_dsn();
         let scope_key = scope.attach_serialization_key();
         let remote_lock = format!(
-            "SELECT pg_advisory_lock(hashtextextended('{}', 0));",
+            "SELECT pg_advisory_xact_lock(hashtextextended('{}', 0))",
             escape_sql_literal(&scope_key)
         );
-        conn.execute_batch(&format!(
-            "ATTACH '{}' AS {POSTGRES_ATTACH_LOCK_ALIAS} (TYPE postgres);\nSELECT * FROM postgres_execute('{POSTGRES_ATTACH_LOCK_ALIAS}', '{}');",
-            escape_sql_literal(target),
-            escape_sql_literal(&remote_lock),
-        ))?;
+        let sql = crate::sql::ducklake::attach_lock_acquire_sql(
+            POSTGRES_ATTACH_LOCK_ALIAS,
+            &escape_sql_literal(target),
+            &escape_sql_literal(&remote_lock),
+        );
+        conn.execute_batch(&sql)?;
         Ok(Self { conn })
     }
 }
 
 impl Drop for PostgresAttachLock<'_> {
     fn drop(&mut self) {
-        let remote_unlock = "SELECT pg_advisory_unlock_all();";
-        let _ = self.conn.execute_batch(&format!(
-            "SELECT * FROM postgres_execute('{POSTGRES_ATTACH_LOCK_ALIAS}', '{}'); DETACH {POSTGRES_ATTACH_LOCK_ALIAS};",
-            escape_sql_literal(remote_unlock),
-        ));
+        let commit_sql = crate::sql::ducklake::attach_lock_commit_sql(POSTGRES_ATTACH_LOCK_ALIAS);
+        if self.conn.execute_batch(&commit_sql).is_err() {
+            let detach_if_exists =
+                crate::sql::ducklake::detach_sql(POSTGRES_ATTACH_LOCK_ALIAS, true);
+            let _ = self.conn.execute_batch(&detach_if_exists);
+            return;
+        }
+        let detach = crate::sql::ducklake::detach_sql(POSTGRES_ATTACH_LOCK_ALIAS, false);
+        let _ = self.conn.execute_batch(&detach);
     }
 }
 
@@ -140,6 +145,17 @@ impl<'a> DuckLakeSessionFactory<'a> {
         Ok(Some(cache_path))
     }
 
+    fn duckdb_temp_dir(&self) -> Result<Option<PathBuf>> {
+        let Some(base) = self.config.query.cache_dir.as_ref() else {
+            return Ok(None);
+        };
+        let temp_path = PathBuf::from(base).join("duckdb_tmp");
+        std::fs::create_dir_all(&temp_path).with_context(|| {
+            format!("create DuckDB temp spill directory {}", temp_path.display())
+        })?;
+        Ok(Some(temp_path))
+    }
+
     fn open_with_resources(
         &self,
         scope: &PhysicalScope,
@@ -149,6 +165,7 @@ impl<'a> DuckLakeSessionFactory<'a> {
         cache_directory: Option<&Path>,
     ) -> Result<Connection> {
         let conn = open_in_memory_capped(threads, memory_limit).context("DuckDB open failed")?;
+        let temp_dir = self.duckdb_temp_dir()?;
         let mut params = match kind {
             DuckLakeSessionKind::Query => {
                 DuckDbInitParams::query(threads, memory_limit, cache_directory)
@@ -158,6 +175,7 @@ impl<'a> DuckLakeSessionFactory<'a> {
             }
         };
         params.ducklake_extension_path = Some(Path::new(&self.config.ducklake.extension_path));
+        params.temp_directory = temp_dir.as_deref();
         apply_duckdb_init(&conn, &params).context("DuckDB init")?;
         configure_object_store(&conn, self.config, scope.warehouse_uri())
             .context("configure object store")?;

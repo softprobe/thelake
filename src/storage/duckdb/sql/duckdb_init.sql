@@ -26,6 +26,9 @@ SET ducklake_retry_wait_ms = 100;
 -- Resource caps (also applied at Connection::open when possible).
 SET threads = {{threads}};
 SET memory_limit = '{{memory_limit}}';
+{{#temp_directory}}
+SET temp_directory = '{{temp_directory}}';
+{{/temp_directory}}
 
 -- Read-after-write visibility: never serve a guessed/stale DuckLake snapshot.
 SET unsafe_enable_version_guessing = false;

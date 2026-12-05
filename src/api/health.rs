@@ -72,8 +72,9 @@ pub async fn health_check() -> (StatusCode, Json<serde_json::Value>) {
 pub async fn ready_check(State(state): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
     let probe = tokio::spawn(async move {
         let ws = state.workspace_for_id("").await?;
-        ws.query()
-            .execute_trusted(crate::sql::health::readiness_sql())
+        state
+            .workspaces
+            .probe_ready(&ws, crate::sql::health::readiness_sql())
             .await
     });
     let reason = match tokio::time::timeout(std::time::Duration::from_secs(30), probe).await {
@@ -89,7 +90,7 @@ pub async fn ready_check(State(state): State<AppState>) -> (StatusCode, Json<ser
         // Raw engine errors can carry the catalog DSN (credentials): log the
         // detail, return a generic reason. Same policy as the LLM query API.
         Ok(Ok(Err(err))) => {
-            tracing::warn!("readiness probe failed: {err}");
+            tracing::warn!("readiness probe failed: {err:#}");
             "query engine probe failed"
         }
         Ok(Err(join_err)) => {
