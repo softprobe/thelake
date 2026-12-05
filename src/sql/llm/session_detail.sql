@@ -1,7 +1,7 @@
 WITH raw_spans AS MATERIALIZED (
     SELECT {{projection}}
     FROM traces
-    WHERE {{session_lhs}} = {{session_id_literal}}
+    WHERE session_id = {{session_id_literal}}
       AND {{exclude_recording}}
       AND {{timestamp_filter}}
 ),
