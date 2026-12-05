@@ -189,6 +189,17 @@ impl DuckLakeWriter {
         table_name: &str,
         custom_schema: Option<&Arc<Schema>>,
     ) -> Result<()> {
+        super::attach::with_scope_ddl_lock(conn, scope, || {
+            Self::ensure_table_with_conn_inner(conn, scope, table_name, custom_schema)
+        })
+    }
+
+    fn ensure_table_with_conn_inner(
+        conn: &Connection,
+        scope: &PhysicalScope,
+        table_name: &str,
+        custom_schema: Option<&Arc<Schema>>,
+    ) -> Result<()> {
         let qualified_table = ducklake_qualified_table_name(scope, table_name);
         let base_ddl = base_table_ddl(table_name)
             .ok_or_else(|| anyhow!("unsupported table for DuckLake ensure: {table_name}"))?
@@ -577,12 +588,14 @@ impl DuckLakeWriter {
     }
 
     pub(super) fn ensure_schema_for(conn: &Connection, scope: &PhysicalScope) -> Result<()> {
-        conn.execute_batch(&format!(
-            "CREATE SCHEMA IF NOT EXISTS {}.{};",
-            scope.attach_alias(),
-            scope.pg_namespace()
-        ))?;
-        Ok(())
+        super::attach::with_scope_ddl_lock(conn, scope, || {
+            conn.execute_batch(&format!(
+                "CREATE SCHEMA IF NOT EXISTS {}.{};",
+                scope.attach_alias(),
+                scope.pg_namespace()
+            ))?;
+            Ok(())
+        })
     }
 
     pub(super) fn insert_order_clause(&self, table_name: &str) -> &'static str {
