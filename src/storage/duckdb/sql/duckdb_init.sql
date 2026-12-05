@@ -37,7 +37,7 @@ SET unsafe_enable_version_guessing = false;
 {{#enable_query_tuning}}
 -- Query-path caches (required when the query section is enabled).
 SET enable_object_cache = true;
-SET enable_external_file_cache = true;
+SET enable_external_file_cache = false;
 SET enable_http_metadata_cache = true;
 SET parquet_metadata_cache = true;
 SET experimental_metadata_reuse = true;

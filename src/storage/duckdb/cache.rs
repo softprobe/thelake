@@ -94,9 +94,9 @@ fn enable_cache_profile_if_requested(conn: &Connection) -> Result<()> {
 static CACHE_PROFILE_INIT: Lazy<AtomicBool> = Lazy::new(|| AtomicBool::new(false));
 static CACHE_REAPER_STARTED: Lazy<AtomicBool> = Lazy::new(|| AtomicBool::new(false));
 
-const MAX_DISK_CACHE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
-const TARGET_DISK_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024 + 512 * 1024 * 1024;
-const DISK_CACHE_REAP_INTERVAL: Duration = Duration::from_secs(15);
+const MAX_DISK_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
+const TARGET_DISK_CACHE_BYTES: u64 = 768 * 1024 * 1024;
+const DISK_CACHE_REAP_INTERVAL: Duration = Duration::from_secs(10);
 const DISK_CACHE_MIN_EVICT_AGE: Duration = Duration::from_secs(10);
 
 /// `cache_httpfs` checks host-node free disk rather than container `emptyDir` quotas.
