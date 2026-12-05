@@ -61,7 +61,7 @@ spec:
                 metadata_enabled: false
                 reader_safety_grace_seconds: 300
               ducklake:
-                metadata_path: "host={{ if .Values.pgbouncer.enabled }}thelake-pgbouncer{{ else }}thelake-postgres{{ end }} port=5432 dbname=ducklake user=ducklake password=ducklake sslmode=disable"
+                metadata_path: "host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=ducklake sslmode=disable"
                 data_path: "gs://{{ .Values.gcs.bucket }}/{{ .Values.gcs.prefix }}/"
                 catalog_alias: "{{ .Values.ducklake.catalogAlias }}"
                 metadata_schema: "{{ .Values.ducklake.metadataSchema }}"

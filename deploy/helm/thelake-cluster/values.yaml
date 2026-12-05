@@ -48,12 +48,12 @@ reader:
       cpu: "2"
       memory: "4Gi"
       ephemeral-storage: "10Gi"
-  queryMaxConnections: 10
+  queryMaxConnections: 4
 
 postgres:
   image: postgres:17
   storageSize: 20Gi
-  maxConnections: 100
+  maxConnections: 200
   sharedBuffers: 1GB
   resources:
     requests:
@@ -64,10 +64,3 @@ postgres:
       cpu: "2"
       memory: "4Gi"
       ephemeral-storage: "10Gi"
-
-pgbouncer:
-  enabled: true
-  image: edoburu/pgbouncer:latest
-  poolMode: transaction
-  maxClientConn: 1000
-  defaultPoolSize: 80
