@@ -1,17 +1,4 @@
 writer:
-  replicas: 2
-  resources:
-    requests:
-      cpu: "4"
-      memory: "8Gi"
-    limits:
-      cpu: "4"
-      memory: "8Gi"
-  writerPoolSize: 8
-  flushIntervalSeconds: 1
-  bufferSizeMb: 64
-
-reader:
   replicas: 4
   resources:
     requests:
@@ -20,10 +7,23 @@ reader:
     limits:
       cpu: "4"
       memory: "8Gi"
-  queryMaxConnections: 8
+  writerPoolSize: 4
+  flushIntervalSeconds: 1
+  bufferSizeMb: 64
+
+reader:
+  replicas: 2
+  resources:
+    requests:
+      cpu: "4"
+      memory: "8Gi"
+    limits:
+      cpu: "4"
+      memory: "8Gi"
+  queryMaxConnections: 4
 
 postgres:
-  maxConnections: 200
+  maxConnections: 300
   sharedBuffers: 4GB
   resources:
     requests:
