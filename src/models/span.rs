@@ -861,6 +861,40 @@ pub fn validate_and_normalize_ingest_batch_with_baggage(
     Ok(())
 }
 
+/// Tempo and Grafana 11.2 compare span kind with `server`, `client`, `internal`,
+/// `producer`, `consumer`, and `unspecified`. Stored OTLP values (`Server`,
+/// `SPAN_KIND_SERVER`) collapse to those words.
+pub fn canonical_tempo_kind_value(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let bare = upper.strip_prefix("SPAN_KIND_").unwrap_or(upper.as_str());
+    Some(match bare {
+        "SERVER" | "CLIENT" | "INTERNAL" | "PRODUCER" | "CONSUMER" | "UNSPECIFIED" => {
+            bare.to_ascii_lowercase()
+        }
+        _ => trimmed.to_string(),
+    })
+}
+
+/// Tempo and Grafana 11.2 compare status with `error`, `ok`, and `unset`.
+pub fn canonical_tempo_status_value(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let bare = upper.strip_prefix("STATUS_CODE_").unwrap_or(upper.as_str());
+    Some(match bare {
+        "ERROR" | "2" => "error".to_string(),
+        "OK" | "1" => "ok".to_string(),
+        "UNSET" | "0" => "unset".to_string(),
+        _ => trimmed.to_ascii_lowercase(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{encode_instrumentation_scope, encode_links, Span, SpanEvent};

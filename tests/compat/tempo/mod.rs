@@ -380,6 +380,26 @@ async fn tempo_query_contract_cases_cover_routes_envelopes_errors_and_empty_resu
 }
 
 #[tokio::test]
+async fn tempo_query_grafana_v2_tag_route_fails_closed_so_autocomplete_uses_v1() {
+    let fixture = fixture();
+    let (router, _state, _temp) = build_seeded_tempo_router(&fixture.records).await;
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/v2/search/tags")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("v2 tag route");
+    let status = response.status();
+    assert!(
+        status.is_client_error() || status.is_server_error(),
+        "Grafana 11.2 falls back to /api/search/tags only when v2 fails, got {status}"
+    );
+}
+
+#[tokio::test]
 async fn tempo_query_trace_responses_preserve_otlp_fidelity_and_ordering() {
     let fixture = fixture();
     let (router, _state, _temp) = build_seeded_tempo_router(&fixture.records).await;

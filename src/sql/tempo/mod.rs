@@ -590,11 +590,49 @@ fn is_persisted_status_code_field(field: &crate::compat::tempo::traceql::TraceFi
     crate::compat::tempo::traceql::is_status_field(field)
 }
 
+/// Grafana and Tempo compare kind with `server` / `SPAN_KIND_SERVER`, not the
+/// stored `Server` debug form.
+fn canonical_kind_sql() -> String {
+    "CASE UPPER(REPLACE(COALESCE(CAST(span_kind AS VARCHAR), ''), 'SPAN_KIND_', '')) \
+WHEN 'SERVER' THEN 'server' \
+WHEN 'CLIENT' THEN 'client' \
+WHEN 'INTERNAL' THEN 'internal' \
+WHEN 'PRODUCER' THEN 'producer' \
+WHEN 'CONSUMER' THEN 'consumer' \
+WHEN 'UNSPECIFIED' THEN 'unspecified' \
+ELSE NULLIF(LOWER(TRIM(CAST(span_kind AS VARCHAR))), '') END"
+        .to_string()
+}
+
+/// Tag-value discovery returns the same status words TraceQL accepts (`error`, `ok`, `unset`).
+fn canonical_status_value_sql() -> String {
+    "CASE UPPER(REPLACE(COALESCE(CAST(status_code AS VARCHAR), ''), 'STATUS_CODE_', '')) \
+WHEN 'ERROR' THEN 'error' \
+WHEN '2' THEN 'error' \
+WHEN 'OK' THEN 'ok' \
+WHEN '1' THEN 'ok' \
+WHEN 'UNSET' THEN 'unset' \
+WHEN '0' THEN 'unset' \
+ELSE NULLIF(LOWER(TRIM(CAST(status_code AS VARCHAR))), '') END"
+        .to_string()
+}
+
+fn is_kind_field(field: &crate::compat::tempo::traceql::TraceField) -> bool {
+    matches!(
+        field,
+        crate::compat::tempo::traceql::TraceField::Intrinsic(key)
+            if matches!(key.as_str(), "kind" | "span:kind" | "span.kind")
+    )
+}
+
 fn tag_value_sql(key: &str) -> String {
     match key {
         "name" => "message_type".to_string(),
-        "kind" => "span_kind".to_string(),
-        "status" => "status_code".to_string(),
+        "kind" => canonical_kind_sql(),
+        "status" => canonical_status_value_sql(),
+        "statusMessage" | "span:statusMessage" | "span.statusMessage" => {
+            "NULLIF(status_message, '')".to_string()
+        }
         "service.name" => promoted_attr_expr("service.name").expect("service.name mapping"),
         "agent.name" | "gen_ai.agent.name" | "sp.agent.name" => {
             promoted_attr_expr(key).expect("agent.name mapping")
@@ -648,7 +686,7 @@ fn predicate_sql(predicate: &crate::compat::tempo::traceql::TracePredicate) -> S
         TraceField::Instrumentation(key) => attribute_map_varchar("instrumentation_scope", key),
         TraceField::Intrinsic(key) => match key.as_str() {
             "name" | "span:name" | "span.name" => "message_type".into(),
-            "kind" | "span:kind" | "span.kind" => "span_kind".into(),
+            "kind" | "span:kind" | "span.kind" => canonical_kind_sql(),
             "status" | "span:status" | "span.status" => "NULLIF(status_code, '')".into(),
             "status_code" | "span:status_code" | "span.status_code" => span_status_code_sql(),
             "statusMessage" | "span:statusMessage" | "span.statusMessage" => {
@@ -719,6 +757,13 @@ fn predicate_sql(predicate: &crate::compat::tempo::traceql::TracePredicate) -> S
                     .map(|value| value.to_string())
                     .unwrap_or_else(|_| "NULL".into());
                 format!("{missing_guard} AND {actual_numeric} {comparison} {right}")
+            } else if is_kind_field(field) {
+                let token = crate::models::canonical_tempo_kind_value(expected.as_str())
+                    .unwrap_or_else(|| expected.as_str().to_string());
+                format!(
+                    "{missing_guard} AND {actual} {comparison} {}",
+                    sql_string_literal(&token)
+                )
             } else {
                 let right = sql_string_literal(expected.as_str());
                 format!("{missing_guard} AND CAST({actual} AS VARCHAR) {comparison} {right}")
@@ -926,6 +971,23 @@ mod tests {
         assert!(scan_reached_cap(10_000, trace_scan_cap(5)));
         assert!(scan_reached_cap(10_001, trace_scan_cap(5)));
         assert!(!scan_reached_cap(9_999, trace_scan_cap(5)));
+    }
+
+    #[test]
+    fn kind_predicates_match_tempo_words_and_span_kind_aliases() {
+        let selector =
+            crate::compat::tempo::traceql::parse_traceql(r#"{ kind = SPAN_KIND_SERVER }"#).unwrap();
+        let empty = BTreeMap::new();
+        let sql =
+            trace_scan_sql(windowed(&empty, Some(&selector), None, None, 1), None).expect("sql");
+        let sql = sql.as_str();
+        assert!(sql.contains("WHEN 'SERVER' THEN 'server'"), "{sql}");
+        assert!(sql.contains("= 'server'"), "{sql}");
+        let filter = sql.split("matching_traces").next().unwrap_or(sql);
+        assert!(
+            !filter.contains("attributes"),
+            "kind comparison must stay on span_kind: {filter}"
+        );
     }
 
     #[test]
@@ -1147,6 +1209,18 @@ mod tests {
             agent_vals_sql.as_str().contains("agent_name"),
             "agent.name tag values must query promoted agent_name: {}",
             agent_vals_sql.as_str()
+        );
+
+        let status_message_vals = tag_values_sql("statusMessage", Some(START_NS), Some(END_NS), 50)
+            .expect("status message values");
+        let status_message_vals = status_message_vals.as_str();
+        assert!(
+            status_message_vals.contains("status_message"),
+            "statusMessage tag values must read the status_message column: {status_message_vals}"
+        );
+        assert!(
+            !status_message_vals.contains("attributes"),
+            "statusMessage tag values must not scan attribute maps: {status_message_vals}"
         );
 
         let inst_cmp = crate::compat::tempo::traceql::parse_traceql(

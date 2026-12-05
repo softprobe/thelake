@@ -411,9 +411,24 @@ self_monitoring:
 EOF
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
-DUCKDB_LIB_DIR="$(find "${TARGET_DIR}/duckdb-download" -type f \( -name 'libduckdb.so*' -o -name 'libduckdb.dylib*' \) -print -quit 2>/dev/null | xargs dirname 2>/dev/null || true)"
+# Prefer the engine pinned next to the DuckLake extension. A restored Cargo
+# cache can also contain an older libduckdb, and the first match will refuse
+# to load the newer extension.
+DUCKDB_VERSION="$(awk '$1 == "duckdb_version" { print $2; exit }' "$ROOT/scripts/ducklake-extension.lock")"
+find_duckdb_lib() {
+  local root="$1"
+  local found=""
+  if [[ -n "$DUCKDB_VERSION" && -d "$root" ]]; then
+    found="$(find "$root" -type f \( -name 'libduckdb.so*' -o -name 'libduckdb.dylib*' \) \( -path "*/${DUCKDB_VERSION}/*" -o -path "*/v${DUCKDB_VERSION}/*" \) -print -quit 2>/dev/null | xargs dirname 2>/dev/null || true)"
+  fi
+  if [[ -z "$found" && -d "$root" ]]; then
+    found="$(find "$root" -type f \( -name 'libduckdb.so*' -o -name 'libduckdb.dylib*' \) -print -quit 2>/dev/null | xargs dirname 2>/dev/null || true)"
+  fi
+  printf '%s' "$found"
+}
+DUCKDB_LIB_DIR="$(find_duckdb_lib "${TARGET_DIR}/duckdb-download")"
 if [[ -z "${DUCKDB_LIB_DIR}" ]]; then
-  DUCKDB_LIB_DIR="$(find "${ROOT}/target/duckdb-download" -type f \( -name 'libduckdb.so*' -o -name 'libduckdb.dylib*' \) -print -quit 2>/dev/null | xargs dirname 2>/dev/null || true)"
+  DUCKDB_LIB_DIR="$(find_duckdb_lib "${ROOT}/target/duckdb-download")"
 fi
 if [[ -z "${DUCKDB_LIB_DIR}" && -f "$ROOT/dist/libduckdb.so" ]]; then
   DUCKDB_LIB_DIR="$ROOT/dist"

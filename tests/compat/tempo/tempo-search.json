@@ -431,6 +431,283 @@
       "path": "/api/search/tag/service.name/values",
       "params": {"q": "api"},
       "expect": {"status": 501, "envelope": "error", "softprobe_code": "unsupported_feature"}
+    },
+    {
+      "id": "tempo-search-span-inequality",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{span.http.method!=\"GET\"}"},
+      "expect": {"status": 200, "envelope": "search", "trace_count": 1}
+    },
+    {
+      "id": "tempo-search-span-regex",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{span.http.method=~\"GET|POST\"}"},
+      "expect": {"status": 200, "envelope": "search", "trace_count": 2}
+    },
+    {
+      "id": "tempo-search-span-not-regex",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{span.http.method!~\"POST\"}"},
+      "expect": {"status": 200, "envelope": "search", "trace_count": 1}
+    },
+    {
+      "id": "tempo-search-resource-inequality",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{resource.deployment.environment!=\"prod\"}"},
+      "expect": {"status": 200, "envelope": "search", "trace_count": 1}
+    },
+    {
+      "id": "tempo-search-resource-regex",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{resource.service.name=~\"api.*\"}"},
+      "expect": {"status": 200, "envelope": "search", "trace_count": 1}
+    },
+    {
+      "id": "tempo-search-resource-not-regex",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{resource.service.name!~\"^api\"}"},
+      "expect": {"status": 200, "envelope": "search", "trace_count": 1}
+    },
+    {
+      "id": "tempo-search-boolean-and-across-scopes",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{resource.deployment.environment=\"prod\" && span.db.system=\"postgres\" && instrumentation.name=\"tempo.trace.fixture\"}"},
+      "expect": {"status": 200, "envelope": "search", "trace_count": 1}
+    },
+    {
+      "id": "tempo-search-parenthesized-or-and",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{(name=\"worker\" || name=\"checkout\") && resource.deployment.environment=\"staging\"}"},
+      "expect": {"status": 200, "envelope": "search", "trace_count": 1}
+    },
+    {
+      "id": "tempo-search-kind-server",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{kind=server}"},
+      "expect": {"status": 200, "envelope": "search", "trace_count": 1}
+    },
+    {
+      "id": "tempo-search-kind-alias",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{kind=SPAN_KIND_CLIENT}"},
+      "expect": {"status": 200, "envelope": "search", "trace_count": 1}
+    },
+    {
+      "id": "tempo-search-span-kind-internal",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{span:kind=internal}"},
+      "expect": {"status": 200, "envelope": "search", "trace_count": 2}
+    },
+    {
+      "id": "tempo-search-kind-inequality",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{kind!=server}"},
+      "expect": {"status": 200, "envelope": "search", "trace_count": 2}
+    },
+    {
+      "id": "tempo-search-status-message",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{statusMessage=\"upstream failed\"}"},
+      "expect": {"status": 200, "envelope": "search", "trace_count": 1}
+    },
+    {
+      "id": "tempo-search-status-message-inequality-skips-missing",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{statusMessage!=\"upstream failed\"}"},
+      "expect": {"status": 200, "envelope": "search", "trace_count": 0}
+    },
+    {
+      "id": "tempo-search-duration-less-than",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{duration<1s}"},
+      "expect": {"status": 200, "envelope": "search", "trace_count": 1}
+    },
+    {
+      "id": "tempo-search-duration-less-or-equal",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{duration<=1s}"},
+      "expect": {"status": 200, "envelope": "search", "trace_count": 2}
+    },
+    {
+      "id": "tempo-search-instrumentation-inequality",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{instrumentation.name!=\"tempo.trace.fixture\"}"},
+      "expect": {"status": 200, "envelope": "search", "trace_count": 2}
+    },
+    {
+      "id": "tempo-search-instrumentation-regex",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{instrumentation.version=~\"1\\\\.1\"}"},
+      "expect": {"status": 200, "envelope": "search", "trace_count": 1}
+    },
+    {
+      "id": "tempo-search-grafana-editor-query",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {
+        "q": "{resource.service.name=\"api\"&&span.http.method=\"GET\"&&status=error&&kind=server&&duration>1s}",
+        "spss": "3",
+        "limit": "20"
+      },
+      "expect": {"status": 200, "envelope": "search", "trace_count": 1}
+    },
+    {
+      "id": "tempo-search-invalid-regex",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{span.http.method=~\"[\"}"},
+      "expect": {"status": 400, "envelope": "error", "softprobe_code": "bad_request"}
+    },
+    {
+      "id": "tempo-search-event-field-unsupported",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{event.exception.type=\"Timeout\"}"},
+      "expect": {"status": 501, "envelope": "error", "softprobe_code": "unsupported_feature"}
+    },
+    {
+      "id": "tempo-search-link-field-unsupported",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{link.kind=\"async\"}"},
+      "expect": {"status": 501, "envelope": "error", "softprobe_code": "unsupported_feature"}
+    },
+    {
+      "id": "tempo-search-root-name-unsupported",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{rootName=\"checkout\"}"},
+      "expect": {"status": 501, "envelope": "error", "softprobe_code": "unsupported_feature"}
+    },
+    {
+      "id": "tempo-search-root-service-unsupported",
+      "provenance": "grafana-11.2/traceql-search",
+      "path": "/api/search",
+      "params": {"q": "{rootServiceName=\"api\"}"},
+      "expect": {"status": 501, "envelope": "error", "softprobe_code": "unsupported_feature"}
+    },
+    {
+      "id": "tempo-tag-values-http-method",
+      "provenance": "grafana-11.2/tag-autocomplete",
+      "path": "/api/search/tag/http.method/values",
+      "params": {},
+      "expect": {"status": 200, "envelope": "tag_values", "values": ["GET", "POST"]}
+    },
+    {
+      "id": "tempo-tag-values-deployment-environment",
+      "provenance": "grafana-11.2/tag-autocomplete",
+      "path": "/api/search/tag/deployment.environment/values",
+      "params": {},
+      "expect": {"status": 200, "envelope": "tag_values", "values": ["prod", "staging"]}
+    },
+    {
+      "id": "tempo-tag-values-http-route",
+      "provenance": "grafana-11.2/tag-autocomplete",
+      "path": "/api/search/tag/http.route/values",
+      "params": {},
+      "expect": {"status": 200, "envelope": "tag_values", "values": ["/checkout"]}
+    },
+    {
+      "id": "tempo-tag-values-db-system",
+      "provenance": "grafana-11.2/tag-autocomplete",
+      "path": "/api/search/tag/db.system/values",
+      "params": {},
+      "expect": {"status": 200, "envelope": "tag_values", "values": ["postgres"]}
+    },
+    {
+      "id": "tempo-tag-values-queue-name",
+      "provenance": "grafana-11.2/tag-autocomplete",
+      "path": "/api/search/tag/queue.name/values",
+      "params": {},
+      "expect": {"status": 200, "envelope": "tag_values", "values": ["jobs"]}
+    },
+    {
+      "id": "tempo-tag-values-name",
+      "provenance": "grafana-11.2/tag-autocomplete",
+      "path": "/api/search/tag/name/values",
+      "params": {},
+      "expect": {"status": 200, "envelope": "tag_values", "values": ["checkout", "grandchild", "parallel", "query", "worker"]}
+    },
+    {
+      "id": "tempo-tag-values-kind",
+      "provenance": "grafana-11.2/tag-autocomplete",
+      "path": "/api/search/tag/kind/values",
+      "params": {},
+      "expect": {"status": 200, "envelope": "tag_values", "values": ["client", "internal", "server"]}
+    },
+    {
+      "id": "tempo-tag-values-kind-historical",
+      "provenance": "grafana-11.2/tag-autocomplete",
+      "path": "/api/search/tag/kind/values",
+      "params": {"start": "1700000000", "end": "1700000020"},
+      "expect": {"status": 200, "envelope": "tag_values", "values": ["client", "internal", "server"]}
+    },
+    {
+      "id": "tempo-tag-values-status",
+      "provenance": "grafana-11.2/tag-autocomplete",
+      "path": "/api/search/tag/status/values",
+      "params": {},
+      "expect": {"status": 200, "envelope": "tag_values", "values": ["error", "ok", "unset"]}
+    },
+    {
+      "id": "tempo-tag-values-status-message",
+      "provenance": "grafana-11.2/tag-autocomplete",
+      "path": "/api/search/tag/statusMessage/values",
+      "params": {},
+      "expect": {"status": 200, "envelope": "tag_values", "values": ["upstream failed"]}
+    },
+    {
+      "id": "tempo-tag-values-status-message-historical",
+      "provenance": "grafana-11.2/tag-autocomplete",
+      "path": "/api/search/tag/statusMessage/values",
+      "params": {"start": "1700000000", "end": "1700000020"},
+      "expect": {"status": 200, "envelope": "tag_values", "values": ["upstream failed"]}
+    },
+    {
+      "id": "tempo-tag-values-exception-type",
+      "provenance": "grafana-11.2/tag-autocomplete",
+      "path": "/api/search/tag/exception.type/values",
+      "params": {},
+      "expect": {"status": 200, "envelope": "tag_values", "values": ["CacheMiss", "Timeout"]}
+    },
+    {
+      "id": "tempo-tag-values-exception-message",
+      "provenance": "grafana-11.2/tag-autocomplete",
+      "path": "/api/search/tag/exception.message/values",
+      "params": {},
+      "expect": {"status": 200, "envelope": "tag_values", "values": ["upstream"]}
+    },
+    {
+      "id": "tempo-tag-values-link-kind",
+      "provenance": "grafana-11.2/tag-autocomplete",
+      "path": "/api/search/tag/link.kind/values",
+      "params": {},
+      "expect": {"status": 200, "envelope": "tag_values", "values": ["async", "cache"]}
+    },
+    {
+      "id": "tempo-tag-values-link-source",
+      "provenance": "grafana-11.2/tag-autocomplete",
+      "path": "/api/search/tag/link.source/values",
+      "params": {},
+      "expect": {"status": 200, "envelope": "tag_values", "values": ["checkout", "grandchild"]}
     }
   ]
 }

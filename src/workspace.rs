@@ -469,7 +469,12 @@ impl WorkspaceManager {
         // Keep its cleanup in the same operation and make retries harmless.
         let mut client = self.scope_registry.pool.get().await?;
         let transaction = client.transaction().await?;
-        for table in ["session_summary", "session_summary_dirty", "tag_index"] {
+        for table in [
+            "session_summary",
+            "session_summary_dirty",
+            "tag_index",
+            "tag_value_index",
+        ] {
             let delete_sql = crate::sql::maintenance::workspace_purge::workspace_summary_delete_sql(
                 scope.pg_namespace(),
                 table,

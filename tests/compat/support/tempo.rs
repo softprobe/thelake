@@ -200,7 +200,15 @@ pub async fn ingest_records(router: &Router, records: &[TempoRecord], bearer: Op
         .await
         .expect("trace ingest request");
     let status = response.status();
-    assert_eq!(status, StatusCode::OK, "trace ingest status={status}");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("trace ingest body");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "trace ingest status={status} body={}",
+        String::from_utf8_lossy(&body)
+    );
 }
 
 pub async fn flush_traces(state: &softprobe_runtime::api::AppState, workspace_id: &str) {
