@@ -999,6 +999,8 @@ paths:
       responses:
         "200":
           description: Query result
+        "403":
+          description: Raw SQL is disabled for a shared workspace scope
   /v1/fields:
     get:
       tags: [query]
