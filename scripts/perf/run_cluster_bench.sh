@@ -271,8 +271,8 @@ echo "[metrics] collecting GCS size, pod resource usage, and PostgreSQL stats...
       count(*) FILTER (WHERE end_snapshot IS NOT NULL) AS expired_files,
       round(sum(file_size_bytes) FILTER (WHERE end_snapshot IS NULL) / 1048576.0, 2) AS active_mb,
       round(min(file_size_bytes) FILTER (WHERE end_snapshot IS NULL) / 1048576.0, 2) AS min_mb,
-      round((percentile_cont(0.5) WITHIN GROUP (ORDER BY file_size_bytes) FILTER (WHERE end_snapshot IS NULL)) / 1048576.0, 2) AS p50_mb,
-      round((percentile_cont(0.95) WITHIN GROUP (ORDER BY file_size_bytes) FILTER (WHERE end_snapshot IS NULL)) / 1048576.0, 2) AS p95_mb,
+      round((percentile_cont(0.5) WITHIN GROUP (ORDER BY file_size_bytes) FILTER (WHERE end_snapshot IS NULL))::numeric / 1048576.0, 2) AS p50_mb,
+      round((percentile_cont(0.95) WITHIN GROUP (ORDER BY file_size_bytes) FILTER (WHERE end_snapshot IS NULL))::numeric / 1048576.0, 2) AS p95_mb,
       round(max(file_size_bytes) FILTER (WHERE end_snapshot IS NULL) / 1048576.0, 2) AS max_mb
     FROM _v_df;
     SELECT
