@@ -11,7 +11,7 @@ writer:
       ephemeral-storage: "10Gi"
   writerPoolSize: 4
   maxConcurrentFlushes: 2
-  flushIntervalSeconds: 1
+  flushIntervalSeconds: 5
   bufferSizeMb: 64
 
 reader:
