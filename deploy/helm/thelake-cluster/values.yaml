@@ -1,6 +1,6 @@
 image:
   repository: softprobe/thelake
-  tag: staging-bc4b20cecb68c337c1159ea69cc081f197c5b131
+  tag: staging-47ff41f090da577cc6aa3f1b6248385daac6eaad
   pullPolicy: IfNotPresent
 
 gcs:
