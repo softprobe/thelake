@@ -158,10 +158,7 @@ impl<'a> DuckLakeSessionFactory<'a> {
         };
         let temp_path = PathBuf::from(base).join("duckdb_tmp");
         std::fs::create_dir_all(&temp_path).with_context(|| {
-            format!(
-                "create DuckDB temp spill directory {}",
-                temp_path.display()
-            )
+            format!("create DuckDB temp spill directory {}", temp_path.display())
         })?;
         Ok(Some(temp_path))
     }

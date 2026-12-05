@@ -223,4 +223,19 @@ mod tests {
             .expect("object cache");
         assert!(object_cache);
     }
+
+    #[test]
+    fn apply_temp_directory_on_live_connection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = Connection::open_in_memory().expect("duckdb");
+        let mut params = DuckDbInitParams::query(1, "512MB", None);
+        params.temp_directory = Some(dir.path());
+        apply_duckdb_init(&conn, &params).expect("init with temp_directory");
+        let temp_dir: String = conn
+            .query_row("SELECT current_setting('temp_directory')", [], |row| {
+                row.get(0)
+            })
+            .expect("temp_directory");
+        assert!(temp_dir.contains(&dir.path().to_string_lossy().to_string()));
+    }
 }

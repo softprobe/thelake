@@ -90,7 +90,7 @@ pub async fn ready_check(State(state): State<AppState>) -> (StatusCode, Json<ser
         // Raw engine errors can carry the catalog DSN (credentials): log the
         // detail, return a generic reason. Same policy as the LLM query API.
         Ok(Ok(Err(err))) => {
-            tracing::warn!("readiness probe failed: {err}");
+            tracing::warn!("readiness probe failed: {err:#}");
             "query engine probe failed"
         }
         Ok(Err(join_err)) => {
