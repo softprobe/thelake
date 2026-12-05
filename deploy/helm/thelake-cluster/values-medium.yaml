@@ -9,8 +9,8 @@ writer:
       cpu: "4"
       memory: "8Gi"
       ephemeral-storage: "10Gi"
-  writerPoolSize: 8
-  maxConcurrentFlushes: 8
+  writerPoolSize: 4
+  maxConcurrentFlushes: 2
   flushIntervalSeconds: 1
   bufferSizeMb: 64
 
