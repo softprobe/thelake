@@ -62,6 +62,27 @@ impl Drop for PostgresAttachLock<'_> {
     }
 }
 
+pub(super) fn with_scope_ddl_lock<T>(
+    conn: &Connection,
+    scope: &PhysicalScope,
+    mut f: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let lock = attach_lock(scope);
+    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _postgres_lock = PostgresAttachLock::acquire(conn, scope)?;
+    let mut attempt = 0u8;
+    loop {
+        match f() {
+            Ok(value) => return Ok(value),
+            Err(err) if attempt < 3 && err.to_string().contains("Transaction conflict") => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 pub(super) fn catalog_is_attached(conn: &Connection, alias: &str) -> bool {
     let sql = format!(
         "SELECT 1 FROM duckdb_databases() WHERE database_name = '{}' LIMIT 1;",

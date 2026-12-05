@@ -25,14 +25,17 @@ impl DuckLakeWriter {
         for table in &spec.target.tables {
             self.ensure_telemetry_table_for(table).await?;
         }
-        let prefix = self.physical_scope().catalog_prefix();
+        let scope = self.physical_scope().clone();
+        let prefix = scope.catalog_prefix();
         let ddls = self.with_attached_conn(|conn| {
-            let ddls = telemetry_column_add_ddls(&prefix, spec)
-                .map_err(|err| anyhow!("telemetry promotion validation failed: {err}"))?;
-            for ddl in &ddls {
-                conn.execute_batch(ddl)?;
-            }
-            Ok(ddls)
+            super::attach::with_scope_ddl_lock(conn, &scope, || {
+                let ddls = telemetry_column_add_ddls(&prefix, spec)
+                    .map_err(|err| anyhow!("telemetry promotion validation failed: {err}"))?;
+                for ddl in &ddls {
+                    conn.execute_batch(ddl)?;
+                }
+                Ok(ddls)
+            })
         })?;
         Ok(ddls)
     }
@@ -47,19 +50,21 @@ impl DuckLakeWriter {
     ) -> Result<Vec<String>> {
         let scope = self.physical_scope().clone();
         let ddls = self.with_attached_conn(|conn| {
-            let prefix = format!(
-                "{}.{}",
-                quote_duckdb_ident(scope.attach_alias()),
-                quote_duckdb_ident(scope.pg_namespace())
-            );
-            let ddls = business_table_create_ddls(&prefix, spec)
-                .map_err(|err| anyhow!("business table promotion validation failed: {err}"))?;
-            for ddl in &ddls {
-                conn.execute_batch(ddl).map_err(|err| {
-                    anyhow!("business table promotion failed with prefix {prefix}: {err}")
-                })?;
-            }
-            Ok(ddls)
+            super::attach::with_scope_ddl_lock(conn, &scope, || {
+                let prefix = format!(
+                    "{}.{}",
+                    quote_duckdb_ident(scope.attach_alias()),
+                    quote_duckdb_ident(scope.pg_namespace())
+                );
+                let ddls = business_table_create_ddls(&prefix, spec)
+                    .map_err(|err| anyhow!("business table promotion validation failed: {err}"))?;
+                for ddl in &ddls {
+                    conn.execute_batch(ddl).map_err(|err| {
+                        anyhow!("business table promotion failed with prefix {prefix}: {err}")
+                    })?;
+                }
+                Ok(ddls)
+            })
         })?;
         Ok(ddls)
     }
