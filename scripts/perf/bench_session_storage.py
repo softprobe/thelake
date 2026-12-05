@@ -1173,8 +1173,8 @@ def main() -> None:
             payload_format=args.format,
         )
 
-    rebuild_prom_ms = rebuild_summary(write_url, tok_prom, from_rfc, to_rfc)
-    rebuild_var_ms = rebuild_summary(write_url, tok_var, from_rfc, to_rfc) if not args.skip_variant_ingest else None
+    rebuild_prom_ms = rebuild_summary(read_url, tok_prom, from_rfc, to_rfc)
+    rebuild_var_ms = rebuild_summary(read_url, tok_var, from_rfc, to_rfc) if not args.skip_variant_ingest else None
 
     manifests = [m for _, m in dataset]
     read_cold = bench_read_by_session(
