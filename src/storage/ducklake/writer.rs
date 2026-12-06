@@ -1,4 +1,4 @@
-use super::catalog_pool::{CatalogPool, DevReset, WriterPool};
+use super::catalog_pool::{CatalogPool, DevReset};
 use super::{
     DuckLakeAccess, PhysicalScope, SharedScopeError, SharedScopeErrorCode, WorkspaceBinding,
     WorkspaceScopeMode,
@@ -27,6 +27,14 @@ static RESET_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock:
 
 use super::attach::ducklake_qualified_table_name;
 use super::util::escape_sql_literal;
+
+struct TempParquetGuard(PathBuf);
+
+impl Drop for TempParquetGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 pub(crate) struct DuckLakeWriter {
     /// Single write-path identity token (workspace + physical scope + mode).
@@ -96,10 +104,8 @@ impl DuckLakeWriter {
         })
     }
 
-    /// Wipe the lake tables, recreate traces/logs, and replay the promotion
-    /// manifests. Runs once, while the catalog pool is being created.
     pub(super) fn reset_lake(
-        writers: &WriterPool,
+        conn: &Connection,
         scope: &PhysicalScope,
         reset: &DevReset,
     ) -> Result<()> {
@@ -116,18 +122,15 @@ impl DuckLakeWriter {
         let _reset_guard = lock
             .lock()
             .map_err(|_| anyhow!("DuckLake reset lock poisoned"))?;
-        writers.with_conn(|conn| Self::drop_lake_tables(conn, scope))?;
-        writers.clear_ready();
+        Self::drop_lake_tables(conn, scope)?;
         for table_name in ["traces", "logs"] {
-            writers
-                .with_conn(|conn| Self::ensure_table_with_conn(conn, scope, table_name, None))?;
-            writers.mark_table_ready(table_name);
+            Self::ensure_table_with_conn(conn, scope, table_name, None)?;
         }
-        Self::reapply_promotions(writers, scope, &reset.telemetry, &reset.business)
+        Self::reapply_promotions(conn, scope, &reset.telemetry, &reset.business)
     }
 
     fn reapply_promotions(
-        writers: &WriterPool,
+        conn: &Connection,
         scope: &PhysicalScope,
         telemetry: &[TelemetryColumnsManifest],
         business: &[BusinessTableManifest],
@@ -137,20 +140,16 @@ impl DuckLakeWriter {
             for ddl in crate::promotion::telemetry_column_add_ddls(&prefix, manifest)
                 .map_err(|err| anyhow!("failed to rebuild telemetry promotion: {err}"))?
             {
-                writers.with_conn(|conn| {
-                    conn.execute_batch(&ddl)
-                        .map_err(|err| anyhow!("failed to rebuild telemetry promotion: {err}"))
-                })?;
+                conn.execute_batch(&ddl)
+                    .map_err(|err| anyhow!("failed to rebuild telemetry promotion: {err}"))?;
             }
         }
         for manifest in business {
             let ddls = crate::promotion::business_table_create_ddls(&prefix, manifest)
                 .map_err(|err| anyhow!("failed to rebuild business promotion: {err}"))?;
             for ddl in ddls {
-                writers.with_conn(|conn| {
-                    conn.execute_batch(&ddl)
-                        .map_err(|err| anyhow!("failed to rebuild business promotion: {err}"))
-                })?;
+                conn.execute_batch(&ddl)
+                    .map_err(|err| anyhow!("failed to rebuild business promotion: {err}"))?;
             }
         }
         Ok(())
@@ -307,14 +306,6 @@ impl DuckLakeWriter {
         Ok(())
     }
 
-    /// Borrow one writer-lane session of the shared catalog pool.
-    pub(super) fn with_attached_conn<R>(
-        &self,
-        f: impl FnOnce(&Connection) -> Result<R>,
-    ) -> Result<R> {
-        self.pool.with_writer(f)
-    }
-
     pub(super) async fn ensure_telemetry_table_for(&self, table: &TelemetryTable) -> Result<()> {
         let table_name = match table {
             TelemetryTable::Traces => "traces",
@@ -322,46 +313,38 @@ impl DuckLakeWriter {
         };
         let scope = self.physical_scope().clone();
         let table_name_owned = table_name.to_string();
-        tokio::task::spawn_blocking({
-            let pool = Arc::clone(&self.pool);
-            move || {
-                pool.with_writer(|conn| {
-                    Self::ensure_table_with_conn(conn, &scope, &table_name_owned, None)
-                })?;
-                pool.writers().mark_table_ready(&table_name_owned);
-                Ok::<(), anyhow::Error>(())
-            }
-        })
-        .await
-        .map_err(|e| anyhow!("telemetry table ensure join failed: {e}"))??;
+        self.pool
+            .with_writer(move |conn| {
+                Self::ensure_table_with_conn(conn, &scope, &table_name_owned, None)
+            })
+            .await?;
+        self.pool.mark_table_ready(table_name);
         Ok(())
     }
 
     /// Create the complete shared physical schema before query slots install
     /// workspace-filtered views. Base columns come from SQL DDL; active
     /// manifests add only their declared promotion columns.
-    pub(super) fn ensure_shared_schema(writers: &WriterPool, scope: &PhysicalScope) -> Result<()> {
-        writers.with_conn(|conn| {
-            for table_name in ["traces", "logs", "scores", "score_configs"] {
-                let qualified_table = ducklake_qualified_table_name(scope, table_name);
-                match crate::storage::schema::describe_table_columns(conn, &qualified_table) {
-                    Ok(columns) if !columns.contains_key("workspace_id") => {
-                        return Err(anyhow::anyhow!(
-                            "{}: table {table_name} is missing workspace_id; recreate it during clean cutover",
-                            SharedScopeError::new(
-                                SharedScopeErrorCode::SchemaIncompatible,
-                                format!("shared workspace table {table_name} has no ownership column"),
-                            )
-                        ));
-                    }
-                    Ok(_) => {}
-                    Err(error) if error.to_string().contains("does not exist") => {}
-                    Err(error) => return Err(error),
+    pub(super) fn ensure_shared_schema(conn: &Connection, scope: &PhysicalScope) -> Result<()> {
+        for table_name in ["traces", "logs", "scores", "score_configs"] {
+            let qualified_table = ducklake_qualified_table_name(scope, table_name);
+            match crate::storage::schema::describe_table_columns(conn, &qualified_table) {
+                Ok(columns) if !columns.contains_key("workspace_id") => {
+                    return Err(anyhow::anyhow!(
+                        "{}: table {table_name} is missing workspace_id; recreate it during clean cutover",
+                        SharedScopeError::new(
+                            SharedScopeErrorCode::SchemaIncompatible,
+                            format!("shared workspace table {table_name} has no ownership column"),
+                        )
+                    ));
                 }
-                Self::ensure_table_with_conn(conn, scope, table_name, None)?;
+                Ok(_) => {}
+                Err(error) if error.to_string().contains("does not exist") => {}
+                Err(error) => return Err(error),
             }
-            crate::storage::ducklake::validate_shared_workspace_schema(conn, scope)
-        })
+            Self::ensure_table_with_conn(conn, scope, table_name, None)?;
+        }
+        crate::storage::ducklake::validate_shared_workspace_schema(conn, scope)
     }
 
     pub(super) async fn write_record_batches_internal_with_ducklake(
@@ -378,28 +361,18 @@ impl DuckLakeWriter {
         let pool = Arc::clone(&self.pool);
         let qualified_table = ducklake_qualified_table_name(scope, table_name);
 
-        // Process-local table readiness gate: cold first touch ensures once and marks ready.
-        if !pool.writers().is_table_ready(table_name) {
-            let lock = pool.writers().table_lock(table_name);
+        if !pool.is_table_ready(table_name) {
+            let lock = pool.table_lock(table_name);
             let _guard = lock.lock().await;
-            if !pool.writers().is_table_ready(table_name) {
+            if !pool.is_table_ready(table_name) {
                 let scope = scope.clone();
                 let table_name_owned = table_name.to_string();
                 let schema_ref = record_batches[0].schema();
-                let pool_clone = Arc::clone(&pool);
-                tokio::task::spawn_blocking(move || {
-                    pool_clone.with_writer(|conn| {
-                        Self::ensure_table_with_conn(
-                            conn,
-                            &scope,
-                            &table_name_owned,
-                            Some(&schema_ref),
-                        )
-                    })
+                pool.with_writer(move |conn| {
+                    Self::ensure_table_with_conn(conn, &scope, &table_name_owned, Some(&schema_ref))
                 })
-                .await
-                .map_err(|e| anyhow!("table ensure join failed: {e}"))??;
-                pool.writers().mark_table_ready(table_name);
+                .await?;
+                pool.mark_table_ready(table_name);
             }
         }
 
@@ -456,16 +429,14 @@ impl DuckLakeWriter {
                 })
                 .collect::<Vec<_>>();
             let t_register = std::time::Instant::now();
-            let res = tokio::task::spawn_blocking(move || {
-                pool.with_writer(|conn| {
+            let res = pool
+                .with_writer(move |conn| {
                     for sql in &sqls {
                         crate::sql::execute_batch_for_parquet_ingest(conn, sql)?;
                     }
                     Ok(())
                 })
-            })
-            .await
-            .map_err(|e| anyhow!("DuckLake add_data_files task join failed: {e}"))?;
+                .await;
             let register_ms = t_register.elapsed().as_millis();
             tracing::info!(
                 table = table_name,
@@ -480,8 +451,13 @@ impl DuckLakeWriter {
             return res;
         }
 
-        let temp_path = Self::write_temp_parquet(table_name, &record_batches)?;
-        let escaped_path = escape_sql_literal(temp_path.to_string_lossy().as_ref());
+        let table_for_temp = table_name.to_string();
+        let temp_guard = tokio::task::spawn_blocking(move || {
+            Self::write_temp_parquet(&table_for_temp, &record_batches).map(TempParquetGuard)
+        })
+        .await
+        .map_err(|e| anyhow!("temp Parquet stage task join failed: {e}"))??;
+        let escaped_path = escape_sql_literal(temp_guard.0.to_string_lossy().as_ref());
         let order_clause = self.insert_order_clause(table_name);
         let select_prefix = parquet_select_for_table(table_name);
         let dedupe_id_column: Option<&'static str> = if !deduplicate_scores {
@@ -498,63 +474,60 @@ impl DuckLakeWriter {
         let select_prefix_owned = select_prefix.clone();
         let order_clause_owned = order_clause.to_string();
 
-        let write_result = tokio::task::spawn_blocking(move || {
-            pool.with_writer(|conn| {
-                super::layout::apply_otlp_writer_session(conn, &table_name_owned)?;
-                crate::sql::execute_batch_checked(conn, "BEGIN TRANSACTION;")?;
-                let insert_result = (|| {
-                    let insert = if let Some(id_column) = dedupe_id_column {
-                        if shared_scope {
-                            crate::sql::writer::insert_deduped_parquet_sql_for_workspace(
-                                &qualified_table_owned,
-                                &select_prefix_owned,
-                                &escaped_path,
-                                id_column,
-                                &order_clause_owned,
-                                dedupe_timestamp_window.as_ref(),
-                            )
-                        } else {
-                            crate::sql::writer::insert_deduped_parquet_sql(
-                                &qualified_table_owned,
-                                &select_prefix_owned,
-                                &escaped_path,
-                                id_column,
-                                &order_clause_owned,
-                                dedupe_timestamp_window.as_ref(),
-                            )
-                        }
-                    } else {
-                        crate::sql::writer::insert_batch_sql(
+        pool.with_writer(move |conn| {
+            // Keep the staged Parquet file alive until the blocking DuckDB
+            // insert finishes, including when the caller drops the future.
+            let _temp_guard = temp_guard;
+            super::layout::apply_otlp_writer_session(conn, &table_name_owned)?;
+            crate::sql::execute_batch_checked(conn, "BEGIN TRANSACTION;")?;
+            let insert_result = (|| {
+                let insert = if let Some(id_column) = dedupe_id_column {
+                    if shared_scope {
+                        crate::sql::writer::insert_deduped_parquet_sql_for_workspace(
                             &qualified_table_owned,
                             &select_prefix_owned,
-                            Some(&escaped_path),
+                            &escaped_path,
+                            id_column,
                             &order_clause_owned,
+                            dedupe_timestamp_window.as_ref(),
                         )
-                    };
-                    crate::sql::execute_batch_for_parquet_ingest(conn, &insert)?;
-                    Ok::<(), anyhow::Error>(())
-                })();
-                match insert_result {
-                    Ok(()) => {
-                        crate::sql::execute_batch_checked(conn, "COMMIT;")?;
-                        Ok(())
+                    } else {
+                        crate::sql::writer::insert_deduped_parquet_sql(
+                            &qualified_table_owned,
+                            &select_prefix_owned,
+                            &escaped_path,
+                            id_column,
+                            &order_clause_owned,
+                            dedupe_timestamp_window.as_ref(),
+                        )
                     }
-                    Err(err) => {
-                        let _ = crate::sql::execute_batch_checked(conn, "ROLLBACK;");
-                        Err(anyhow!(
-                            "DuckLake write failed for {}: {}",
-                            qualified_table,
-                            err
-                        ))
-                    }
+                } else {
+                    crate::sql::writer::insert_batch_sql(
+                        &qualified_table_owned,
+                        &select_prefix_owned,
+                        Some(&escaped_path),
+                        &order_clause_owned,
+                    )
+                };
+                crate::sql::execute_batch_for_parquet_ingest(conn, &insert)?;
+                Ok::<(), anyhow::Error>(())
+            })();
+            match insert_result {
+                Ok(()) => {
+                    crate::sql::execute_batch_checked(conn, "COMMIT;")?;
+                    Ok(())
                 }
-            })
+                Err(err) => {
+                    let _ = crate::sql::execute_batch_checked(conn, "ROLLBACK;");
+                    Err(anyhow!(
+                        "DuckLake write failed for {}: {}",
+                        qualified_table,
+                        err
+                    ))
+                }
+            }
         })
         .await
-        .map_err(|e| anyhow!("DuckLake writer blocking task join failed: {e}"))?;
-
-        let _ = std::fs::remove_file(&temp_path);
-        write_result
     }
 
     pub(super) fn write_temp_parquet(table_name: &str, batches: &[RecordBatch]) -> Result<PathBuf> {

@@ -230,7 +230,7 @@ impl WorkspaceManager {
             ws.query().execute_trusted(readiness_sql).await?;
             return Ok(());
         }
-        pool.probe_non_query_ready(readiness_sql.as_str())
+        pool.probe_non_query_ready(readiness_sql.as_str()).await
     }
 
     /// Open the physical lake from process config. Shared mode has one lake;
@@ -261,6 +261,7 @@ impl WorkspaceManager {
         &self,
         request: ScopeProvisioningRequest,
     ) -> Result<ScopeStorageHints> {
+        let bound_id = effective_workspace_id(&request.scope_id).to_string();
         let scope = self.scope_registry.scope_for_provision(&request)?;
         let lock = self
             .scope_locks
@@ -274,6 +275,7 @@ impl WorkspaceManager {
                 .provision_scope(request, scope.clone())
                 .await?;
             self.scope_registry.ensure_scope_tables(&scope).await?;
+            self.catalog_sessions.bind_workspace(&bound_id, &scope);
             Ok(ScopeStorageHints::from_physical(&scope))
         })
         .await
@@ -363,9 +365,18 @@ impl WorkspaceManager {
         self.workspaces.get(workspace_id).map(|e| e.clone())
     }
 
-    /// Drop cached workspace context (e.g. after provisioning changes scope).
+    /// Drop cached workspace context and evict any isolated catalog pool.
     pub fn invalidate(&self, workspace_id: &str) {
-        self.workspaces.remove(workspace_id);
+        let bound_id = effective_workspace_id(workspace_id);
+        if let Some((_, ws)) = self.workspaces.remove(workspace_id) {
+            self.catalog_sessions.evict(&ws.physical);
+        }
+        if bound_id != workspace_id {
+            if let Some((_, ws)) = self.workspaces.remove(bound_id) {
+                self.catalog_sessions.evict(&ws.physical);
+            }
+        }
+        self.catalog_sessions.evict_workspace(bound_id);
     }
 
     /// Mark one workspace for deletion without waiting for physical cleanup.
@@ -566,6 +577,8 @@ impl WorkspaceManager {
                 ingest.writer_handle().clone(),
                 resolver.clone(),
             ));
+            self.catalog_sessions
+                .bind_workspace(bound_workspace_id, &physical);
             Ok(Arc::new(WorkspaceContext {
                 workspace_id: bound_workspace_id.to_string(),
                 binding,

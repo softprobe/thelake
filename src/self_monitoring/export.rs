@@ -1,6 +1,5 @@
 //! Periodic OTel metrics export via standard OTLP (not into DuckLake).
 
-use crate::api::AppState;
 use crate::config::Config;
 use async_trait::async_trait;
 use opentelemetry::global;
@@ -16,7 +15,6 @@ use std::time::Duration;
 use tracing::{info, warn};
 
 use super::instruments::{install_instruments, refresh_process_gauges};
-use super::inventory::spawn_inventory_loop;
 
 /// Wraps the OTLP exporter so process gauges refresh on each export tick.
 #[derive(Debug)]
@@ -87,14 +85,14 @@ fn resource_attr_from_env(key: &str) -> Option<String> {
 ///
 /// Destination uses standard `OTEL_EXPORTER_OTLP_*` / `OTEL_EXPORTER_OTLP_METRICS_*`
 /// environment variables. Fails soft if the exporter cannot be built.
-pub fn spawn_exporter(state: AppState, config: Arc<Config>) {
+pub fn init_exporter(config: Arc<Config>) -> bool {
     let interval = Duration::from_secs(config.self_monitoring.export_interval_seconds.max(1));
 
     let exporter = match MetricExporter::builder().with_http().build() {
         Ok(e) => e,
         Err(err) => {
             warn!("self-monitoring OTLP metrics exporter build failed (continuing without export): {err}");
-            return;
+            return false;
         }
     };
 
@@ -109,11 +107,11 @@ pub fn spawn_exporter(state: AppState, config: Arc<Config>) {
     install_instruments();
 
     gauge_store_init_from_config(&config);
-    spawn_inventory_loop(state, config.self_monitoring.export_interval_seconds.max(1));
     info!(
         interval_secs = config.self_monitoring.export_interval_seconds.max(1),
         "self-monitoring OTLP metrics export started"
     );
+    true
 }
 
 fn gauge_store_init_from_config(config: &Config) {

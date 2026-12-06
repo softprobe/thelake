@@ -3,6 +3,7 @@
 //! Reducers are maintenance work, not a second application-facing DuckDB
 //! access mode. Only `MaintenanceEngine` reaches these helpers.
 
+#[cfg(test)]
 use crate::config::Config;
 use crate::session_summary::SummaryRow;
 use crate::storage::ducklake::CatalogPool;
@@ -86,9 +87,8 @@ fn aggregate_sql(
 }
 
 /// Execute the promoted-only session aggregate on the catalog pool's dedicated session-summary lane.
-pub(crate) fn aggregate_sessions_from_lake_pooled(
-    pool: &CatalogPool,
-    config: &Config,
+pub(crate) async fn aggregate_sessions_from_lake_pooled(
+    pool: &std::sync::Arc<CatalogPool>,
     scope: &PhysicalScope,
     session_ids: Option<&[String]>,
     workspace_id: Option<&str>,
@@ -97,7 +97,6 @@ pub(crate) fn aggregate_sessions_from_lake_pooled(
 ) -> Result<Vec<SummaryRow>> {
     aggregate_sessions_from_lake_pooled_cancellable(
         pool,
-        config,
         scope,
         session_ids,
         workspace_id,
@@ -105,26 +104,28 @@ pub(crate) fn aggregate_sessions_from_lake_pooled(
         to,
         None,
     )
+    .await
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn aggregate_sessions_from_lake_pooled_cancellable(
-    pool: &CatalogPool,
-    _config: &Config,
+pub(crate) async fn aggregate_sessions_from_lake_pooled_cancellable(
+    pool: &std::sync::Arc<CatalogPool>,
     scope: &PhysicalScope,
     session_ids: Option<&[String]>,
     workspace_id: Option<&str>,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
-    cancel_token: Option<&crate::storage::ducklake::QueryCancelToken>,
+    cancel_token: Option<crate::storage::ducklake::QueryCancelToken>,
 ) -> Result<Vec<SummaryRow>> {
     let sql = aggregate_sql(scope, session_ids, workspace_id, from, to)?;
-    let (rows, _cold, _elapsed) = pool.with_session_summary_cancellable(cancel_token, |conn| {
-        let mut stmt = crate::sql::prepare_checked(conn, &sql).context("prepare aggregate SQL")?;
-        stmt.query_map([], map_duck_row)
-            .context("query aggregate")?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .context("map aggregate rows")
-    })?;
+    let (rows, _cold, _elapsed) = pool
+        .with_session_summary_cancellable(cancel_token, move |conn| {
+            let mut stmt =
+                crate::sql::prepare_checked(conn, &sql).context("prepare aggregate SQL")?;
+            stmt.query_map([], map_duck_row)
+                .context("query aggregate")?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .context("map aggregate rows")
+        })
+        .await?;
     Ok(rows)
 }

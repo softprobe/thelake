@@ -591,24 +591,18 @@ pub(crate) async fn rebuild_workspace_window_cancellable(
     validate_rebuild_window(from, to, max_reduce_span_seconds).map_err(|msg| anyhow!(msg))?;
     let workspace_scoped =
         config.ducklake.workspace_scope_mode == crate::workspace_scope::WorkspaceScopeMode::Shared;
-    let config = config.clone();
-    let scope = scope.clone();
-    let workspace_id_for_lake = workspace_id.to_string();
-    let rows = tokio::task::spawn_blocking(move || {
-        let workspace_filter = workspace_scoped.then_some(workspace_id_for_lake.as_str());
+    let workspace_filter = workspace_scoped.then_some(workspace_id);
+    let rows =
         crate::compaction::session_summary_access::aggregate_sessions_from_lake_pooled_cancellable(
             &catalog_pool,
-            &config,
-            &scope,
+            scope,
             None,
             workspace_filter,
             from,
             to,
-            cancel_token.as_ref(),
+            cancel_token,
         )
-    })
-    .await
-    .map_err(|e| anyhow!("rebuild join: {e}"))??;
+        .await?;
     if workspace_scoped {
         upsert_summary_rows_for_workspace(pool, metadata_schema, workspace_id, &rows).await?;
     } else {
@@ -617,15 +611,14 @@ pub(crate) async fn rebuild_workspace_window_cancellable(
     Ok(rows.len())
 }
 
-/// Full reduce pipeline for one workspace. Empty dirty → Ok no-op.
-#[allow(clippy::too_many_arguments)]
+/// An empty dirty queue returns Ok(0) without opening DuckDB.
 pub(crate) async fn reduce_workspace(
     pool: &Pool,
     metadata_schema: &str,
     workspace_id: &str,
     config: &Config,
     scope: &PhysicalScope,
-    catalog_pool: std::sync::Arc<crate::storage::ducklake::CatalogPool>,
+    sessions: &crate::catalog_sessions::CatalogSessions,
     max_sessions: u64,
 ) -> Result<usize> {
     let reduce_started = std::time::Instant::now();
@@ -688,25 +681,18 @@ pub(crate) async fn reduce_workspace(
         .unwrap_or(0);
     crate::self_monitoring::record_session_summary_reducer_lag(workspace_id, lag_secs);
 
-    let config = config.clone();
-    let scope = scope.clone();
-    let ids_for_lake = ids.clone();
-    let tenant_id_for_lake = workspace_id.to_string();
+    let catalog_pool = sessions.pool_for(scope).await?;
+    let workspace_filter = workspace_scoped.then_some(workspace_id);
     let aggregate_started = std::time::Instant::now();
-    let rows = tokio::task::spawn_blocking(move || {
-        let workspace_filter = workspace_scoped.then_some(tenant_id_for_lake.as_str());
-        crate::compaction::session_summary_access::aggregate_sessions_from_lake_pooled(
-            &catalog_pool,
-            &config,
-            &scope,
-            Some(&ids_for_lake),
-            workspace_filter,
-            from,
-            to,
-        )
-    })
-    .await
-    .map_err(|e| anyhow!("reduce join: {e}"))??;
+    let rows = crate::compaction::session_summary_access::aggregate_sessions_from_lake_pooled(
+        &catalog_pool,
+        scope,
+        Some(&ids),
+        workspace_filter,
+        from,
+        to,
+    )
+    .await?;
     crate::self_monitoring::record_session_summary_reduce_step(
         workspace_id,
         crate::self_monitoring::reduce_step::AGGREGATE,

@@ -35,9 +35,12 @@ pub async fn bootstrap(state: AppState, config: Arc<Config>) {
     if !config.self_monitoring.enabled {
         return;
     }
+    let interval_secs = config.self_monitoring.export_interval_seconds.max(1);
     info!(
-        interval_secs = config.self_monitoring.export_interval_seconds,
+        interval_secs,
         "self-monitoring bootstrap starting (OTLP export)"
     );
-    export::spawn_exporter(state, config);
+    if export::init_exporter(config) {
+        inventory::run_inventory_loop(state, interval_secs).await;
+    }
 }
