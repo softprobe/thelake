@@ -1,0 +1,221 @@
+=== GCS total size (gs://softprobe-thelake/bench/20261205-074551-921094) ===
+13741459594  gs://softprobe-thelake/bench/20261205-074551-921094
+
+=== kubectl top pods (thelake-bench-20261205-074551-921094) ===
+NAME                              CPU(cores)   MEMORY(bytes)   
+thelake-postgres-0                98m          486Mi           
+thelake-reader-5f65dc98f7-2cqgj   380m         1175Mi          
+thelake-reader-5f65dc98f7-hkdnl   477m         2296Mi          
+thelake-writer-d5c64946-2wm7p     11m          783Mi           
+thelake-writer-d5c64946-7tbwp     25m          1839Mi          
+thelake-writer-d5c64946-pb7hq     21m          1948Mi          
+thelake-writer-d5c64946-s687n     63m          284Mi           
+
+=== kubectl get pods (thelake-bench-20261205-074551-921094) ===
+NAME                              READY   STATUS                   RESTARTS        AGE     IP               NODE                                                  NOMINATED NODE   READINESS GATES
+thelake-bench-driver-b4v6c        0/1     Completed                0               14m     192.168.17.2     gk3-sp-k8s-1-autopilot-c-nap-d15umy1s-6235bdee-lzkk   <none>           <none>
+thelake-postgres-0                1/1     Running                  0               15m     192.168.18.4     gk3-sp-k8s-1-autopilot-c-nap-n4qve99e-d131a06a-spjh   <none>           <none>
+thelake-reader-5f65dc98f7-2cqgj   1/1     Running                  0               2m13s   192.168.17.86    gk3-sp-k8s-1-autopilot-c-nap-n4qve99e-6a186169-cvzt   <none>           <none>
+thelake-reader-5f65dc98f7-2p8fn   0/1     Error                    0               6m20s   192.168.17.85    gk3-sp-k8s-1-autopilot-c-nap-n4qve99e-6a186169-cvzt   <none>           <none>
+thelake-reader-5f65dc98f7-8nnqn   0/1     Error                    0               15m     192.168.17.84    gk3-sp-k8s-1-autopilot-c-nap-n4qve99e-6a186169-cvzt   <none>           <none>
+thelake-reader-5f65dc98f7-hkdnl   1/1     Running                  0               3m11s   192.168.17.199   gk3-sp-k8s-1-autopilot-c-nap-n4qve99e-d131a06a-nn92   <none>           <none>
+thelake-reader-5f65dc98f7-pvcqs   0/1     ContainerStatusUnknown   1               15m     192.168.17.197   gk3-sp-k8s-1-autopilot-c-nap-n4qve99e-d131a06a-nn92   <none>           <none>
+thelake-reader-5f65dc98f7-xd244   0/1     ContainerStatusUnknown   1               6m58s   192.168.17.198   gk3-sp-k8s-1-autopilot-c-nap-n4qve99e-d131a06a-nn92   <none>           <none>
+thelake-writer-d5c64946-2wm7p     1/1     Running                  2 (7m8s ago)    15m     192.168.17.133   gk3-sp-k8s-1-autopilot-c-nap-n4qve99e-cf844b45-vvm2   <none>           <none>
+thelake-writer-d5c64946-7tbwp     1/1     Running                  0               15m     192.168.18.200   gk3-sp-k8s-1-autopilot-c-nap-d15umy1s-ac49a9f2-wql4   <none>           <none>
+thelake-writer-d5c64946-pb7hq     1/1     Running                  0               15m     192.168.16.132   gk3-sp-k8s-1-autopilot-c-nap-n4qve99e-8ab03e39-5wwd   <none>           <none>
+thelake-writer-d5c64946-s687n     1/1     Running                  1 (5m28s ago)   15m     192.168.18.69    gk3-sp-k8s-1-autopilot-c-nap-n4qve99e-8ab03e39-j8nt   <none>           <none>
+
+=== Pod termination / restart diagnostics (thelake-bench-20261205-074551-921094) ===
+thelake-bench-driver-b4v6c restarts=0 lastReason= exitCode=
+thelake-postgres-0 restarts=0 lastReason= exitCode=
+thelake-reader-5f65dc98f7-2cqgj restarts=0 lastReason= exitCode=
+thelake-reader-5f65dc98f7-2p8fn restarts=0 lastReason= exitCode=
+thelake-reader-5f65dc98f7-8nnqn restarts=0 lastReason= exitCode=
+thelake-reader-5f65dc98f7-hkdnl restarts=0 lastReason= exitCode=
+thelake-reader-5f65dc98f7-pvcqs restarts=1 lastReason=ContainerStatusUnknown exitCode=137
+thelake-reader-5f65dc98f7-xd244 restarts=1 lastReason=ContainerStatusUnknown exitCode=137
+thelake-writer-d5c64946-2wm7p restarts=2 lastReason=Error exitCode=137
+thelake-writer-d5c64946-7tbwp restarts=0 lastReason= exitCode=
+thelake-writer-d5c64946-pb7hq restarts=0 lastReason= exitCode=
+thelake-writer-d5c64946-s687n restarts=1 lastReason=Error exitCode=137
+
+=== Writer logs (tail 30) ===
+[2m2026-12-05T07:56:18.153870Z[0m [32m INFO[0m [2mthelake[0m[2m:[0m Session-summary reducer started
+[2m2026-12-05T07:56:18.153930Z[0m [32m INFO[0m [2mthelake[0m[2m:[0m HTTP listening on 0.0.0.0:8080
+[2m2026-12-05T07:56:21.715275Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T07:56:29.995734Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T07:56:29.995870Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::writer[0m[2m:[0m DuckLake writer initialized (workspace_id=_default)
+[2m2026-12-05T07:57:35.968247Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T07:57:47.554025Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T07:57:59.080518Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T07:58:10.677047Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T07:58:22.212566Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T07:58:33.728962Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T07:58:45.245136Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T07:58:56.762845Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T07:59:08.341256Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T07:59:20.163682Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T07:59:31.758673Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T07:59:35.002306Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T07:59:43.445254Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T07:59:54.996740Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T08:00:06.653273Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T08:00:18.312656Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T08:00:29.997694Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T08:00:34.955174Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T08:00:41.671851Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T08:00:53.344877Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T08:01:05.010921Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T08:01:16.718085Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T08:01:28.352979Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T08:01:35.128856Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T08:01:39.948329Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::catalog_pool[0m[2m:[0m DuckLake catalog pool opened (writer_slots=4, query_slots=0, maintenance_lane=true)
+[2m2026-12-05T07:56:24.931275Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 384 spans from OTLP request (3342380 bytes)
+[2m2026-12-05T07:56:25.260802Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 384 spans from OTLP request (3342764 bytes)
+[2m2026-12-05T07:56:25.706524Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 192 spans from OTLP request (1671268 bytes)
+[2m2026-12-05T07:56:26.080698Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::writer[0m[2m:[0m direct_parquet_ingest [3mtable[0m[2m=[0m"traces" [3mrows[0m[2m=[0m2288 [3mparquet_bytes[0m[2m=[0m28047449 [3mencode_ms[0m[2m=[0m108 [3mupload_ms[0m[2m=[0m298 [3mregister_ms[0m[2m=[0m135 [3mtotal_ms[0m[2m=[0m541
+[2m2026-12-05T07:56:26.537294Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 48 spans from OTLP request (417846 bytes)
+[2m2026-12-05T07:56:27.272021Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 384 spans from OTLP request (3342380 bytes)
+[2m2026-12-05T07:56:27.282169Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 192 spans from OTLP request (1671268 bytes)
+[2m2026-12-05T07:56:27.282842Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 192 spans from OTLP request (1671076 bytes)
+[2m2026-12-05T07:56:27.318278Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 128 spans from OTLP request (1113970 bytes)
+[2m2026-12-05T07:56:27.511054Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 128 spans from OTLP request (1113970 bytes)
+[2m2026-12-05T07:56:28.444259Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 240 spans from OTLP request (2089198 bytes)
+[2m2026-12-05T07:56:28.569892Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 320 spans from OTLP request (2785480 bytes)
+[2m2026-12-05T07:56:28.774880Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::writer[0m[2m:[0m direct_parquet_ingest [3mtable[0m[2m=[0m"traces" [3mrows[0m[2m=[0m1024 [3mparquet_bytes[0m[2m=[0m12555066 [3mencode_ms[0m[2m=[0m53 [3mupload_ms[0m[2m=[0m232 [3mregister_ms[0m[2m=[0m129 [3mtotal_ms[0m[2m=[0m415
+[2m2026-12-05T07:56:28.827577Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 240 spans from OTLP request (2089198 bytes)
+[2m2026-12-05T07:56:29.430811Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 192 spans from OTLP request (1671076 bytes)
+[2m2026-12-05T07:56:29.621060Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 240 spans from OTLP request (2089198 bytes)
+[2m2026-12-05T07:56:29.903380Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 128 spans from OTLP request (1114098 bytes)
+[2m2026-12-05T07:56:29.905717Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 384 spans from OTLP request (3342764 bytes)
+[2m2026-12-05T07:56:29.910719Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 240 spans from OTLP request (2089438 bytes)
+[2m2026-12-05T07:56:29.960653Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 192 spans from OTLP request (1671076 bytes)
+[2m2026-12-05T07:56:29.997774Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 320 spans from OTLP request (2785800 bytes)
+[2m2026-12-05T07:56:30.021745Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 384 spans from OTLP request (3342380 bytes)
+[2m2026-12-05T07:56:30.067696Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 240 spans from OTLP request (2089438 bytes)
+[2m2026-12-05T07:56:30.101550Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 320 spans from OTLP request (2785480 bytes)
+[2m2026-12-05T07:56:30.115858Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 192 spans from OTLP request (1671268 bytes)
+[2m2026-12-05T07:56:30.198670Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 320 spans from OTLP request (2785800 bytes)
+[2m2026-12-05T07:56:30.238258Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 240 spans from OTLP request (2089198 bytes)
+[2m2026-12-05T07:56:30.251969Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 384 spans from OTLP request (3342380 bytes)
+[2m2026-12-05T07:56:30.278780Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::writer[0m[2m:[0m direct_parquet_ingest [3mtable[0m[2m=[0m"traces" [3mrows[0m[2m=[0m1232 [3mparquet_bytes[0m[2m=[0m15110711 [3mencode_ms[0m[2m=[0m67 [3mupload_ms[0m[2m=[0m232 [3mregister_ms[0m[2m=[0m147 [3mtotal_ms[0m[2m=[0m447
+[2m2026-12-05T07:56:32.113821Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::writer[0m[2m:[0m direct_parquet_ingest [3mtable[0m[2m=[0m"traces" [3mrows[0m[2m=[0m3344 [3mparquet_bytes[0m[2m=[0m41007193 [3mencode_ms[0m[2m=[0m159 [3mupload_ms[0m[2m=[0m370 [3mregister_ms[0m[2m=[0m149 [3mtotal_ms[0m[2m=[0m679
+[2m2026-12-05T07:56:26.038470Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 48 spans from OTLP request (417798 bytes)
+[2m2026-12-05T07:56:26.138971Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 320 spans from OTLP request (2785800 bytes)
+[2m2026-12-05T07:56:26.186758Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 48 spans from OTLP request (417798 bytes)
+[2m2026-12-05T07:56:26.557530Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 320 spans from OTLP request (2785480 bytes)
+[2m2026-12-05T07:56:26.725058Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 240 spans from OTLP request (2089438 bytes)
+[2m2026-12-05T07:56:26.726492Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 240 spans from OTLP request (2089198 bytes)
+[2m2026-12-05T07:56:27.061533Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::writer[0m[2m:[0m direct_parquet_ingest [3mtable[0m[2m=[0m"traces" [3mrows[0m[2m=[0m1440 [3mparquet_bytes[0m[2m=[0m17656614 [3mencode_ms[0m[2m=[0m137 [3mupload_ms[0m[2m=[0m306 [3mregister_ms[0m[2m=[0m138 [3mtotal_ms[0m[2m=[0m582
+[2m2026-12-05T07:56:27.225734Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 128 spans from OTLP request (1114098 bytes)
+[2m2026-12-05T07:56:27.321267Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 240 spans from OTLP request (2089198 bytes)
+[2m2026-12-05T07:56:27.367473Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 384 spans from OTLP request (3342380 bytes)
+[2m2026-12-05T07:56:27.857778Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 240 spans from OTLP request (2089438 bytes)
+[2m2026-12-05T07:56:27.937625Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 128 spans from OTLP request (1113970 bytes)
+[2m2026-12-05T07:56:27.940461Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 384 spans from OTLP request (3342764 bytes)
+[2m2026-12-05T07:56:28.065266Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 320 spans from OTLP request (2785480 bytes)
+[2m2026-12-05T07:56:28.247200Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 48 spans from OTLP request (417798 bytes)
+[2m2026-12-05T07:56:28.309223Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 48 spans from OTLP request (417798 bytes)
+[2m2026-12-05T07:56:28.381211Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 128 spans from OTLP request (1114098 bytes)
+[2m2026-12-05T07:56:28.529638Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 320 spans from OTLP request (2785800 bytes)
+[2m2026-12-05T07:56:28.590907Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 192 spans from OTLP request (1671268 bytes)
+[2m2026-12-05T07:56:28.595284Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 240 spans from OTLP request (2089438 bytes)
+[2m2026-12-05T07:56:28.789050Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 48 spans from OTLP request (417846 bytes)
+[2m2026-12-05T07:56:29.311573Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::writer[0m[2m:[0m direct_parquet_ingest [3mtable[0m[2m=[0m"traces" [3mrows[0m[2m=[0m2624 [3mparquet_bytes[0m[2m=[0m32171969 [3mencode_ms[0m[2m=[0m242 [3mupload_ms[0m[2m=[0m580 [3mregister_ms[0m[2m=[0m245 [3mtotal_ms[0m[2m=[0m1068
+[2m2026-12-05T07:56:29.588481Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 48 spans from OTLP request (417846 bytes)
+[2m2026-12-05T07:56:29.695551Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 384 spans from OTLP request (3342764 bytes)
+[2m2026-12-05T07:56:29.907621Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 128 spans from OTLP request (1113970 bytes)
+[2m2026-12-05T07:56:29.931330Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 192 spans from OTLP request (1671076 bytes)
+[2m2026-12-05T07:56:30.001546Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 48 spans from OTLP request (417798 bytes)
+[2m2026-12-05T07:56:30.154731Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 240 spans from OTLP request (2089438 bytes)
+[2m2026-12-05T07:56:30.233874Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 320 spans from OTLP request (2785480 bytes)
+[2m2026-12-05T07:56:31.187824Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::writer[0m[2m:[0m direct_parquet_ingest [3mtable[0m[2m=[0m"traces" [3mrows[0m[2m=[0m2384 [3mparquet_bytes[0m[2m=[0m29234214 [3mencode_ms[0m[2m=[0m243 [3mupload_ms[0m[2m=[0m346 [3mregister_ms[0m[2m=[0m133 [3mtotal_ms[0m[2m=[0m722
+[2m2026-12-05T07:56:25.258592Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 128 spans from OTLP request (1113970 bytes)
+[2m2026-12-05T07:56:25.344944Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 384 spans from OTLP request (3342764 bytes)
+[2m2026-12-05T07:56:25.474443Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 240 spans from OTLP request (2089438 bytes)
+[2m2026-12-05T07:56:25.636128Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 48 spans from OTLP request (417846 bytes)
+[2m2026-12-05T07:56:25.673854Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 192 spans from OTLP request (1671076 bytes)
+[2m2026-12-05T07:56:25.687262Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 128 spans from OTLP request (1114098 bytes)
+[2m2026-12-05T07:56:25.726129Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 320 spans from OTLP request (2785480 bytes)
+[2m2026-12-05T07:56:25.790073Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::writer[0m[2m:[0m direct_parquet_ingest [3mtable[0m[2m=[0m"traces" [3mrows[0m[2m=[0m944 [3mparquet_bytes[0m[2m=[0m11581161 [3mencode_ms[0m[2m=[0m88 [3mupload_ms[0m[2m=[0m318 [3mregister_ms[0m[2m=[0m201 [3mtotal_ms[0m[2m=[0m608
+[2m2026-12-05T07:56:26.055482Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 192 spans from OTLP request (1671268 bytes)
+[2m2026-12-05T07:56:26.211066Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 320 spans from OTLP request (2785800 bytes)
+[2m2026-12-05T07:56:27.079085Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 48 spans from OTLP request (417798 bytes)
+[2m2026-12-05T07:56:27.133849Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 192 spans from OTLP request (1671076 bytes)
+[2m2026-12-05T07:56:27.278935Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 48 spans from OTLP request (417846 bytes)
+[2m2026-12-05T07:56:27.571876Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::writer[0m[2m:[0m direct_parquet_ingest [3mtable[0m[2m=[0m"traces" [3mrows[0m[2m=[0m1952 [3mparquet_bytes[0m[2m=[0m23931005 [3mencode_ms[0m[2m=[0m150 [3mupload_ms[0m[2m=[0m302 [3mregister_ms[0m[2m=[0m186 [3mtotal_ms[0m[2m=[0m639
+[2m2026-12-05T07:56:27.618974Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 384 spans from OTLP request (3342380 bytes)
+[2m2026-12-05T07:56:28.121403Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 192 spans from OTLP request (1671076 bytes)
+[2m2026-12-05T07:56:28.362024Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 384 spans from OTLP request (3342764 bytes)
+[2m2026-12-05T07:56:28.706990Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 128 spans from OTLP request (1114098 bytes)
+[2m2026-12-05T07:56:29.157966Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::writer[0m[2m:[0m direct_parquet_ingest [3mtable[0m[2m=[0m"traces" [3mrows[0m[2m=[0m1248 [3mparquet_bytes[0m[2m=[0m15303040 [3mencode_ms[0m[2m=[0m98 [3mupload_ms[0m[2m=[0m250 [3mregister_ms[0m[2m=[0m158 [3mtotal_ms[0m[2m=[0m507
+[2m2026-12-05T07:56:29.177566Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 128 spans from OTLP request (1113970 bytes)
+[2m2026-12-05T07:56:29.249075Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 192 spans from OTLP request (1671268 bytes)
+[2m2026-12-05T07:56:29.524845Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 384 spans from OTLP request (3342764 bytes)
+[2m2026-12-05T07:56:29.835665Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 320 spans from OTLP request (2785480 bytes)
+[2m2026-12-05T07:56:30.063942Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 384 spans from OTLP request (3342380 bytes)
+[2m2026-12-05T07:56:30.140230Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 128 spans from OTLP request (1114098 bytes)
+[2m2026-12-05T07:56:30.158893Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 384 spans from OTLP request (3342380 bytes)
+[2m2026-12-05T07:56:30.190479Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 320 spans from OTLP request (2785800 bytes)
+[2m2026-12-05T07:56:30.232545Z[0m [32m INFO[0m [2msoftprobe_runtime::api::ingest[0m[2m:[0m Processed 384 spans from OTLP request (3342764 bytes)
+[2m2026-12-05T07:56:30.878379Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::writer[0m[2m:[0m direct_parquet_ingest [3mtable[0m[2m=[0m"traces" [3mrows[0m[2m=[0m2048 [3mparquet_bytes[0m[2m=[0m25102785 [3mencode_ms[0m[2m=[0m126 [3mupload_ms[0m[2m=[0m282 [3mregister_ms[0m[2m=[0m193 [3mtotal_ms[0m[2m=[0m602
+[2m2026-12-05T07:56:32.316186Z[0m [32m INFO[0m [2msoftprobe_runtime::storage::ducklake::writer[0m[2m:[0m direct_parquet_ingest [3mtable[0m[2m=[0m"traces" [3mrows[0m[2m=[0m704 [3mparquet_bytes[0m[2m=[0m8636684 [3mencode_ms[0m[2m=[0m44 [3mupload_ms[0m[2m=[0m238 [3mregister_ms[0m[2m=[0m111 [3mtotal_ms[0m[2m=[0m393
+
+=== PostgreSQL stats ===
+ state  | wait_event_type | wait_event | count 
+--------+-----------------+------------+-------
+ idle   | Client          | ClientRead |    40
+ active |                 |            |     1
+(2 rows)
+
+ db_size | xact_commit | xact_rollback | blks_read | blks_hit | tup_returned | tup_fetched | tup_inserted 
+---------+-------------+---------------+-----------+----------+--------------+-------------+--------------
+ 22 MB   |       59765 |           345 |       526 |  7666762 |     13605931 |     2733216 |       469985
+(1 row)
+
+          schemaname           |                relname                | total_size | n_live_tup 
+-------------------------------+---------------------------------------+------------+------------
+ bench_stress_790922c33bf046a6 | session_summary                       | 3720 kB    |       5121
+ bench_stress_790922c33bf046a6 | ducklake_inlined_data_2_6             | 2944 kB    |          0
+ bench_stress_790922c33bf046a6 | ducklake_file_column_stats            | 1648 kB    |       4446
+ bench_stress_790922c33bf046a6 | ducklake_table_column_stats           | 496 kB     |         38
+ bench_stress_790922c33bf046a6 | ducklake_snapshot_changes             | 480 kB     |        962
+ bench_stress_790922c33bf046a6 | ducklake_file_variant_stats           | 464 kB     |       2166
+ bench_stress_790922c33bf046a6 | session_summary_dirty                 | 280 kB     |          0
+ bench_stress_790922c33bf046a6 | ducklake_snapshot                     | 232 kB     |          0
+ bench_stress_790922c33bf046a6 | ducklake_file_partition_value         | 216 kB     |        306
+ bench_stress_790922c33bf046a6 | tag_value_index                       | 192 kB     |        215
+ bench_stress_790922c33bf046a6 | ducklake_data_file                    | 192 kB     |        102
+ bench_stress_790922c33bf046a6 | ducklake_files_scheduled_for_deletion | 176 kB     |          0
+ thelake_bench                 | maintenance_outcome                   | 88 kB      |         11
+ thelake_bench                 | maintenance_scope_config              | 88 kB      |          2
+ bench_stress_790922c33bf046a6 | tag_index                             | 80 kB      |         14
+(15 rows)
+
+
+=== Compaction outcomes (thelake_bench.maintenance_outcome) ===
+                                                                                                                     scope_key                                                                                                                     |        pass_started_at        | table_name |         action          |  status   | files_processed | files_created 
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-------------------------------+------------+-------------------------+-----------+-----------------+---------------
+ ducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=ducklake sslmode=disable81:gs://softprobe-thelake/bench/20261205-074551-921094/bench_stress_790922c33bf046a615:softprobe_bench29:bench_stress_790922c33bf046a6 | 2026-12-05 08:01:35.19197+00  | *          | cleanup_scheduled_files | completed |              24 |             0
+ ducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=ducklake sslmode=disable81:gs://softprobe-thelake/bench/20261205-074551-921094/bench_stress_790922c33bf046a615:softprobe_bench29:bench_stress_790922c33bf046a6 | 2026-12-05 08:01:35.19197+00  | *          | expire_snapshots        | completed |              40 |             0
+ ducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=ducklake sslmode=disable81:gs://softprobe-thelake/bench/20261205-074551-921094/bench_stress_790922c33bf046a615:softprobe_bench29:bench_stress_790922c33bf046a6 | 2026-12-05 08:01:35.19197+00  | logs       | merge                   | completed |               0 |             0
+ ducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=ducklake sslmode=disable81:gs://softprobe-thelake/bench/20261205-074551-921094/bench_stress_790922c33bf046a615:softprobe_bench29:bench_stress_790922c33bf046a6 | 2026-12-05 08:01:35.19197+00  | scores     | merge                   | completed |               0 |             0
+ ducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=ducklake sslmode=disable81:gs://softprobe-thelake/bench/20261205-074551-921094/bench_stress_790922c33bf046a615:softprobe_bench29:bench_stress_790922c33bf046a6 | 2026-12-05 08:01:35.19197+00  | traces     | merge                   | completed |               0 |             0
+ ducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=ducklake sslmode=disable52:gs://softprobe-thelake/bench/20261205-074551-921094/15:softprobe_bench13:thelake_bench                                              | 2026-12-05 08:01:22.248796+00 | *          | expire_snapshots        | completed |               0 |             0
+ ducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=ducklake sslmode=disable52:gs://softprobe-thelake/bench/20261205-074551-921094/15:softprobe_bench13:thelake_bench                                              | 2026-12-05 08:01:22.248796+00 | *          | cleanup_scheduled_files | completed |               0 |             0
+ ducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=ducklake sslmode=disable52:gs://softprobe-thelake/bench/20261205-074551-921094/15:softprobe_bench13:thelake_bench                                              | 2026-12-05 08:01:22.248796+00 | logs       | merge                   | completed |               0 |             0
+ ducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=ducklake sslmode=disable52:gs://softprobe-thelake/bench/20261205-074551-921094/15:softprobe_bench13:thelake_bench                                              | 2026-12-05 08:01:22.248796+00 | scores     | merge                   | completed |               0 |             0
+ ducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=ducklake sslmode=disable52:gs://softprobe-thelake/bench/20261205-074551-921094/15:softprobe_bench13:thelake_bench                                              | 2026-12-05 08:01:22.248796+00 | traces     | merge                   | completed |               0 |             0
+ ducklake:95:host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=ducklake sslmode=disable81:gs://softprobe-thelake/bench/20261205-074551-921094/bench_stress_790922c33bf046a615:softprobe_bench29:bench_stress_790922c33bf046a6 | 2026-12-05 07:56:59.707616+00 | traces     | flush_inlined_data      | completed |             240 |             0
+(11 rows)
+
+
+=== Small-file & partition stats (ducklake_data_file) ===
+NOTICE:  === Schema: bench_stress_790922c33bf046a6 ===
+DO
+ERROR:  function round(double precision, integer) does not exist
+LINE 19:       round((percentile_cont(0.5) WITHIN GROUP (ORDER BY fil...
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+command terminated with exit code 1

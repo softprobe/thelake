@@ -1,0 +1,83 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: thelake-postgres
+  labels:
+    app: thelake-postgres
+    app.kubernetes.io/part-of: thelake-cluster
+spec:
+  clusterIP: None
+  selector:
+    app: thelake-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: thelake-postgres
+  labels:
+    app: thelake-postgres
+    app.kubernetes.io/part-of: thelake-cluster
+spec:
+  serviceName: thelake-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: thelake-postgres
+  template:
+    metadata:
+      labels:
+        app: thelake-postgres
+      annotations:
+        sidecar.istio.io/inject: "false"
+    spec:
+      containers:
+        - name: postgres
+          image: {{ .Values.postgres.image }}
+          args:
+            - "-c"
+            - "max_connections={{ .Values.postgres.maxConnections }}"
+            - "-c"
+            - "shared_buffers={{ .Values.postgres.sharedBuffers }}"
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: thelake-bench-secrets
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: thelake-bench-secrets
+                  key: POSTGRES_PASSWORD
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: thelake-bench-secrets
+                  key: POSTGRES_DB
+          resources:
+            {{- toYaml .Values.postgres.resources | nindent 12 }}
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "ducklake", "-d", "ducklake"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: pgdata
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: {{ .Values.postgres.storageSize }}
