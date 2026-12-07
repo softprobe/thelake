@@ -204,10 +204,19 @@ contracts-test:
 run: build
 	cargo run --locked --bin thelake
 
-# Host release → dist/. On non-Linux hosts, TARGET_PLATFORM=linux/amd64|linux/arm64 re-enters via docker.
+# Host release → dist/. Re-enters via docker when TARGET_PLATFORM differs from host Linux arch (or FORCE_LINUX_BUILDER=1).
 build-release: ensure-cache explorer-assets
 	@set -euo pipefail; \
-	if [ "$${IN_LINUX_BUILDER:-0}" != "1" ] && { [ "$${TARGET_PLATFORM:-}" = "linux/amd64" ] || [ "$${TARGET_PLATFORM:-}" = "linux/arm64" ] || [ "$${FORCE_LINUX_BUILDER:-0}" = "1" ]; }; then \
+	case "$${TARGET_PLATFORM:-}" in \
+		""|linux/amd64|linux/arm64) ;; \
+		*) echo "Unsupported TARGET_PLATFORM=$${TARGET_PLATFORM} (expected linux/amd64 or linux/arm64)" >&2; exit 1 ;; \
+	esac; \
+	case "$$(uname -s):$$(uname -m)" in \
+		Linux:x86_64) host_plat="linux/amd64" ;; \
+		Linux:aarch64|Linux:arm64) host_plat="linux/arm64" ;; \
+		*) host_plat="other" ;; \
+	esac; \
+	if [ "$${IN_LINUX_BUILDER:-0}" != "1" ] && { [ "$${FORCE_LINUX_BUILDER:-0}" = "1" ] || { [ -n "$${TARGET_PLATFORM:-}" ] && [ "$${TARGET_PLATFORM}" != "$$host_plat" ]; }; }; then \
 		plat="$${TARGET_PLATFORM:-linux/amd64}"; \
 		cache_suffix="$${plat#linux/}"; \
 		echo "$${plat} via $(LINUX_BUILDER_IMAGE) (same Make recipe)..."; \
@@ -247,13 +256,31 @@ build-release: ensure-cache explorer-assets
 	cp -f target/ducklake-extension/ducklake.duckdb_extension "$(DIST_DIR)/ducklake.duckdb_extension"; \
 	echo "staged $(DIST_DIR)/"
 
-# Internal: ensure dist/ ready for linux image packaging.
+# Internal: ensure dist/ ready for target linux platform and matching ELF architecture.
 _ensure-dist:
-	@test -x "$(DIST_DIR)/thelake" -a -f "$(DIST_DIR)/config.yaml" -a -f "$(DIST_DIR)/ducklake.duckdb_extension" || $(MAKE) build-release
-	@if [ ! -f "$(DIST_DIR)/libduckdb.so" ]; then \
-		plat="$${TARGET_PLATFORM:-linux/amd64}"; \
-		echo "dist/ lacks libduckdb.so — TARGET_PLATFORM=$${plat} build-release..."; \
-		TARGET_PLATFORM="$${plat}" $(MAKE) build-release; \
+	@set -euo pipefail; \
+	plat="$${TARGET_PLATFORM:-linux/amd64}"; \
+	case "$$plat" in \
+		linux/amd64) want_machine="3e00" ;; \
+		linux/arm64) want_machine="b700" ;; \
+		*) echo "Unsupported TARGET_PLATFORM=$$plat (expected linux/amd64 or linux/arm64)" >&2; exit 1 ;; \
+	esac; \
+	need_build=0; \
+	if [ ! -f "$(DIST_DIR)/config.yaml" ] || [ ! -x "$(DIST_DIR)/thelake" ] || [ ! -f "$(DIST_DIR)/libduckdb.so" ] || [ ! -f "$(DIST_DIR)/ducklake.duckdb_extension" ]; then \
+		need_build=1; \
+	else \
+		for elf in "$(DIST_DIR)/thelake" "$(DIST_DIR)/libduckdb.so" "$(DIST_DIR)/ducklake.duckdb_extension"; do \
+			magic=$$(od -An -tx1 -N4 "$$elf" 2>/dev/null | tr -d '[:space:]' || true); \
+			mach=$$(od -An -tx1 -j18 -N2 "$$elf" 2>/dev/null | tr -d '[:space:]' || true); \
+			if [ "$$magic" != "7f454c46" ] || [ "$$mach" != "$$want_machine" ]; then \
+				echo "dist/ ELF mismatch for $$elf (magic=$$magic machine=$$mach, want $$plat/$$want_machine) — rebuilding..."; \
+				need_build=1; \
+				break; \
+			fi; \
+		done; \
+	fi; \
+	if [ "$$need_build" = "1" ]; then \
+		TARGET_PLATFORM="$$plat" $(MAKE) build-release; \
 	fi
 
 package: _ensure-dist
@@ -261,6 +288,10 @@ package: _ensure-dist
 
 publish:
 	@set -euo pipefail; \
+	case "$${TARGET_PLATFORM:-linux/amd64}" in \
+		linux/amd64) ;; \
+		*) echo "error: make publish only pushes linux/amd64 (got TARGET_PLATFORM=$${TARGET_PLATFORM}); multi-arch images are published via CI" >&2; exit 1 ;; \
+	esac; \
 	TAG="$(TAG)"; TAG_LATEST="$(TAG_LATEST)"; \
 	tags="$(IMAGE):$$TAG"; \
 	case "$$TAG_LATEST" in 0|false|FALSE|no|NO) ;; *) \
@@ -274,7 +305,7 @@ publish:
 			--push -t "$(IMAGE):$$TAG" .; \
 		exit 0; \
 	fi; \
-	$(MAKE) --no-print-directory _ensure-dist; \
+	TARGET_PLATFORM=linux/amd64 $(MAKE) --no-print-directory _ensure-dist; \
 	name=""; driver=""; \
 	set +e; \
 	name=$$(docker buildx inspect 2>/dev/null | awk '/^Name:/{print $$2; exit}' | tr -d '\r'); \

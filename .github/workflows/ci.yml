@@ -222,7 +222,7 @@ jobs:
         include:
           - arch: amd64
             platform: linux/amd64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
           - arch: arm64
             platform: linux/arm64
             runner: ubuntu-24.04-arm
@@ -303,20 +303,32 @@ jobs:
           cache-from: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache-${{ matrix.arch }}
           cache-to: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache-${{ matrix.arch }},mode=max
 
-      - name: Export image digest
+      - name: Smoke-test pushed image runtime ABI (${{ matrix.arch }})
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
+          PLATFORM: ${{ matrix.platform }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           [[ "${DIGEST}" == sha256:* ]] || { echo "Unexpected digest: ${DIGEST}" >&2; exit 1; }
-          mkdir -p /tmp/digests
-          touch "/tmp/digests/${DIGEST#sha256:}"
+          docker run --rm --platform "${PLATFORM}" "ghcr.io/${REPO}@${DIGEST}" /app/thelake --version
+
+      - name: Export image digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST_DIR: ${{ runner.temp }}/digests
+        run: |
+          set -euo pipefail
+          [[ "${DIGEST}" == sha256:* ]] || { echo "Unexpected digest: ${DIGEST}" >&2; exit 1; }
+          rm -rf "${DIGEST_DIR}"
+          mkdir -p "${DIGEST_DIR}"
+          touch "${DIGEST_DIR}/${DIGEST#sha256:}"
 
       - name: Upload image digest
         uses: actions/upload-artifact@v4
         with:
           name: thelake-digest-${{ matrix.arch }}
-          path: /tmp/digests/*
+          path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
           retention-days: 1
 
@@ -355,7 +367,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           pattern: thelake-digest-*
-          path: /tmp/digests
+          path: ${{ runner.temp }}/digests
           merge-multiple: true
 
       - name: Set up Docker Buildx
@@ -385,6 +397,7 @@ jobs:
         env:
           META_TAGS: ${{ steps.meta_thelake.outputs.tags }}
           REPO: ${{ github.repository }}
+          DIGEST_DIR: ${{ runner.temp }}/digests
         run: |
           set -euo pipefail
           TAGS=()
@@ -392,7 +405,7 @@ jobs:
             [ -n "${tag}" ] && TAGS+=(--tag "${tag}")
           done <<< "${META_TAGS}"
           DIGESTS=()
-          for f in /tmp/digests/*; do
+          for f in "${DIGEST_DIR}"/*; do
             [ -f "${f}" ] && DIGESTS+=("ghcr.io/${REPO}@sha256:$(basename "${f}")")
           done
           [ "${#DIGESTS[@]}" -eq 2 ] || { echo "Expected 2 arch digests, got ${#DIGESTS[@]}" >&2; exit 1; }
@@ -405,9 +418,9 @@ jobs:
           set -euo pipefail
           tmp_docker_config="$(mktemp -d)"
           trap 'rm -rf "${tmp_docker_config}"' EXIT
-          manifest="$(DOCKER_CONFIG="${tmp_docker_config}" docker manifest inspect "${THELAKE_REF}")"
-          echo "${manifest}" | grep -q '"architecture": "amd64"'
-          echo "${manifest}" | grep -q '"architecture": "arm64"'
+          raw="$(DOCKER_CONFIG="${tmp_docker_config}" docker manifest inspect "${THELAKE_REF}")"
+          echo "${raw}" | jq -e '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")' >/dev/null
+          echo "${raw}" | jq -e '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64")' >/dev/null
 
   dispatch-system-e2e:
     name: Pre-merge System E2E (local)

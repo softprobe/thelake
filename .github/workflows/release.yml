@@ -105,7 +105,7 @@ jobs:
             exit 0
           fi
 
-          echo "GHCR CI image missing for ${SOURCE_SHA}; running full release build."
+          echo "::warning::GHCR multi-arch CI image missing for ${SOURCE_SHA}; fallback source release publishes linux/amd64 only."
           make setup
           trap 'make teardown' EXIT
           if [[ "${{ github.event.release.prerelease }}" == "true" ]]; then

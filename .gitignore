@@ -57,6 +57,8 @@ gha-creds-*.json
 # Host linux builder cache (TARGET_PLATFORM=linux/amd64|linux/arm64 on Mac)
 .cache-linux/
 .cache-linux-*/
+
+# Local git worktrees
 .claude/worktrees/
 
 **/node_modules/

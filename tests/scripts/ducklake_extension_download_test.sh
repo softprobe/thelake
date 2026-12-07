@@ -19,8 +19,8 @@ awk '
   $1 == "repository" && $2 == "extensions.duckdb.org" { repository = 1 }
   $1 == "release" && $2 ~ /^v2\.0\.1-/ { release = 1 }
   $1 == "duckdb_version" && $2 == "2.0.1" { version = 1 }
-  ($1 == "linux_amd64" || $1 == "linux_arm64" || $1 == "osx_arm64") && length($2) == 64 && $2 !~ /[^[:xdigit:]]/ && length($3) == 64 && $3 !~ /[^[:xdigit:]]/ { platforms++ }
-  END { exit !(repository && release && version && platforms == 3) }
+  NF == 3 && ($1 == "linux_amd64" || $1 == "linux_arm64" || $1 == "osx_arm64") && length($2) == 64 && $2 !~ /[^[:xdigit:]]/ && length($3) == 64 && $3 !~ /[^[:xdigit:]]/ { seen[$1] = 1 }
+  END { exit !(repository && release && version && seen["linux_amd64"] && seen["linux_arm64"] && seen["osx_arm64"]) }
 ' "$repo_root/scripts/ducklake-extension.lock" || fail "release lock does not pin all tested platforms and digests"
 
 awk '
