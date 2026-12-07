@@ -641,3 +641,143 @@ async fn perf_union_read_concurrency() {
         p95
     );
 }
+
+#[tokio::test]
+async fn perf_full_payload_session_and_variant_read() {
+    let mut config = load_perf_config();
+    config.ducklake.data_inlining_row_limit = Some(0);
+    let test_pipeline = TestPipeline::new(config).await;
+    let pipeline = &test_pipeline.ingest;
+    let query_engine = test_pipeline.query_engine();
+
+    let now = Utc::now();
+    let run_tag = uuid::Uuid::new_v4().to_string();
+    let sessions: Vec<String> = (0..4)
+        .map(|i| format!("perf-session-{run_tag}-{i}"))
+        .collect();
+    let workflows = ["booking", "refund", "search", "support"];
+    let req_body = "x".repeat(8 * 1024);
+    let resp_body = "y".repeat(24 * 1024);
+
+    let mut spans = Vec::with_capacity(128);
+    for (s_idx, session_id) in sessions.iter().enumerate() {
+        for i in 0..32 {
+            let mut attrs = HashMap::new();
+            attrs.insert(
+                "sp.workflow".to_string(),
+                workflows[s_idx % workflows.len()].to_string(),
+            );
+            attrs.insert("sp.user.id".to_string(), format!("user-{s_idx}"));
+            spans.push(softprobe_runtime::models::Span {
+                session_id: session_id.clone(),
+                trace_id: format!("trace-{run_tag}-{s_idx}-{}", i / 8),
+                span_id: format!("span-{run_tag}-{s_idx}-{i}"),
+                parent_span_id: None,
+                app_id: "perf-agent".to_string(),
+                organization_id: None,
+                workspace_id: None,
+                agent_id: None,
+                agent_name: None,
+                message_type: "LLM_CALL".to_string(),
+                span_kind: Some("CLIENT".to_string()),
+                timestamp: now + chrono::Duration::milliseconds((s_idx * 32 + i) as i64),
+                end_timestamp: Some(
+                    now + chrono::Duration::milliseconds((s_idx * 32 + i + 10) as i64),
+                ),
+                attributes: attrs,
+                resource_attributes: HashMap::new(),
+                events: Vec::new(),
+                status_code: Some("OK".to_string()),
+                status_message: None,
+                http_request_method: Some("POST".to_string()),
+                http_request_path: Some("/v1/chat/completions".to_string()),
+                http_request_headers: None,
+                http_request_body: Some(req_body.clone()),
+                http_response_status_code: Some(200),
+                http_response_headers: None,
+                http_response_body: Some(resp_body.clone()),
+            });
+        }
+    }
+    let batch_bytes = spans.len() * (req_body.len() + resp_body.len() + 512);
+    pipeline
+        .add_spans(spans, batch_bytes)
+        .await
+        .expect("enqueue full-payload spans");
+    pipeline.force_flush_spans().await.expect("flush spans");
+
+    let from_ts = (now - chrono::Duration::hours(1))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let to_ts = (now + chrono::Duration::hours(1))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+
+    let session_sql = include_str!("sql/perf_session_payload_read.sql")
+        .replace("{session_id}", &sessions[0].replace('\'', "''"))
+        .replace("{from_ts}", &from_ts)
+        .replace("{to_ts}", &to_ts);
+    let variant_sql = include_str!("sql/perf_variant_workflow_group_by.sql")
+        .replace("{from_ts}", &from_ts)
+        .replace("{to_ts}", &to_ts);
+
+    let warmup_session = query_engine
+        .execute_query(&session_sql)
+        .await
+        .expect("warmup session read");
+    assert_eq!(warmup_session.row_count, 32, "expected 32 session spans");
+    assert_eq!(
+        warmup_session.rows[0][3].as_str().map(str::len),
+        Some(req_body.len())
+    );
+    assert_eq!(
+        warmup_session.rows[0][4].as_str().map(str::len),
+        Some(resp_body.len())
+    );
+
+    let warmup_variant = query_engine
+        .execute_query(&variant_sql)
+        .await
+        .expect("warmup VARIANT workflow group-by");
+    assert_eq!(warmup_variant.row_count, 4, "expected 4 workflow groups");
+
+    let mut session_latencies = Vec::with_capacity(5);
+    let mut variant_latencies = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        let res = query_engine
+            .execute_query(&session_sql)
+            .await
+            .expect("timed session read");
+        assert_eq!(res.row_count, 32);
+        session_latencies.push(t0.elapsed());
+
+        let t1 = Instant::now();
+        let vres = query_engine
+            .execute_query(&variant_sql)
+            .await
+            .expect("timed VARIANT workflow group-by");
+        assert_eq!(vres.row_count, 4);
+        variant_latencies.push(t1.elapsed());
+    }
+    session_latencies.sort();
+    variant_latencies.sort();
+    let session_p95 = session_latencies[4];
+    let variant_p95 = variant_latencies[4];
+    println!(
+        "p95 full-payload session read: {:?}, p95 VARIANT workflow group-by: {:?}",
+        session_p95, variant_p95
+    );
+    assert!(
+        session_p95 < perf_target(),
+        "Expected session read p95 under {:?}, got {:?}",
+        perf_target(),
+        session_p95
+    );
+    assert!(
+        variant_p95 < perf_target(),
+        "Expected VARIANT workflow group-by p95 under {:?}, got {:?}",
+        perf_target(),
+        variant_p95
+    );
+}

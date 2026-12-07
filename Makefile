@@ -62,7 +62,8 @@ endef
 INTEGRATION_E2E_FEATURE = --features integration-e2e
 INTEGRATION_PERF_TESTS = \
 	performance::perf_union_read_concurrency \
-	performance::perf_union_read_latency
+	performance::perf_union_read_latency \
+	performance::perf_full_payload_session_and_variant_read
 
 PERF_SUITE ?= all
 export PERF_TARGET_MS ?= 1000
@@ -672,7 +673,8 @@ test-perf: ensure-cache ducklake-extension
 		all) tests="$(INTEGRATION_PERF_TESTS)" ;; \
 		latency) tests="performance::perf_union_read_latency" ;; \
 		concurrency) tests="performance::perf_union_read_concurrency" ;; \
-		*) echo "unknown PERF_SUITE=$(PERF_SUITE) (all|latency|concurrency)"; exit 1 ;; \
+		session) tests="performance::perf_full_payload_session_and_variant_read" ;; \
+		*) echo "unknown PERF_SUITE=$(PERF_SUITE) (all|latency|concurrency|session)"; exit 1 ;; \
 	esac; \
 	$(MAKE) check-infra; \
 	export SPLAKE_RESET_DUCKLAKE=1 E2E_BACKEND=local; \
