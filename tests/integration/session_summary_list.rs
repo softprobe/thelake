@@ -832,10 +832,9 @@ async fn http_session_detail_still_reads_lake_after_summary_reduce() {
         "score MAP row must be catalog-inlined for this regression"
     );
     let trace_data = temp.path().join("data").join(&schema).join("traces");
-    assert_eq!(
-        parquet_files(&trace_data),
-        0,
-        "trace events are JSON payloads and should remain eligible for catalog inlining"
+    assert!(
+        parquet_files(&trace_data) >= 1,
+        "OTLP traces always write direct Parquet files"
     );
 
     let trace_uri = format!(
