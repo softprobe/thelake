@@ -56,6 +56,7 @@ spec:
               query:
                 max_connections: {{ .Values.reader.queryMaxConnections }}
                 cache_dir: "/tmp/thelake-query-cache"
+                sql_gate: true
               maintenance:
                 enabled: false
                 metadata_enabled: false

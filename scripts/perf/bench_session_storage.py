@@ -29,8 +29,14 @@ from typing import Any
 import requests
 
 _PERF_DIR = Path(__file__).resolve().parent
+_SQL_DIR = _PERF_DIR / "sql"
 if str(_PERF_DIR) not in sys.path:
     sys.path.insert(0, str(_PERF_DIR))
+
+
+def load_sql(name: str, **params: str) -> str:
+    template = (_SQL_DIR / name).read_text(encoding="utf-8").strip()
+    return template.format(**params) if params else template
 
 from percentiles import summarize  # noqa: E402
 from process_cpu import read_jiffies, cpu_ratio  # noqa: E402
@@ -687,23 +693,10 @@ def bench_promoted_vs_variant(
     to_ts: str,
     trials: int,
 ) -> dict[str, Any]:
-    ts_pred = f"timestamp >= TIMESTAMP '{from_ts}' AND timestamp <= TIMESTAMP '{to_ts}'"
-    point_promoted_sql = (
-        f"SELECT session_id, trace_id, span_id, http_request_body, http_response_body "
-        f"FROM traces WHERE {ts_pred} AND user_id = '{target_user}'"
-    )
-    point_variant_sql = (
-        f"SELECT session_id, trace_id, span_id, http_request_body, http_response_body "
-        f"FROM traces WHERE {ts_pred} AND CAST(attributes['sp.user.id'] AS VARCHAR) = '{target_user}'"
-    )
-    agg_promoted_sql = (
-        f"SELECT workflow, COUNT(*) AS spans "
-        f"FROM traces WHERE {ts_pred} GROUP BY workflow ORDER BY spans DESC"
-    )
-    agg_variant_sql = (
-        f"SELECT CAST(attributes['sp.workflow'] AS VARCHAR) AS workflow, COUNT(*) AS spans "
-        f"FROM traces WHERE {ts_pred} GROUP BY 1 ORDER BY spans DESC"
-    )
+    point_promoted_sql = load_sql("point_promoted.sql", from_ts=from_ts, to_ts=to_ts, target_user=target_user)
+    point_variant_sql = load_sql("point_variant.sql", from_ts=from_ts, to_ts=to_ts, target_user=target_user)
+    agg_promoted_sql = load_sql("agg_promoted.sql", from_ts=from_ts, to_ts=to_ts)
+    agg_variant_sql = load_sql("agg_variant.sql", from_ts=from_ts, to_ts=to_ts)
 
     def ab_pair(label: str, sql_a: str, sql_b: str) -> dict[str, Any]:
         # Warmup once per side before alternating trials.
@@ -908,7 +901,10 @@ def main() -> None:
                     continue
                 q_idx += 1
                 if q_idx % 4 == 0:
-                    sql = "SELECT workflow, count(*) AS cnt FROM traces GROUP BY 1 ORDER BY 2 DESC LIMIT 10"
+                    now_utc = datetime.now(timezone.utc)
+                    sql_from = (now_utc - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+                    sql_to = (now_utc + timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+                    sql = load_sql("stress_workflow_counts.sql", from_ts=sql_from, to_ts=sql_to)
                     t0 = time.perf_counter()
                     try:
                         resp = sess.post(
@@ -1470,10 +1466,11 @@ def main() -> None:
     )
 
     single_day_from = (now - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
-    single_day_sql = (
-        f"SELECT COUNT(*) AS spans FROM traces "
-        f"WHERE timestamp >= TIMESTAMP '{single_day_from}' AND timestamp <= TIMESTAMP '{to_ts}' "
-        f"AND user_id = '{users[0]}'"
+    single_day_sql = load_sql(
+        "single_day_span_count.sql",
+        from_ts=single_day_from,
+        to_ts=to_ts,
+        target_user=users[0],
     )
     pruning_ms, pruning_rows, pruning_ok = run_sql(read_url, tok_prom, single_day_sql)
 
