@@ -28,7 +28,7 @@ from typing import Any
 
 import requests
 
-_PERF_DIR = Path(__file__).resolve().parent
+_PERF_DIR = Path(__file__).absolute().parent
 _SQL_DIR = _PERF_DIR / "sql"
 if str(_PERF_DIR) not in sys.path:
     sys.path.insert(0, str(_PERF_DIR))
