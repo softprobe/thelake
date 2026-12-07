@@ -14,10 +14,10 @@ runs:
         path: |
           ~/.cache/thelake/cargo
           ~/.cache/thelake/target
-        key: thelake-${{ runner.os }}-rust-${{ inputs.profile }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+        key: thelake-${{ runner.os }}-${{ runner.arch }}-rust-${{ inputs.profile }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
         restore-keys: |
-          thelake-${{ runner.os }}-rust-${{ inputs.profile }}-
-          thelake-${{ runner.os }}-rust-
+          thelake-${{ runner.os }}-${{ runner.arch }}-rust-${{ inputs.profile }}-
+          thelake-${{ runner.os }}-${{ runner.arch }}-rust-
         save-always: true
 
     - name: Prepare cache directories

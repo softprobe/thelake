@@ -204,17 +204,19 @@ contracts-test:
 run: build
 	cargo run --locked --bin thelake
 
-# Host release → dist/. On non-linux/amd64, TARGET_PLATFORM=linux/amd64 re-enters via docker.
+# Host release → dist/. On non-Linux hosts, TARGET_PLATFORM=linux/amd64|linux/arm64 re-enters via docker.
 build-release: ensure-cache explorer-assets
 	@set -euo pipefail; \
-	if [ "$${IN_LINUX_BUILDER:-0}" != "1" ] && { [ "$${TARGET_PLATFORM:-}" = "linux/amd64" ] || [ "$${FORCE_LINUX_BUILDER:-0}" = "1" ]; }; then \
-		echo "linux/amd64 via $(LINUX_BUILDER_IMAGE) (same Make recipe)..."; \
-		docker run --rm --platform linux/amd64 \
+	if [ "$${IN_LINUX_BUILDER:-0}" != "1" ] && { [ "$${TARGET_PLATFORM:-}" = "linux/amd64" ] || [ "$${TARGET_PLATFORM:-}" = "linux/arm64" ] || [ "$${FORCE_LINUX_BUILDER:-0}" = "1" ]; }; then \
+		plat="$${TARGET_PLATFORM:-linux/amd64}"; \
+		cache_suffix="$${plat#linux/}"; \
+		echo "$${plat} via $(LINUX_BUILDER_IMAGE) (same Make recipe)..."; \
+		docker run --rm --platform "$${plat}" \
 			-v "$(CURDIR):/app" -w /app \
 			-e IN_LINUX_BUILDER=1 \
 			-e DUCKDB_DOWNLOAD_LIB \
 			-e HOME=/tmp \
-			-e THELAKE_CACHE_ROOT=/app/.cache-linux \
+			-e THELAKE_CACHE_ROOT="/app/.cache-linux-$${cache_suffix}" \
 			-e CI="$(CI)" \
 			"$(LINUX_BUILDER_IMAGE)" \
 			bash -lc 'apt-get update -qq && apt-get install -y -qq pkg-config libssl-dev protobuf-compiler clang mold cmake build-essential >/dev/null && make build-release'; \
@@ -249,12 +251,13 @@ build-release: ensure-cache explorer-assets
 _ensure-dist:
 	@test -x "$(DIST_DIR)/thelake" -a -f "$(DIST_DIR)/config.yaml" -a -f "$(DIST_DIR)/ducklake.duckdb_extension" || $(MAKE) build-release
 	@if [ ! -f "$(DIST_DIR)/libduckdb.so" ]; then \
-		echo "dist/ lacks libduckdb.so — TARGET_PLATFORM=linux/amd64 build-release..."; \
-		TARGET_PLATFORM=linux/amd64 $(MAKE) build-release; \
+		plat="$${TARGET_PLATFORM:-linux/amd64}"; \
+		echo "dist/ lacks libduckdb.so — TARGET_PLATFORM=$${plat} build-release..."; \
+		TARGET_PLATFORM="$${plat}" $(MAKE) build-release; \
 	fi
 
 package: _ensure-dist
-	docker build --platform linux/amd64 -t softprobe/thelake:local .
+	docker build --platform "$${TARGET_PLATFORM:-linux/amd64}" -t softprobe/thelake:local .
 
 publish:
 	@set -euo pipefail; \
@@ -333,7 +336,7 @@ check-fmt:
 
 # Workspace artifacts only — does not wipe ~/.cache/thelake (see clean-cache).
 clean:
-	rm -rf "$(DIST_DIR)" .cache-linux/
+	rm -rf "$(DIST_DIR)" .cache-linux/ .cache-linux-*/
 
 clean-cache:
 	@echo "wiping $(THELAKE_CACHE_ROOT)..."

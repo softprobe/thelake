@@ -22,5 +22,5 @@ jobs:
         with:
           package: thelake
           delete-tags: sha-*,pr-*
-          exclude-tags: main,latest,buildcache
+          exclude-tags: main,latest,buildcache,buildcache-amd64,buildcache-arm64
           older-than: 21d
