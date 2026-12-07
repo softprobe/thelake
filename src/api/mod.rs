@@ -139,10 +139,22 @@ pub async fn create_router_with_roles(
     control_plane: Option<ControlPlaneRuntime>,
     roles: &crate::roles::ThelakeRoleSet,
 ) -> anyhow::Result<(Router, AppState)> {
+    create_router_with_runtime_roles(config, control_plane, roles, roles).await
+}
+
+/// Construct storage lanes independently of the HTTP routes exposed to callers.
+/// Runtime roles must include every role used by the exposed routes.
+pub async fn create_router_with_runtime_roles(
+    config: Arc<Config>,
+    control_plane: Option<ControlPlaneRuntime>,
+    roles: &crate::roles::ThelakeRoleSet,
+    runtime_roles: &crate::roles::ThelakeRoleSet,
+) -> anyhow::Result<(Router, AppState)> {
     let shared_mode =
         config.ducklake.workspace_scope_mode == crate::workspace_scope::WorkspaceScopeMode::Shared;
-    let workspace_manager =
-        Arc::new(WorkspaceManager::connect_with_roles(config, control_plane.clone(), roles).await?);
+    let workspace_manager = Arc::new(
+        WorkspaceManager::connect_with_roles(config, control_plane.clone(), runtime_roles).await?,
+    );
     let state = AppState {
         workspaces: workspace_manager,
     };
@@ -164,7 +176,7 @@ pub async fn create_router_with_roles(
             .open_configured_lake()
             .await
             .map_err(|error| anyhow::anyhow!("shared DuckLake startup gate: {error}"))?;
-        if roles.has_maintenance() {
+        if runtime_roles.has_maintenance() {
             state
                 .workspaces
                 .maintenance_engine()
