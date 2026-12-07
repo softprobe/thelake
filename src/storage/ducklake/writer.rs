@@ -378,16 +378,8 @@ impl DuckLakeWriter {
 
         let deduplicate_scores =
             table_name == ScoreTable::table_name() || table_name == ScoreConfigTable::table_name();
-        let inlining_limit = pool
-            .config()
-            .ducklake
-            .data_inlining_row_limit
-            .unwrap_or(500);
         let rows: usize = record_batches.iter().map(|b| b.num_rows()).sum();
-        if !deduplicate_scores
-            && is_otlp_table(table_name)
-            && (inlining_limit == 0 || rows > inlining_limit as usize)
-        {
+        if !deduplicate_scores && is_otlp_table(table_name) {
             let t_total = std::time::Instant::now();
             let table_name_for_encode = table_name.to_string();
             let t_encode = std::time::Instant::now();
