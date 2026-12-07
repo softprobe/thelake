@@ -42,10 +42,43 @@ METRICS_OUT="${OUT_DIR}/cluster-${SIZE}-${RUN_ID}-k8s-pg.txt"
 TOP_OUT="${OUT_DIR}/cluster-${SIZE}-${RUN_ID}-top.log"
 WRITER_LOG="${OUT_DIR}/cluster-${SIZE}-${RUN_ID}-writer.log"
 READER_LOG="${OUT_DIR}/cluster-${SIZE}-${RUN_ID}-reader.log"
+EVENTS_OUT="${OUT_DIR}/cluster-${SIZE}-${RUN_ID}-events.log"
+PROBE_OUT="${OUT_DIR}/cluster-${SIZE}-${RUN_ID}-probe-cgroup.log"
+CRASH_OUT="${OUT_DIR}/cluster-${SIZE}-${RUN_ID}-crash.log"
+EVENTS_WATCH_PID=""
+FORENSIC_PID=""
+
+capture_restarted_pods() {
+  local phase="$1"
+  local pod restarts
+  for pod in $(kubectl get pods -n "${NS}" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true); do
+    restarts=$(kubectl get pod -n "${NS}" "${pod}" -o jsonpath='{.status.containerStatuses[0].restartCount}' 2>/dev/null || echo "0")
+    if [[ "${restarts:-0}" -gt 0 ]]; then
+      {
+        echo "=== [${phase}] $(date -u +%Y-%m-%dT%H:%M:%SZ) pod=${pod} restarts=${restarts} ==="
+        echo "--- kubectl describe pod ${pod} ---"
+        kubectl describe pod -n "${NS}" "${pod}" 2>&1 || true
+        echo "--- kubectl logs --previous ${pod} (tail 500) ---"
+        kubectl logs -n "${NS}" "${pod}" --previous --tail=500 2>&1 || true
+        echo ""
+      } >> "${CRASH_OUT}"
+    fi
+  done
+}
 
 cleanup() {
   local rc=$?
   set +e
+  if [[ -n "${FORENSIC_PID}" ]]; then
+    kill "${FORENSIC_PID}" >/dev/null 2>&1 || true
+    wait "${FORENSIC_PID}" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${EVENTS_WATCH_PID}" ]]; then
+    kill "${EVENTS_WATCH_PID}" >/dev/null 2>&1 || true
+    wait "${EVENTS_WATCH_PID}" >/dev/null 2>&1 || true
+  fi
+  capture_restarted_pods "cleanup-rc-${rc}"
+  kubectl get events -n "${NS}" --sort-by='.lastTimestamp' -o wide >> "${EVENTS_OUT}" 2>&1 || true
   if [[ ${rc} -ne 0 ]]; then
     echo "[debug] non-zero exit (${rc}), capturing pod/job status and recent logs..."
     kubectl get pods -n "${NS}" -o wide 2>&1 || true
@@ -78,6 +111,8 @@ fi
 echo "[deploy] creating namespace ${NS} (size=${SIZE}, gcs=${GCS_URI})..."
 kubectl create namespace "${NS}"
 kubectl label namespace "${NS}" app.kubernetes.io/part-of=thelake-bench run-id="${RUN_ID}" --overwrite
+kubectl get events -n "${NS}" -w -o wide >> "${EVENTS_OUT}" 2>&1 &
+EVENTS_WATCH_PID=$!
 
 HELM_EXTRA_ARGS="${HELM_EXTRA_ARGS:-}"
 echo "[deploy] installing Helm release ${RELEASE}..."
@@ -95,6 +130,51 @@ echo "[wait] waiting for postgres, writer, and reader rollouts..."
 kubectl -n "${NS}" rollout status statefulset/thelake-postgres --timeout=300s
 kubectl -n "${NS}" rollout status deployment/thelake-writer --timeout=300s
 kubectl -n "${NS}" rollout status deployment/thelake-reader --timeout=300s
+
+(
+  set +e
+  declare -A SEEN_RESTARTS=()
+  while true; do
+    fts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    for pod in $(kubectl get pods -n "${NS}" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+      rcnt=$(kubectl get pod -n "${NS}" "${pod}" -o jsonpath='{.status.containerStatuses[0].restartCount}' 2>/dev/null || echo "0")
+      if [[ "${rcnt:-0}" -gt 0 && "${SEEN_RESTARTS[${pod}]:-0}" != "${rcnt}" ]]; then
+        SEEN_RESTARTS["${pod}"]="${rcnt}"
+        {
+          echo "=== [live-restart] ${fts} pod=${pod} restarts=${rcnt} ==="
+          echo "--- kubectl describe pod ${pod} ---"
+          kubectl describe pod -n "${NS}" "${pod}" 2>&1
+          echo "--- kubectl logs --previous ${pod} (tail 500) ---"
+          kubectl logs -n "${NS}" "${pod}" --previous --tail=500 2>&1
+          echo ""
+        } >> "${CRASH_OUT}"
+      fi
+    done
+    for wpod in $(kubectl get pods -n "${NS}" -l app=thelake-writer -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+      (
+        out=$(timeout 4s kubectl exec -n "${NS}" "${wpod}" -- sh -c '
+          mc=$(cat /sys/fs/cgroup/memory.current 2>/dev/null || echo NA);
+          mp=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo NA);
+          me=$(tr "\n " ",=" < /sys/fs/cgroup/memory.events 2>/dev/null || echo NA);
+          ps=$(grep -E "^(VmRSS|VmHWM|Threads|SigIgn|SigCgt):" /proc/1/status 2>/dev/null | tr "\n\t" "  " || echo NA);
+          du_kb=$(du -sk /tmp/thelake-query-cache 2>/dev/null | cut -f1 || echo NA);
+          hc=$(curl -s -o /dev/null -w "%{http_code}:%{time_total}" --max-time 3 http://127.0.0.1:8080/health 2>/dev/null || echo TIMEOUT);
+          th="";
+          for t in /proc/1/task/*; do
+            n=$(cat "$t/comm" 2>/dev/null || true);
+            s=$(grep "^State:" "$t/status" 2>/dev/null | cut -f2 | cut -d" " -f1 || true);
+            th="${th}${n}=${s},";
+          done;
+          printf "mem_cur=%s mem_peak=%s mem_events=%s %scache_kb=%s health=%s tasks=%s" "$mc" "$mp" "$me" "$ps" "$du_kb" "$hc" "$th"
+        ' 2>&1) || out="EXEC_ERR_OR_TIMEOUT: ${out}"
+        printf "%s %s %s\n" "${fts}" "${wpod}" "${out}" >> "${PROBE_OUT}"
+      ) &
+    done
+    wait
+    sleep 5
+  done
+) &
+FORENSIC_PID=$!
 
 echo "[bench] uploading benchmark scripts ConfigMap and launching in-cluster driver Job..."
 kubectl -n "${NS}" create configmap thelake-bench-scripts \
@@ -216,7 +296,22 @@ echo "[metrics] collecting GCS size, pod resource usage, and PostgreSQL stats...
   kubectl get pods -n "${NS}" -o wide 2>&1 || true
   echo ""
   echo "=== Pod termination / restart diagnostics (${NS}) ==="
-  kubectl get pods -n "${NS}" -o jsonpath='{range .items[*]}{.metadata.name}{" restarts="}{.status.containerStatuses[0].restartCount}{" lastReason="}{.status.containerStatuses[0].lastState.terminated.reason}{" exitCode="}{.status.containerStatuses[0].lastState.terminated.exitCode}{"\n"}{end}' 2>&1 || true
+  kubectl get pods -n "${NS}" -o jsonpath='{range .items[*]}{.metadata.name}{" restarts="}{.status.containerStatuses[0].restartCount}{" lastReason="}{.status.containerStatuses[0].lastState.terminated.reason}{" exitCode="}{.status.containerStatuses[0].lastState.terminated.exitCode}{" startedAt="}{.status.containerStatuses[0].lastState.terminated.startedAt}{" finishedAt="}{.status.containerStatuses[0].lastState.terminated.finishedAt}{"\n"}{end}' 2>&1 || true
+  echo ""
+  echo "=== Kubernetes Events (${NS}) ==="
+  kubectl get events -n "${NS}" --sort-by='.lastTimestamp' -o wide 2>&1 || true
+  echo ""
+  capture_restarted_pods "post-bench"
+  if [[ -f "${CRASH_OUT}" ]]; then
+    echo "=== Restarted pod crash diagnostics ==="
+    cat "${CRASH_OUT}"
+    echo ""
+  fi
+  echo "=== Job leases & maintenance watermarks (thelake_bench) ==="
+  kubectl exec -n "${NS}" thelake-postgres-0 -- psql -U ducklake -d ducklake -c "
+    SELECT * FROM thelake_bench.thelake_job_lease ORDER BY job_name, scope_key;
+    SELECT * FROM thelake_bench.compaction_watermark ORDER BY scope_key, table_name;
+  " 2>&1 || true
   echo ""
   echo "=== Writer logs (tail 30) ==="
   kubectl logs -n "${NS}" -l app=thelake-writer --tail=30 2>&1 || true
