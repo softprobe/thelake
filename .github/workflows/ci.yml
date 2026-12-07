@@ -210,19 +210,27 @@ jobs:
       - name: Run Explorer UI E2E
         run: make test-explorer-ui
 
-  publish-ci-image:
-    name: Build and publish GHCR CI images
+  build-ci-image:
+    name: Build CI image (${{ matrix.arch }})
     needs: ci
     if: >-
       github.repository == 'softprobe/thelake' &&
       (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == 'softprobe/thelake')
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     permissions:
       contents: read
       packages: write
-    outputs:
-      target_sha: ${{ steps.vars.outputs.target_sha }}
     env:
       CI: "true"
       CARGO_INCREMENTAL: "0"
@@ -265,6 +273,86 @@ jobs:
       - name: Build TheLake release artifacts
         run: make build-release
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract TheLake image labels
+        id: meta_labels
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=false
+
+      - name: Build and push TheLake CI image by digest (${{ matrix.arch }})
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta_labels.outputs.labels }}
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache-${{ matrix.arch }}
+          cache-to: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache-${{ matrix.arch }},mode=max
+
+      - name: Smoke-test pushed image runtime ABI (${{ matrix.arch }})
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          PLATFORM: ${{ matrix.platform }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ "${DIGEST}" == sha256:* ]] || { echo "Unexpected digest: ${DIGEST}" >&2; exit 1; }
+          docker run --rm --platform "${PLATFORM}" "ghcr.io/${REPO}@${DIGEST}" /app/thelake --version
+
+      - name: Export image digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST_DIR: ${{ runner.temp }}/digests
+        run: |
+          set -euo pipefail
+          [[ "${DIGEST}" == sha256:* ]] || { echo "Unexpected digest: ${DIGEST}" >&2; exit 1; }
+          rm -rf "${DIGEST_DIR}"
+          mkdir -p "${DIGEST_DIR}"
+          touch "${DIGEST_DIR}/${DIGEST#sha256:}"
+
+      - name: Upload image digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: thelake-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-ci-image:
+    name: Build and publish GHCR CI images
+    needs: build-ci-image
+    if: >-
+      github.repository == 'softprobe/thelake' &&
+      (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == 'softprobe/thelake')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      target_sha: ${{ steps.vars.outputs.target_sha }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
       - name: Compute target SHA
         id: vars
         run: |
@@ -274,6 +362,13 @@ jobs:
             echo "target_sha=${full_sha}"
             echo "short_sha=${short_sha}"
           } >> "${GITHUB_OUTPUT}"
+
+      - name: Download platform image digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: thelake-digest-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -298,25 +393,34 @@ jobs:
             type=ref,event=branch
             type=ref,event=pr
 
-      - name: Build and push TheLake CI image to GHCR
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta_thelake.outputs.tags }}
-          labels: ${{ steps.meta_thelake.outputs.labels }}
-          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache
-          cache-to: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache,mode=max
+      - name: Create and push multi-arch manifest list to GHCR
+        env:
+          META_TAGS: ${{ steps.meta_thelake.outputs.tags }}
+          REPO: ${{ github.repository }}
+          DIGEST_DIR: ${{ runner.temp }}/digests
+        run: |
+          set -euo pipefail
+          TAGS=()
+          while IFS= read -r tag; do
+            [ -n "${tag}" ] && TAGS+=(--tag "${tag}")
+          done <<< "${META_TAGS}"
+          DIGESTS=()
+          for f in "${DIGEST_DIR}"/*; do
+            [ -f "${f}" ] && DIGESTS+=("ghcr.io/${REPO}@sha256:$(basename "${f}")")
+          done
+          [ "${#DIGESTS[@]}" -eq 2 ] || { echo "Expected 2 arch digests, got ${#DIGESTS[@]}" >&2; exit 1; }
+          docker buildx imagetools create "${TAGS[@]}" "${DIGESTS[@]}"
 
-      - name: Verify public unauthenticated GHCR pull
+      - name: Verify public unauthenticated multi-arch GHCR pull
         env:
           THELAKE_REF: ghcr.io/${{ github.repository }}:sha-${{ steps.vars.outputs.target_sha }}
         run: |
+          set -euo pipefail
           tmp_docker_config="$(mktemp -d)"
           trap 'rm -rf "${tmp_docker_config}"' EXIT
-          DOCKER_CONFIG="${tmp_docker_config}" docker manifest inspect "${THELAKE_REF}" >/dev/null
+          raw="$(DOCKER_CONFIG="${tmp_docker_config}" docker manifest inspect "${THELAKE_REF}")"
+          echo "${raw}" | jq -e '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")' >/dev/null
+          echo "${raw}" | jq -e '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64")' >/dev/null
 
   dispatch-system-e2e:
     name: Pre-merge System E2E (local)
