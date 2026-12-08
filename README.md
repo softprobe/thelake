@@ -37,17 +37,17 @@ Full index: [`docs/README.md`](docs/README.md).
 
 ## Performance
 
-Sustained single-workspace full-payload ingestion and session reconstruction on GKE Autopilot + GCS (`16 KiB` full payload per span = `4 KiB` request + `12 KiB` response, `160` spans / `2.50 MiB` per session, `0` errors, `100.0%` committed rows in Zstd Parquet):
+Sustained single-workspace full-payload ingestion and session reconstruction on GKE Autopilot + GCS (`16 KiB` full payload per span = `4 KiB` request + `12 KiB` response, `160` spans / `2.50 MiB` per session, `100.0%` committed rows in Zstd Parquet, identical `30s` sustained measurement across all arms):
 
 ![TheLake Cluster Performance](docs/benchmarks/assets/writer-linear-scaling.png)
 
-| Scale | Sustained Ingest (Raw JSON) | Spans / sec | Full Sessions / sec | Parquet Written (`60s`) | Full-Session Read (`160` spans, `2.5 MiB`) p50 | PG Catalog CPU |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **1 writer** | **95.0 MB/s** | 5,666 | 35.4 | 8.05 GB | 303.8 ms | 1.6% |
-| **4 writers** | **385.4 MB/s** | 22,984 | 143.7 | 30.02 GB | 259.9 ms | 2.9% |
-| **8 writers** | **745.6 MB/s** (`98.1%` linear) | 44,470 | 277.9 | 59.87 GB | **199.5 ms** | 2.7% |
-| **16 writers** | **1.40 GB/s** (`92.4%` linear) | 83,739 | 523.4 | 118.28 GB | **240.9 ms** | 4.9% |
-| **32 writers** | **2.18 GB/s** | **130,132** | **813.3** | **196.54 GB** | **422.2 ms** | 7.8% |
+| Scale | Sustained Ingest (Raw JSON) | Committed Parquet Flush | Spans / sec | Full Sessions / sec | Parquet Written | Full-Session Read (`160` spans, `2.5 MiB`) p50 | Catalog `register_ms` / PG CPU |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **1 writer** | **98.4 MB/s** | **93.9 MB/s** | 5,867 | 36.7 | 9.58 GB | **204.5 ms** | 9 ms / 1.5% |
+| **4 writers** | **422.1 MB/s** | **397.9 MB/s** | 25,173 | 157.3 | 37.24 GB | **212.2 ms** | 7 ms / 2.4% |
+| **8 writers** | **754.5 MB/s** (`95.9%` linear) | **639.3 MB/s** | 45,003 | 281.3 | 87.98 GB | **206.8 ms** | 8 ms / 3.0% |
+| **16 writers** | **1.44 GB/s** (`91.4%` linear) | **1.36 GB/s** | 85,803 | 536.3 | 133.34 GB | **310.9 ms** | 9 ms / 4.0% |
+| **32 writers** | **2.98 GB/s** (`94.6%` linear) | **2.89 GB/s** (`96.2%` linear) | **177,515** | **1,109.5** | **394.13 GB** | **423.1 ms** | **12 ms / 8.5%** |
 
 Full methodology, `1W`-`32W` tables, S/M/L read scaling, and reproduction scripts: [`docs/benchmarks/cluster-writer-scaling.md`](docs/benchmarks/cluster-writer-scaling.md).
 

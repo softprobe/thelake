@@ -164,6 +164,7 @@ def main() -> None:
     total_spans = 0
     total_raw_json_bytes = 0
     total_wire_bytes = 0
+    per_second: dict[int, list[int]] = {}
     seq = 0
 
     driver_pid = os.getpid()
@@ -203,6 +204,14 @@ def main() -> None:
                     total_spans += span_count
                     total_raw_json_bytes += raw_json_len
                     total_wire_bytes += len(payload)
+                    sec = int(time.time())
+                    bucket = per_second.get(sec)
+                    if bucket is None:
+                        per_second[sec] = [1, span_count, raw_json_len]
+                    else:
+                        bucket[0] += 1
+                        bucket[1] += span_count
+                        bucket[2] += raw_json_len
                 else:
                     err_count += 1
 
@@ -292,6 +301,7 @@ def main() -> None:
         "driver_cpu_cores": round(driver_cpu, 3) if driver_cpu is not None else None,
         "latency": summarize(latencies),
         "single_session_read": single_session_read,
+        "per_second": {str(k): v for k, v in sorted(per_second.items())},
     }
     print(json.dumps(out, indent=2))
 
