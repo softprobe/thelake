@@ -36,9 +36,12 @@ pub use crate::control_plane::ControlPlaneRuntime;
 pub use crate::workspace::{WorkspaceContext, WorkspaceManager};
 
 /// DuckDB catalog miss for optional OTLP/score tables before first ingest.
+/// Anchored to the first error line so echoed SQL or policy errors never match.
 static MISSING_OPTIONAL_TABLE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"Table with name (?:traces|logs|scores|score_configs) does not exist")
-        .expect("valid missing-optional-table regex")
+    Regex::new(
+        r"^Catalog Error:.*Table with name (?:traces|logs|scores|score_configs) does not exist",
+    )
+    .expect("valid missing-optional-table regex")
 });
 
 fn empty_query_result() -> crate::query::QueryResult {
@@ -52,7 +55,24 @@ fn empty_query_result() -> crate::query::QueryResult {
 pub(crate) fn map_missing_optional_table(
     err: anyhow::Error,
 ) -> anyhow::Result<crate::query::QueryResult> {
-    if MISSING_OPTIONAL_TABLE.is_match(&err.to_string()) {
+    let is_policy_error = err.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::sql::ReadOnlySqlError>()
+            .is_some()
+            || cause
+                .downcast_ref::<crate::workspace_scope::SharedScopeError>()
+                .is_some()
+    });
+    if is_policy_error {
+        return Err(err);
+    }
+    let message = err.to_string();
+    let first_line = message
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if MISSING_OPTIONAL_TABLE.is_match(first_line) {
         Ok(empty_query_result())
     } else {
         Err(err)
@@ -90,7 +110,7 @@ impl AppState {
         self.workspaces.workspace_for(workspace_id).await
     }
 
-    /// Execute raw SQL on the workspace-bound query engine (debug `/v1/query/sql` only).
+    /// Execute read-only raw SQL on the workspace-bound query engine (debug `/v1/query/sql` only).
     pub(crate) async fn execute_workspace_scoped_sql(
         &self,
         auth: Option<&WorkspaceAuth>,
@@ -98,7 +118,7 @@ impl AppState {
     ) -> anyhow::Result<crate::query::QueryResult> {
         let workspace_id = auth.map(|a| a.workspace_id.as_str()).unwrap_or("");
         let ws = self.workspaces.workspace_for(workspace_id).await?;
-        map_execute_result(ws.query().execute_query(sql).await)
+        map_execute_result(ws.query().execute_read_only_query(sql).await)
     }
 }
 

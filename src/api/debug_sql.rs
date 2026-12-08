@@ -1,24 +1,36 @@
 use crate::api::AppState;
 use crate::authn::WorkspaceAuth;
+use crate::sql::{validate_read_only_sql, ReadOnlySqlError};
 use crate::workspace_scope::{SharedScopeError, SharedScopeErrorCode};
 use axum::extract::Extension;
 use axum::{extract::State, http::StatusCode, Json};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-/// Shared-scope raw SQL is a client request the server refuses. Engine and
-/// storage failures stay server errors.
+fn read_only_error_status(err: &ReadOnlySqlError) -> StatusCode {
+    match err {
+        ReadOnlySqlError::Empty => StatusCode::BAD_REQUEST,
+        ReadOnlySqlError::MultipleStatements | ReadOnlySqlError::Forbidden(_) => {
+            StatusCode::FORBIDDEN
+        }
+    }
+}
+
+/// Shared-scope raw SQL and read-only policy violations are client requests
+/// the server refuses. Engine and storage failures stay server errors.
 fn sql_failure_status(err: &anyhow::Error) -> StatusCode {
-    let raw_sql_forbidden = err.chain().any(|cause| {
-        cause
+    for cause in err.chain() {
+        if let Some(read_only_err) = cause.downcast_ref::<ReadOnlySqlError>() {
+            return read_only_error_status(read_only_err);
+        }
+        if cause
             .downcast_ref::<SharedScopeError>()
             .is_some_and(|error| error.code() == SharedScopeErrorCode::RawSqlForbidden)
-    });
-    if raw_sql_forbidden {
-        StatusCode::FORBIDDEN
-    } else {
-        StatusCode::INTERNAL_SERVER_ERROR
+        {
+            return StatusCode::FORBIDDEN;
+        }
     }
+    StatusCode::INTERNAL_SERVER_ERROR
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -33,7 +45,7 @@ pub struct SqlQueryResponse {
     pub row_count: usize,
 }
 
-/// Execute a raw SQL query via DuckDB and return results as JSON.
+/// Execute a read-only raw SQL query via DuckDB and return results as JSON.
 /// Internal/debug surface only; AI agents use local DuckDB setup material from
 /// `GET /v1/data/ducklake-connection` instead of this runtime SQL endpoint.
 pub async fn execute_sql(
@@ -41,11 +53,11 @@ pub async fn execute_sql(
     auth: Option<Extension<WorkspaceAuth>>,
     Json(request): Json<SqlQueryRequest>,
 ) -> Result<Json<SqlQueryResponse>, (StatusCode, Json<serde_json::Value>)> {
-    if request.sql.trim().is_empty() {
+    if let Err(err) = validate_read_only_sql(&request.sql) {
         return Err((
-            StatusCode::BAD_REQUEST,
+            read_only_error_status(&err),
             Json(serde_json::json!({
-                "error": "SQL query cannot be empty"
+                "error": err.to_string()
             })),
         ));
     }
@@ -74,6 +86,7 @@ pub async fn execute_sql(
 #[cfg(test)]
 mod tests {
     use super::sql_failure_status;
+    use crate::sql::ReadOnlySqlError;
     use crate::workspace_scope::{SharedScopeError, SharedScopeErrorCode};
     use axum::http::StatusCode;
 
@@ -85,6 +98,18 @@ mod tests {
         ))
         .context("execute workspace sql");
         assert_eq!(sql_failure_status(&err), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn read_only_sql_violations_map_to_client_errors() {
+        let forbidden = anyhow::Error::from(ReadOnlySqlError::Forbidden("keyword `DROP`".into()));
+        assert_eq!(sql_failure_status(&forbidden), StatusCode::FORBIDDEN);
+
+        let multi = anyhow::Error::from(ReadOnlySqlError::MultipleStatements);
+        assert_eq!(sql_failure_status(&multi), StatusCode::FORBIDDEN);
+
+        let empty = anyhow::Error::from(ReadOnlySqlError::Empty);
+        assert_eq!(sql_failure_status(&empty), StatusCode::BAD_REQUEST);
     }
 
     #[test]

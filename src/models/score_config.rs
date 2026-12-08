@@ -80,6 +80,11 @@ impl ScoreConfig {
         if self.config_id.trim().is_empty() {
             return Err("config_id cannot be empty");
         }
+        if self.timestamp < crate::sql::bounds::timestamp_ns_min()
+            || self.timestamp > crate::sql::bounds::timestamp_ns_max()
+        {
+            return Err("timestamp out of supported TIMESTAMP_NS range");
+        }
         if self.name.trim().is_empty() {
             return Err("name cannot be empty");
         }
@@ -225,5 +230,37 @@ mod tests {
             workspace_id: None,
         };
         assert_eq!(config.validate_score(&score), Ok(()));
+    }
+
+    #[test]
+    fn enforces_unified_timestamp_ns_bounds() {
+        use chrono::TimeZone;
+        let mut config = boolean_config();
+
+        for rejected in [
+            Utc.with_ymd_and_hms(3000, 1, 1, 0, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(1600, 1, 1, 0, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(1677, 9, 21, 23, 59, 59).unwrap(),
+            Utc.with_ymd_and_hms(2262, 4, 11, 0, 0, 1).unwrap(),
+        ] {
+            config.timestamp = rejected;
+            assert_eq!(
+                config.validate(),
+                Err("timestamp out of supported TIMESTAMP_NS range"),
+                "expected rejection for {rejected}"
+            );
+        }
+
+        for accepted in [
+            Utc.with_ymd_and_hms(1677, 9, 22, 0, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2262, 4, 11, 0, 0, 0).unwrap(),
+        ] {
+            config.timestamp = accepted;
+            assert_eq!(
+                config.validate(),
+                Ok(()),
+                "expected acceptance for {accepted}"
+            );
+        }
     }
 }
