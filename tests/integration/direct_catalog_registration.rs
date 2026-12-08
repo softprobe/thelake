@@ -151,20 +151,20 @@ async fn direct_registration_supports_full_ducklake_lifecycle_and_concurrent_wri
         .replace("{{session_id}}", "sess-day1");
     let explain_json: String = conn
         .query_row(&explain_sql, [], |r| r.get(1))
-        .expect("explain prune");
+        .expect("query plan inspection");
     assert!(
         explain_json.contains("sess-day1") && explain_json.contains("DUCKLAKE_SCAN"),
-        "expected DuckLake scan with session_id filter in EXPLAIN plan: {explain_json}"
+        "expected DuckLake scan with session_id filter in query plan: {explain_json}"
     );
 
-    // Schema evolution via ALTER TABLE ADD COLUMN followed by another direct registration.
+    // Schema evolution via adding a promoted column followed by another direct registration.
     let alter_sql = softprobe_runtime::sql::writer::add_column_sql(
         &qualified,
         "\"custom_promoted_tag\"",
         "VARCHAR",
     );
     conn.execute_batch(&alter_sql)
-        .expect("ALTER TABLE ADD COLUMN on directly registered table");
+        .expect("add promoted column on directly registered table");
 
     pipeline
         .add_spans(
@@ -194,7 +194,7 @@ async fn direct_registration_supports_full_ducklake_lifecycle_and_concurrent_wri
         .expect("count traces after maintenance");
     assert_eq!(
         after_rows, 9,
-        "row count must be preserved across ALTER TABLE + merge_adjacent_files + expire + cleanup"
+        "row count must be preserved across column addition, merge_adjacent_files, expire, and cleanup"
     );
     assert_eq!(after_sessions, 9);
 }
