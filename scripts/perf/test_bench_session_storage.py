@@ -73,6 +73,32 @@ class BenchSessionStorageTests(unittest.TestCase):
         self.assertEqual(total_spans, sum(m.expected_spans for _, m in items))
         self.assertEqual(total_bytes, sum(m.expected_body_bytes for _, m in items))
 
+    def test_realistic_payload_mimics_structured_llm_json_with_realistic_compression(self):
+        import zlib
+
+        body, _ = build_payload_session(
+            profile=PROFILES["agent_16k"],
+            session_idx=3,
+            user_id="user-003",
+            workflow="booking",
+            now_ns=1_700_000_000_000_000_000,
+            entropy="realistic",
+        )
+        spans = body["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        attrs0 = {a["key"]: a["value"].get("stringValue") for a in spans[0]["attributes"]}
+        req = json.loads(attrs0["http.request.body"])
+        resp = json.loads(attrs0["http.response.body"])
+        self.assertIn("messages", req)
+        self.assertGreaterEqual(len(req["messages"]), 2)
+        self.assertEqual(resp["object"], "chat.completion")
+        self.assertIn("results", resp)
+        self.assertGreaterEqual(len(resp["results"]), 1)
+
+        raw = json.dumps(body, separators=(",", ":")).encode()
+        ratio = len(raw) / len(zlib.compress(raw, level=6))
+        self.assertGreaterEqual(ratio, 2.0)
+        self.assertLessEqual(ratio, 10.0)
+
 
 if __name__ == "__main__":
     unittest.main()

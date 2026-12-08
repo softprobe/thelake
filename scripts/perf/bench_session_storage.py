@@ -159,22 +159,197 @@ def mint_assertion(workspace_id: str, secret: str, ttl_seconds: int = 3600) -> s
     return f"{signing}.{b64(sig)}"
 
 
+_REALISTIC_USERS = (
+    "alice.chen@acme.io",
+    "marcus.diaz@northstar.dev",
+    "priya.nair@cloudops.co",
+    "jonah.klein@finledger.ai",
+    "sofia.rossi@voyagehq.com",
+    "devon.brooks@retailgrid.net",
+)
+_REALISTIC_CITIES = (
+    ("SFO", "San Francisco"),
+    ("JFK", "New York"),
+    ("LHR", "London"),
+    ("NRT", "Tokyo"),
+    ("SIN", "Singapore"),
+    ("FRA", "Frankfurt"),
+    ("SEA", "Seattle"),
+    ("ORD", "Chicago"),
+)
+_REALISTIC_CARRIERS = ("UA", "DL", "BA", "ANA", "SQ", "LH", "AA", "AF")
+_REALISTIC_WORDS = (
+    "account", "action", "adapter", "agent", "airline", "alert", "amount", "analysis",
+    "anomaly", "approval", "arrival", "artifact", "assertion", "audit", "auth", "availability",
+    "backend", "baggage", "balance", "batch", "billing", "booking", "branch", "budget",
+    "cabin", "cache", "calendar", "callback", "campaign", "cancel", "capacity", "carrier",
+    "catalog", "category", "change", "channel", "charge", "check", "checkout", "city",
+    "claim", "clause", "client", "cluster", "column", "commit", "compare", "compliance",
+    "confirm", "connect", "context", "contract", "control", "convert", "corporate", "cost",
+    "country", "coupon", "credit", "currency", "customer", "dataset", "deadline", "debug",
+    "decision", "default", "delay", "delivery", "depart", "deploy", "detail", "device",
+    "diagnose", "diff", "discount", "dispatch", "document", "domain", "draft", "duration",
+    "economy", "edition", "egress", "eligible", "email", "encode", "endpoint", "engine",
+    "entity", "entry", "error", "escalate", "estimate", "evaluate", "event", "evidence",
+    "exchange", "execute", "expand", "expense", "explain", "export", "extract", "failure",
+    "fallback", "fare", "feature", "feedback", "field", "filter", "finance", "flight",
+    "flush", "forecast", "format", "forward", "gateway", "generate", "global", "graph",
+    "guardrail", "handler", "header", "health", "history", "hotel", "identity", "impact",
+    "import", "inbound", "incident", "index", "ingest", "input", "inspect", "instance",
+    "intent", "invoice", "issue", "item", "itinerary", "journal", "kernel", "latency",
+    "layout", "ledger", "legacy", "limit", "lineage", "listing", "loader", "locale",
+    "location", "lookup", "loyalty", "manifest", "margin", "market", "match", "matrix",
+    "member", "memory", "merchant", "message", "metadata", "method", "metric", "migrate",
+    "model", "monitor", "network", "notice", "number", "object", "offer", "offset",
+    "option", "order", "origin", "outcome", "output", "override", "package", "packet",
+    "page", "partner", "passenger", "patch", "path", "pattern", "payload", "payment",
+    "pending", "percent", "period", "permit", "pipeline", "plan", "platform", "policy",
+    "portal", "prefix", "premium", "preview", "price", "primary", "priority", "privacy",
+    "process", "product", "profile", "project", "promote", "prompt", "protocol", "provider",
+    "publish", "purchase", "query", "queue", "quota", "ranking", "rating", "reader",
+    "reason", "receipt", "record", "recover", "reduce", "refund", "region", "register",
+    "release", "reload", "remark", "remote", "renewal", "repair", "replay", "report",
+    "request", "require", "reserve", "resolve", "resource", "response", "restore", "result",
+    "retail", "retain", "retry", "return", "revenue", "review", "revision", "reward",
+    "route", "routing", "runtime", "sample", "sandbox", "schedule", "schema", "score",
+    "search", "season", "seat", "section", "segment", "select", "sender", "sequence",
+    "server", "service", "session", "settle", "shard", "shipping", "signal", "snapshot",
+    "source", "span", "stage", "standard", "status", "storage", "stream", "summary",
+    "support", "surface", "symbol", "sync", "system", "table", "target", "tariff",
+    "tenant", "terminal", "thread", "ticket", "tier", "timeout", "token", "tool",
+    "trace", "traffic", "transfer", "transit", "travel", "trigger", "upgrade", "upload",
+    "upstream", "usage", "user", "validate", "value", "variant", "vendor", "verify",
+    "version", "voucher", "waiver", "wallet", "warning", "webhook", "window", "worker",
+    "workflow", "workspace", "writer",
+)
+
+
+def _realistic_sentence(rng: random.Random, word_count: int) -> str:
+    words = rng.choices(_REALISTIC_WORDS, k=word_count)
+    words[0] = words[0].capitalize()
+    return " ".join(words) + "."
+
+
+def _realistic_turn_message(rng: random.Random, idx: int, seed: str) -> dict[str, Any]:
+    origin_code, origin_name = rng.choice(_REALISTIC_CITIES)
+    dest_code, dest_name = rng.choice(_REALISTIC_CITIES)
+    carrier = rng.choice(_REALISTIC_CARRIERS)
+    flight_no = rng.randint(100, 999)
+    fare_usd = round(rng.uniform(185.0, 2490.0), 2)
+    booking_ref = f"{carrier}{rng.randint(100000, 999999)}"
+    user = rng.choice(_REALISTIC_USERS)
+    role_name = ("user", "assistant", "tool")[idx % 3]
+    if role_name == "tool":
+        return {
+            "role": "tool",
+            "tool_call_id": f"call_{rng.getrandbits(48):012x}",
+            "name": "search_itineraries",
+            "content": json.dumps(
+                {
+                    "booking_ref": booking_ref,
+                    "passenger": user,
+                    "route": f"{origin_code}->{dest_code}",
+                    "departure_city": origin_name,
+                    "arrival_city": dest_name,
+                    "flight": f"{carrier}{flight_no}",
+                    "fare_usd": fare_usd,
+                    "cabin": rng.choice(("economy", "premium_economy", "business")),
+                    "refundable": bool(rng.getrandbits(1)),
+                    "seats_left": rng.randint(1, 9),
+                    "notes": _realistic_sentence(rng, 18),
+                    "trace_hint": f"{seed}-{idx}",
+                },
+                separators=(",", ":"),
+            ),
+        }
+    return {
+        "role": role_name,
+        "content": (
+            f"Turn {idx} ({booking_ref}, {origin_code}->{dest_code}, ${fare_usd:.2f}): "
+            f"{_realistic_sentence(rng, 22)} {_realistic_sentence(rng, 18)}"
+        ),
+    }
+
+
+def _realistic_result_item(rng: random.Random, idx: int, seed: str) -> dict[str, Any]:
+    origin_code, origin_name = rng.choice(_REALISTIC_CITIES)
+    dest_code, dest_name = rng.choice(_REALISTIC_CITIES)
+    carrier = rng.choice(_REALISTIC_CARRIERS)
+    flight_no = rng.randint(100, 999)
+    fare_usd = round(rng.uniform(185.0, 2490.0), 2)
+    duration_min = rng.randint(95, 840)
+    return {
+        "option_id": f"opt_{idx}_{rng.getrandbits(32):08x}",
+        "carrier": carrier,
+        "flight_number": f"{carrier}{flight_no}",
+        "origin": {"code": origin_code, "city": origin_name},
+        "destination": {"code": dest_code, "city": dest_name},
+        "duration_minutes": duration_min,
+        "fare_usd": fare_usd,
+        "fare_class": rng.choice(("Y", "B", "M", "W", "J", "C")),
+        "policy_compliant": bool(rng.getrandbits(1)),
+        "notes": f"{_realistic_sentence(rng, 20)} (ref {seed}-{idx})",
+    }
+
+
 def _make_json_body(target_bytes: int, seed: str, role: str, entropy: str = "realistic") -> str:
-    prefix = json.dumps({"role": role, "seed": seed, "payload": ""})
-    pad_len = max(0, target_bytes - len(prefix))
     if entropy == "repetitive":
+        prefix = json.dumps({"role": role, "seed": seed, "payload": ""})
+        pad_len = max(0, target_bytes - len(prefix))
         chunk = f"{seed}:{role}:prompt_turn_context_and_tool_output_"
         reps = (pad_len // len(chunk)) + 1
         text = (chunk * reps)[:pad_len]
         return json.dumps({"role": role, "seed": seed, "payload": text})
-    # Realistic mixed entropy: structured JSON-like tokens + per-span pseudo-random base64
-    # so Zstd compression reflects real LLM/HTTP payloads (~1.8x-3x) rather than ~100x.
+
     rng = random.Random(f"{seed}:{role}")
-    raw_len = max(16, (pad_len * 3) // 4)
-    rand_b64 = base64.b64encode(rng.randbytes(raw_len)).decode("ascii")
-    template = f'{{"role":"{role}","trace":"{seed}","tokens":"'
-    text = (template + rand_b64)[:pad_len]
-    return json.dumps({"role": role, "seed": seed, "payload": text})
+    if role == "request":
+        doc: dict[str, Any] = {
+            "model": rng.choice(("gpt-4o", "claude-3-7-sonnet", "gemini-2.5-pro")),
+            "temperature": 0.2,
+            "max_tokens": 1024,
+            "metadata": {
+                "request_id": f"req_{rng.getrandbits(48):012x}",
+                "seed": seed,
+                "user": rng.choice(_REALISTIC_USERS),
+            },
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a production travel and operations assistant. Verify policy compliance, "
+                        "cite exact booking references, and call structured tools before confirming changes."
+                    ),
+                }
+            ],
+        }
+        items = doc["messages"]
+        builder = _realistic_turn_message
+    else:
+        prompt_tokens = rng.randint(600, 1800)
+        completion_tokens = rng.randint(400, 2200)
+        doc = {
+            "id": f"chatcmpl_{rng.getrandbits(48):012x}",
+            "object": "chat.completion",
+            "model": rng.choice(("gpt-4o", "claude-3-7-sonnet", "gemini-2.5-pro")),
+            "seed": seed,
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+            "summary": _realistic_sentence(rng, 20),
+            "results": [],
+        }
+        items = doc["results"]
+        builder = _realistic_result_item
+
+    encoded = json.dumps(doc, separators=(",", ":"))
+    idx = 0
+    while len(encoded) < target_bytes:
+        items.append(builder(rng, idx, seed))
+        idx += 1
+        encoded = json.dumps(doc, separators=(",", ":"))
+    return encoded
 
 
 def build_payload_session(
