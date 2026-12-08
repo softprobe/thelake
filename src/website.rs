@@ -151,9 +151,10 @@ mod tests {
         let html = embedded_utf8("index.html");
         assert!(html.contains("thelake"));
         assert!(html.contains("make run"));
-        assert!(html.contains("End-to-end session tracing with full payloads"));
-        assert!(html.contains("DuckDB and DuckLake"));
-        assert!(html.contains("evidence lake"));
+        assert!(html.contains("private enterprise AI dataset"));
+        assert!(html.contains("3.65 GB/s"));
+        assert!(html.contains("DuckDB"));
+        assert!(html.contains("DuckLake"));
         assert!(!html.contains("200x"));
         assert!(html.contains("https://www.softprobe.ai/"));
         assert!(html.contains("https://github.com/softprobe/thelake"));
@@ -283,14 +284,21 @@ mod tests {
         assert!(llms.contains("https://github.com/softprobe/thelake"));
         assert!(llms.contains("DuckDB"));
         assert!(llms.contains("DuckLake"));
-        assert!(llms.contains("evidence lake"));
-        assert!(llms.contains("End-to-end session tracing with full payloads"));
+        assert!(llms.contains("private enterprise AI dataset"));
+        assert!(llms.contains("3.65 GB/s"));
         assert!(llms.contains("make run"));
 
-        assert!(
-            WebsiteAssets::get("assets/og-image.png").is_some(),
-            "assets/og-image.png must be embedded"
-        );
+        for asset in [
+            "assets/og-image.png",
+            "assets/benchmarks/writer-linear-scaling.png",
+            "assets/benchmarks/cluster-ingest-efficiency.png",
+            "assets/benchmarks/sml-read-scaling.png",
+        ] {
+            assert!(
+                WebsiteAssets::get(asset).is_some(),
+                "{asset} must be embedded"
+            );
+        }
     }
 
     #[test]
