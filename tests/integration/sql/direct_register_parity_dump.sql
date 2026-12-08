@@ -1,0 +1,111 @@
+SELECT jsonb_build_object(
+    'ducklake_snapshot', COALESCE((
+        SELECT jsonb_agg(jsonb_build_object(
+            'snapshot_id', snapshot_id,
+            'schema_version', schema_version,
+            'next_catalog_id', next_catalog_id,
+            'next_file_id', next_file_id
+        ) ORDER BY snapshot_id)
+        FROM {{schema}}.ducklake_snapshot
+    ), '[]'::jsonb),
+    'ducklake_snapshot_changes', COALESCE((
+        SELECT jsonb_agg(jsonb_build_object(
+            'snapshot_id', snapshot_id,
+            'changes_made', changes_made,
+            'author', author,
+            'commit_message', commit_message,
+            'commit_extra_info', commit_extra_info
+        ) ORDER BY snapshot_id)
+        FROM {{schema}}.ducklake_snapshot_changes
+    ), '[]'::jsonb),
+    'ducklake_data_file', COALESCE((
+        SELECT jsonb_agg(jsonb_build_object(
+            'data_file_id', data_file_id,
+            'table_id', table_id,
+            'begin_snapshot', begin_snapshot,
+            'end_snapshot', end_snapshot,
+            'file_order', file_order,
+            'path', path,
+            'path_is_relative', path_is_relative,
+            'file_format', file_format,
+            'record_count', record_count,
+            'file_size_bytes', file_size_bytes,
+            'footer_size', footer_size,
+            'row_id_start', row_id_start,
+            'partition_id', partition_id,
+            'encryption_key', encryption_key,
+            'mapping_id', mapping_id,
+            'partial_max', partial_max,
+            'row_group_count', row_group_count
+        ) ORDER BY data_file_id)
+        FROM {{schema}}.ducklake_data_file
+    ), '[]'::jsonb),
+    'ducklake_file_partition_value', COALESCE((
+        SELECT jsonb_agg(jsonb_build_object(
+            'data_file_id', data_file_id,
+            'table_id', table_id,
+            'partition_key_index', partition_key_index,
+            'partition_value', partition_value
+        ) ORDER BY data_file_id, partition_key_index)
+        FROM {{schema}}.ducklake_file_partition_value
+    ), '[]'::jsonb),
+    'ducklake_file_column_stats', COALESCE((
+        SELECT jsonb_agg(jsonb_build_object(
+            'data_file_id', data_file_id,
+            'table_id', table_id,
+            'column_id', column_id,
+            'column_size_bytes', column_size_bytes,
+            'value_count', value_count,
+            'null_count', null_count,
+            'min_value', min_value,
+            'max_value', max_value,
+            'contains_nan', contains_nan,
+            'extra_stats', extra_stats,
+            'min_is_exact', min_is_exact,
+            'max_is_exact', max_is_exact
+        ) ORDER BY data_file_id, column_id)
+        FROM {{schema}}.ducklake_file_column_stats
+    ), '[]'::jsonb),
+    'ducklake_table_stats', COALESCE((
+        SELECT jsonb_agg(jsonb_build_object(
+            'table_id', table_id,
+            'record_count', record_count,
+            'next_row_id', next_row_id,
+            'file_size_bytes', file_size_bytes
+        ) ORDER BY table_id)
+        FROM {{schema}}.ducklake_table_stats
+    ), '[]'::jsonb),
+    'ducklake_table_column_stats', COALESCE((
+        SELECT jsonb_agg(jsonb_build_object(
+            'table_id', table_id,
+            'column_id', column_id,
+            'contains_null', contains_null,
+            'contains_nan', contains_nan,
+            'min_value', min_value,
+            'max_value', max_value,
+            'extra_stats', extra_stats,
+            'min_is_exact', min_is_exact,
+            'max_is_exact', max_is_exact
+        ) ORDER BY table_id, column_id)
+        FROM {{schema}}.ducklake_table_column_stats
+    ), '[]'::jsonb),
+    'ducklake_column_mapping', COALESCE((
+        SELECT jsonb_agg(jsonb_build_object(
+            'mapping_id', mapping_id,
+            'table_id', table_id,
+            'type', type
+        ) ORDER BY mapping_id)
+        FROM {{schema}}.ducklake_column_mapping
+    ), '[]'::jsonb),
+    'ducklake_name_mapping', COALESCE((
+        SELECT jsonb_agg(jsonb_build_object(
+            'mapping_id', mapping_id,
+            'column_id', column_id,
+            'source_name', source_name,
+            'target_field_id', target_field_id,
+            'parent_column', parent_column,
+            'is_partition', is_partition
+        ) ORDER BY mapping_id, column_id)
+        FROM {{schema}}.ducklake_name_mapping
+    ), '[]'::jsonb)
+)::text;

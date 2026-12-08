@@ -1239,7 +1239,10 @@ fn map_spec_load_error(err: PromotionSpecLoadError) -> anyhow::Error {
     }
 }
 
-fn parse_postgres_kv_config(pg: &mut tokio_postgres::Config, metadata_path: &str) -> Result<()> {
+pub(crate) fn parse_postgres_kv_config(
+    pg: &mut tokio_postgres::Config,
+    metadata_path: &str,
+) -> Result<()> {
     // Bare Postgres KV string only (`host=... port=...`). DuckLake attach adds
     // the `postgres:` scheme in one place; do not sniff schemes here.
     let conn_str = metadata_path.trim();

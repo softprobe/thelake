@@ -36,6 +36,8 @@ from process_cpu import cpu_ratio, read_jiffies  # noqa: E402
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--write-url", required=True)
+    p.add_argument("--read-url", default="")
+    p.add_argument("--read-samples", type=int, default=10)
     p.add_argument("--data-root", required=True)
     p.add_argument("--admin-key", default="dev-admin")
     p.add_argument("--assertion-secret", default="dev-assertion")
@@ -120,11 +122,39 @@ def main() -> None:
         except Exception:
             return False
 
+    # Build one unique 32-span probe session so post-ingest read measures a true
+    # single-session lookup (~1 MB payload) pruned out of the full workspace dataset.
+    probe_session = build_payload_session(
+        profile=profile,
+        session_idx=999_999,
+        user_id="probe-user",
+        workflow="booking",
+        now_ns=now_ns,
+        entropy="realistic",
+    )
+    probe_session_id = probe_session.session_id
+    probe_body = batch_payload_sessions([probe_session], 1)[0][0]
+    probe_payload, _ = encode_otlp_payload(probe_body, "protobuf")
+
     with ThreadPoolExecutor(max_workers=min(args.concurrency, args.warmup_batches)) as ex:
         warmup_results = list(ex.map(send_warmup, range(args.warmup_batches)))
     warmup_ok = sum(1 for x in warmup_results if x)
     # Wait briefly for warmup flushes to settle before timed steady-state window.
     time.sleep(3.0)
+
+    # Ingest the unique probe session right before steady state so it lands inside the full dataset.
+    probe_sent = False
+    if args.read_url:
+        try:
+            pr = requests.post(
+                f"{args.write_url}/v1/traces",
+                headers=headers,
+                data=probe_payload,
+                timeout=60,
+            )
+            probe_sent = pr.status_code < 300
+        except Exception:
+            probe_sent = False
 
     lock = threading.Lock()
     latencies: list[float] = []
@@ -189,6 +219,59 @@ def main() -> None:
     # Wait 8s for final in-flight flushes (flushIntervalSeconds=1 + ~2-3s flush) to commit.
     time.sleep(8.0)
 
+    single_session_read = None
+    if args.read_url and probe_sent:
+        from datetime import datetime, timezone
+        from_iso = datetime.fromtimestamp((now_ns // 1_000_000_000) - 7200, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        to_iso = datetime.fromtimestamp((now_ns // 1_000_000_000) + 7200, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        read_headers = {"X-Softprobe-Assertion": token, "Connection": "close"}
+        read_params = {"from": from_iso, "to": to_iso}
+        read_url = f"{args.read_url.rstrip('/')}/v1/sessions/{probe_session_id}"
+
+        cold_ms = None
+        warm_latencies: list[float] = []
+        read_errors = 0
+        read_spans = 0
+        read_payload_bytes = 0
+
+        for sample_idx in range(1 + max(0, args.read_samples)):
+            t_r0 = time.perf_counter()
+            try:
+                rr = requests.get(read_url, headers=read_headers, params=read_params, timeout=60)
+                dt_r = (time.perf_counter() - t_r0) * 1000.0
+                if rr.status_code == 200:
+                    body_json = rr.json()
+                    spans = body_json.get("spans", [])
+                    b_len = 0
+                    for sp in spans:
+                        attrs = sp.get("attributes") or {}
+                        req = sp.get("httpRequestBody") or sp.get("http_request_body") or attrs.get("http.request.body") or ""
+                        resp = sp.get("httpResponseBody") or sp.get("http_response_body") or attrs.get("http.response.body") or ""
+                        b_len += len(req) + len(resp)
+                    if len(spans) == probe_session.expected_spans and b_len > 0:
+                        read_spans = len(spans)
+                        read_payload_bytes = b_len
+                        if sample_idx == 0:
+                            cold_ms = round(dt_r, 2)
+                        else:
+                            warm_latencies.append(dt_r)
+                    else:
+                        read_errors += 1
+                else:
+                    read_errors += 1
+            except Exception:
+                read_errors += 1
+
+        single_session_read = {
+            "session_id": probe_session_id,
+            "expected_spans": probe_session.expected_spans,
+            "observed_spans": read_spans,
+            "payload_bytes": read_payload_bytes,
+            "errors": read_errors,
+            "cold_ms": cold_ms,
+            "warm": summarize(warm_latencies),
+        }
+
     out = {
         "workspace_id": ws_id,
         "duration_target_s": args.duration_seconds,
@@ -208,6 +291,7 @@ def main() -> None:
         "http_spans_per_s": round(total_spans / max(wall_s, 1e-6), 1),
         "driver_cpu_cores": round(driver_cpu, 3) if driver_cpu is not None else None,
         "latency": summarize(latencies),
+        "single_session_read": single_session_read,
     }
     print(json.dumps(out, indent=2))
 

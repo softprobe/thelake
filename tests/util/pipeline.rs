@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 pub struct TestPipeline {
     pub cache_dir: TempDir,
+    pub config: Config,
     pub ingest: Arc<IngestEngine>,
     query_engine: QueryEngine,
 }
@@ -48,6 +49,7 @@ impl TestPipeline {
 
         Self {
             cache_dir,
+            config,
             ingest,
             query_engine,
         }

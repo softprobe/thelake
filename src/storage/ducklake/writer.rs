@@ -401,7 +401,7 @@ impl DuckLakeWriter {
             let parquet_bytes: usize = encoded_partitions.iter().map(|p| p.bytes.len()).sum();
             let t_upload = std::time::Instant::now();
             let warehouse = pool.warehouse_store().await?;
-            let file_uris =
+            let uploaded_files =
                 futures::future::try_join_all(encoded_partitions.into_iter().map(|encoded| {
                     super::direct_parquet::upload_parquet_to_warehouse(
                         warehouse, scope, table_name, encoded,
@@ -409,26 +409,43 @@ impl DuckLakeWriter {
                 }))
                 .await?;
             let upload_ms = t_upload.elapsed().as_millis();
-            let sqls = file_uris
-                .iter()
-                .map(|file_uri| {
-                    crate::sql::writer::add_data_files_sql(
-                        scope.attach_alias(),
-                        scope.pg_namespace(),
-                        table_name,
-                        &escape_sql_literal(file_uri),
-                    )
-                })
-                .collect::<Vec<_>>();
             let t_register = std::time::Instant::now();
-            let res = pool
-                .with_writer(move |conn| {
-                    for sql in &sqls {
-                        crate::sql::execute_batch_for_parquet_ingest(conn, sql)?;
-                    }
-                    Ok(())
-                })
-                .await;
+            let registrar = pool.direct_registrar().await?;
+            let (register_mode, res) = match registrar
+                .register_files(scope, table_name, &uploaded_files)
+                .await?
+            {
+                super::direct_register::DirectRegisterOutcome::Committed { .. } => {
+                    ("direct_pg", Ok(()))
+                }
+                super::direct_register::DirectRegisterOutcome::Fallback(reason) => {
+                    tracing::info!(
+                        table = table_name,
+                        reason,
+                        "direct_catalog_register_fallback_to_duckdb"
+                    );
+                    let sqls = uploaded_files
+                        .iter()
+                        .map(|uploaded| {
+                            crate::sql::writer::add_data_files_sql(
+                                scope.attach_alias(),
+                                scope.pg_namespace(),
+                                table_name,
+                                &escape_sql_literal(&uploaded.file_uri),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let res = pool
+                        .with_writer(move |conn| {
+                            for sql in &sqls {
+                                crate::sql::execute_batch_for_parquet_ingest(conn, sql)?;
+                            }
+                            Ok(())
+                        })
+                        .await;
+                    ("duckdb", res)
+                }
+            };
             let register_ms = t_register.elapsed().as_millis();
             tracing::info!(
                 table = table_name,
@@ -437,6 +454,7 @@ impl DuckLakeWriter {
                 encode_ms,
                 upload_ms,
                 register_ms,
+                register_mode,
                 total_ms = t_total.elapsed().as_millis(),
                 "direct_parquet_ingest"
             );

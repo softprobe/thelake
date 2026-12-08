@@ -143,6 +143,7 @@ spec:
               pip install --no-cache-dir -q --target /tmp/pydeps requests opentelemetry-proto protobuf >&2
               PYTHONPATH=/tmp/pydeps python3 /scripts/scale_driver.py \
                 --write-url "http://thelake-writer:8080" \
+                --read-url "http://thelake-reader:8080" \
                 --data-root "${GCS_URI}" \
                 --workspace-id "11111111-1111-4111-8111-111111111111" \
                 --duration-seconds "${DURATION}" \
