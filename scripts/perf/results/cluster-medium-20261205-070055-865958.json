@@ -1,0 +1,152 @@
+
+[notice] A new release of pip is available: 25.0.1 -> 26.3
+[notice] To update, run: pip install --upgrade pip
+{
+  "profile": {
+    "name": "tool_agent",
+    "traces_per_session": 4,
+    "spans_per_trace": 8,
+    "request_body_bytes": 8192,
+    "response_body_bytes": 24576
+  },
+  "format": "protobuf",
+  "sessions": 2000,
+  "batch_sessions": 5,
+  "days": 3,
+  "entropy": "realistic",
+  "concurrency": 32,
+  "trials": 5,
+  "write_url": "http://thelake-writer:8080",
+  "read_url": "http://thelake-reader:8080",
+  "attributes_column_type": "VARIANT",
+  "workspaces": {
+    "promoted": "d8680490-29a0-4e93-ac94-7cca19f70e1a",
+    "variant": null
+  },
+  "ingest_promoted": {
+    "wall_s": 10.491,
+    "drain_s": 3.486,
+    "durable_wall_s": 13.978,
+    "batches": 400,
+    "batch_sessions": 5,
+    "errors": 0,
+    "batches_ok": 400,
+    "spans": 64000,
+    "raw_json_mb": 2031.342,
+    "body_mb": 2001.343,
+    "throughput_mb_s": 193.619,
+    "durable_throughput_mb_s": 145.328,
+    "spans_per_s": 6100.2,
+    "durable_spans_per_s": 4578.7,
+    "cpu_cores": null,
+    "driver_cpu_cores": 0.285,
+    "count": 400,
+    "p50_ms": 126.16180500000951,
+    "p95_ms": 3178.563410999999,
+    "p99_ms": 5273.087260000011
+  },
+  "ingest_variant": null,
+  "summary_rebuild_ms": {
+    "promoted": 6918.28,
+    "variant": null
+  },
+  "read_by_session_cold": {
+    "wall_s": 162.375,
+    "errors": 0,
+    "completeness_failures": 0,
+    "read_mb": 2071.163,
+    "throughput_mb_s": 12.755,
+    "qps": 12.32,
+    "cpu_cores": null,
+    "driver_cpu_cores": 0.093,
+    "count": 2000,
+    "p50_ms": 2517.166148000001,
+    "p95_ms": 4538.194789999978,
+    "p99_ms": 5282.407330000013
+  },
+  "read_by_session_warm": {
+    "wall_s": 139.315,
+    "errors": 0,
+    "completeness_failures": 0,
+    "read_mb": 2071.163,
+    "throughput_mb_s": 14.867,
+    "qps": 14.36,
+    "cpu_cores": null,
+    "driver_cpu_cores": 0.101,
+    "count": 2000,
+    "p50_ms": 2288.6265899999216,
+    "p95_ms": 4276.218661999906,
+    "p99_ms": 4627.702261999957,
+    "trials": 3,
+    "throughput_mb_s_median": 16.042,
+    "throughput_mb_s_range": [
+      14.867,
+      16.32
+    ],
+    "qps_median": 15.49,
+    "p50_ms_median": 1641.99,
+    "p50_ms_range": [
+      1420.18,
+      2288.63
+    ]
+  },
+  "single_day_pruning_query": {
+    "ms": 202.08,
+    "rows": 1,
+    "ok": true
+  },
+  "promoted_vs_variant_queries": {
+    "point_lookup": {
+      "query": "point_lookup_user_id",
+      "trials": 5,
+      "promoted_median_ms": 2779.24,
+      "promoted_range_ms": [
+        2099.22,
+        5909.68
+      ],
+      "promoted_errors": 0,
+      "promoted_row_counts": [
+        3200
+      ],
+      "variant_median_ms": 7119.22,
+      "variant_range_ms": [
+        6817.61,
+        9495.04
+      ],
+      "variant_errors": 0,
+      "variant_row_counts": [
+        3200
+      ],
+      "speedup_ratio": 2.56
+    },
+    "group_by_workflow": {
+      "query": "group_by_workflow",
+      "trials": 5,
+      "promoted_median_ms": 275.8,
+      "promoted_range_ms": [
+        239.34,
+        295.03
+      ],
+      "promoted_errors": 0,
+      "promoted_row_counts": [
+        4
+      ],
+      "variant_median_ms": 12418.52,
+      "variant_range_ms": [
+        10193.63,
+        12642.95
+      ],
+      "variant_errors": 0,
+      "variant_row_counts": [
+        4
+      ],
+      "speedup_ratio": 45.03
+    }
+  },
+  "storage": {
+    "promoted_disk_mb": null,
+    "variant_disk_mb": null,
+    "raw_json_mb": 2031.342,
+    "compression_ratio_vs_json": null
+  }
+}

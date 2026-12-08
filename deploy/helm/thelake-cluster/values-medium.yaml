@@ -1,0 +1,39 @@
+writer:
+  replicas: 4
+  resources:
+    requests:
+      cpu: "4"
+      memory: "8Gi"
+      ephemeral-storage: "10Gi"
+    limits:
+      cpu: "4"
+      memory: "8Gi"
+      ephemeral-storage: "10Gi"
+  writerPoolSize: 4
+  maxConcurrentFlushes: 2
+  flushIntervalSeconds: 5
+  bufferSizeMb: 64
+
+reader:
+  replicas: 2
+  resources:
+    requests:
+      cpu: "4"
+      memory: "8Gi"
+      ephemeral-storage: "10Gi"
+    limits:
+      cpu: "4"
+      memory: "8Gi"
+      ephemeral-storage: "10Gi"
+  queryMaxConnections: 4
+
+postgres:
+  maxConnections: 300
+  sharedBuffers: 4GB
+  resources:
+    requests:
+      cpu: "4"
+      memory: "16Gi"
+    limits:
+      cpu: "4"
+      memory: "16Gi"

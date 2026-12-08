@@ -1,0 +1,67 @@
+image:
+  repository: softprobe/thelake
+  tag: staging-47ff41f090da577cc6aa3f1b6248385daac6eaad
+  pullPolicy: IfNotPresent
+
+gcs:
+  bucket: softprobe-thelake
+  prefix: bench/default
+  region: us-central1
+  hmacAccessKeyId: ""
+  hmacSecret: ""
+
+auth:
+  adminApiKey: dev-admin
+  assertionHmacSecret: dev-assertion
+
+ducklake:
+  metadataSchema: thelake_bench
+  catalogAlias: softprobe_bench
+  dataInliningRowLimit: 500
+  workspaceScopeMode: isolated
+
+writer:
+  replicas: 1
+  resources:
+    requests:
+      cpu: "2"
+      memory: "4Gi"
+      ephemeral-storage: "10Gi"
+    limits:
+      cpu: "2"
+      memory: "4Gi"
+      ephemeral-storage: "10Gi"
+  writerPoolSize: 4
+  maxConcurrentFlushes: 4
+  flushIntervalSeconds: 5
+  bufferSizeMb: 256
+  maintenanceEnabled: true
+  maintenanceIntervalSeconds: 60
+
+reader:
+  replicas: 1
+  resources:
+    requests:
+      cpu: "2"
+      memory: "4Gi"
+      ephemeral-storage: "10Gi"
+    limits:
+      cpu: "2"
+      memory: "4Gi"
+      ephemeral-storage: "10Gi"
+  queryMaxConnections: 4
+
+postgres:
+  image: postgres:17
+  storageSize: 20Gi
+  maxConnections: 200
+  sharedBuffers: 1GB
+  resources:
+    requests:
+      cpu: "2"
+      memory: "4Gi"
+      ephemeral-storage: "10Gi"
+    limits:
+      cpu: "2"
+      memory: "4Gi"
+      ephemeral-storage: "10Gi"

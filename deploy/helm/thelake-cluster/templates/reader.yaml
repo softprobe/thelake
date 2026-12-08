@@ -1,0 +1,127 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: thelake-reader
+  labels:
+    app: thelake-reader
+    app.kubernetes.io/part-of: thelake-cluster
+spec:
+  selector:
+    app: thelake-reader
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: thelake-reader
+  labels:
+    app: thelake-reader
+    app.kubernetes.io/part-of: thelake-cluster
+spec:
+  replicas: {{ .Values.reader.replicas }}
+  selector:
+    matchLabels:
+      app: thelake-reader
+  template:
+    metadata:
+      labels:
+        app: thelake-reader
+      annotations:
+        sidecar.istio.io/inject: "false"
+    spec:
+      securityContext:
+        fsGroup: 1000
+      containers:
+        - name: thelake
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 1000
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              cat > /tmp/config.generated.yaml <<EOF
+              server:
+                port: 8080
+                host: "0.0.0.0"
+                max_body_size: 104857600
+              object_store:
+                region: "{{ .Values.gcs.region }}"
+              query:
+                max_connections: {{ .Values.reader.queryMaxConnections }}
+                cache_dir: "/tmp/thelake-query-cache"
+                sql_gate: true
+              maintenance:
+                enabled: false
+                metadata_enabled: false
+                reader_safety_grace_seconds: 300
+              ducklake:
+                metadata_path: "host=thelake-postgres port=5432 dbname=ducklake user=ducklake password=ducklake sslmode=disable"
+                data_path: "gs://{{ .Values.gcs.bucket }}/{{ .Values.gcs.prefix }}/"
+                catalog_alias: "{{ .Values.ducklake.catalogAlias }}"
+                metadata_schema: "{{ .Values.ducklake.metadataSchema }}"
+                extension_path: "./dist/ducklake.duckdb_extension"
+                workspace_scope_mode: "{{ .Values.ducklake.workspaceScopeMode }}"
+                data_inlining_row_limit: {{ .Values.ducklake.dataInliningRowLimit }}
+                writer_pool_size: 1
+              EOF
+              exec /app/thelake --roles=query
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: CONFIG_FILE
+              value: /tmp/config.generated.yaml
+            - name: SOFTPROBE_LISTEN_ADDR
+              value: ":8080"
+            - name: SOFTPROBE_GRPC_DISABLE
+              value: "1"
+            - name: SOFTPROBE_ADMIN_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: thelake-bench-secrets
+                  key: SOFTPROBE_ADMIN_API_KEY
+            - name: ASSERTION_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: thelake-bench-secrets
+                  key: ASSERTION_HMAC_SECRET
+            - name: GCS_HMAC_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: thelake-bench-secrets
+                  key: GCS_HMAC_ACCESS_KEY_ID
+            - name: GCS_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: thelake-bench-secrets
+                  key: GCS_HMAC_SECRET
+          resources:
+            {{- toYaml .Values.reader.resources | nindent 12 }}
+          volumeMounts:
+            - name: duckdb-cache
+              mountPath: /tmp/thelake-query-cache
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+      volumes:
+        - name: duckdb-cache
+          emptyDir:
+            sizeLimit: 8Gi

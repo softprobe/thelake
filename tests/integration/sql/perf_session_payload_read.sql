@@ -1,0 +1,5 @@
+SELECT session_id, trace_id, span_id, http_request_body, http_response_body
+FROM traces
+WHERE session_id = '{session_id}'
+  AND timestamp >= TIMESTAMP '{from_ts}'
+  AND timestamp <= TIMESTAMP '{to_ts}'
