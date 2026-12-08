@@ -1,6 +1,6 @@
 # TheLake Cluster Mode Benchmark Report: Single-Workspace Linear Writer Scaling, PostgreSQL Catalog Contention, and S/M/L Read Evaluation
 
-**Date:** 2026-12-07
+**Date:** 2026-12-08
 **Image:** `softprobe/thelake:staging-8954acde88aa3d0545cd7fe4e6ce8587686f432d` (direct Parquet ingest + async `CatalogPool` lanes + `session_id` pruning)
 **Infrastructure:** GKE Autopilot (`us-central1`) + Google Cloud Storage (`gs://softprobe-thelake/bench/...`) + in-cluster PostgreSQL 17
 **Tracking:** `softprobe/dev#418`, `softprobe/dev#421`, `softprobe/dev#437`
@@ -9,10 +9,10 @@
 
 ## Executive Summary
 
-1. **Single-workspace durable ingestion scales near-linearly from `1W` to `8W`:** against an oversized PostgreSQL pod (`8 vCPU / 32 GiB`), sustained durable throughput scales from **`77.60 MB/s`** (`1W`) to **`152.71 MB/s`** (`2W`, `1.97x`, `98.4%` linear), **`296.60 MB/s`** (`4W`, `3.82x`, `95.6%` linear), and **`578.29 MB/s`** (`8W`, `7.45x`, `93.2%` linear, `50.35 GB` Parquet written to GCS in `62.8s`) with **`0` errors**, **`0` pod restarts**, and **`100.0%` committed rows** verified in `ducklake_data_file`.
-2. **Peak single-workspace throughput reaches `991.3 MB/s` (`~1.01 GB/s` overlap) at `16W` (`2` driver pods), where `CALL ducklake_add_data_files` becomes the contention cliff:** while `encode_ms` (`331–404 ms` p50) and `upload_ms` (`669–826 ms` p50) stay flat across all `1W–16W` runs and PostgreSQL CPU peaks at only `12.1%` (`966m / 8,000m`), `register_ms` p95 climbs **`4.65x`** (`323 ms -> 1,503 ms`, max `10,461 ms`, `33.0%` of flush wall time) and PostgreSQL `xact_rollback` rises from `0.78%` (`1W`) to `4.19%` (`16W`, `2,043` rollbacks).
-3. **Kubernetes default `64 MiB` `/dev/shm` triggers silent background flush loss under `16W` conflict resolution:** at `16W` (`~15.2` commits/s into one workspace), `68` background flushes (`141,440 / 2,062,560` rows = `6.9%`) failed after HTTP `200` ack with PostgreSQL `ERROR: could not resize shared memory segment ... No space left on device` during DuckLake conflict-resolution queries.
-4. **S/M/L full-payload session reads scale `6.45x` from Small to Large (`0` errors, `0` completeness failures, `sql_gate: true`):** warm session reconstruction scales from `5.09 MB/s` (`Small`, `1R`) to `15.82 MB/s` (`Medium`, `2R`) and `32.87 MB/s` (`Large`, `4R`), with promoted columns `1.10x–2.16x` faster than `VARIANT` on point lookups and `2.92x–6.12x` faster on `GROUP BY` aggregations.
+1. **Single-workspace durable ingestion scales linearly to `16W` (`1.13 GB/s`) with `1 GiB` `/dev/shm` and `128 MiB` flush batches.** Against an oversized PostgreSQL pod (`8 vCPU / 32 GiB`, `1 GiB` memory-backed `/dev/shm`), sustained durable throughput scales from **`77.60 MB/s`** (`1W`) to **`152.71 MB/s`** (`2W`, `1.97x`, `98.4%` linear), **`296.60 MB/s`** (`4W`, `3.82x`, `95.6%` linear), **`578.29 MB/s`** (`8W`, `7.45x`, `93.2%` linear), and **`1,133.51 MB/s`** (`16W`, `2` driver pods, `bufferSizeMb=128`, **`14.61x`**, **`91.3%` linear**, **`101.24 GB`** Parquet written to GCS in `66.6s`) with **`0` HTTP errors**, **`0` dropped flushes**, and **`100.0%` committed rows (`2,349,440 / 2,349,440`)** verified in `ducklake_data_file`.
+2. **Baseline `16W` (`64 MiB` buffer, `64 MiB` `/dev/shm`) proved the `CALL ducklake_add_data_files` contention cliff.** At `15.2` commits/s into one workspace, `register_ms` p95 jumped `4.65x` (`323 ms -> 1,503 ms`, max `10,461 ms`, `33.0%` of flush wall time), PostgreSQL `xact_rollback` rose from `0.78%` (`1W`) to `4.19%` (`16W`, `2,043` rollbacks), and `68` background flushes (`6.9%` of rows) failed after HTTP `200` ack because conflict-resolution queries exhausted Kubernetes's default `64 MiB` `/dev/shm`.
+3. **Mounting `1 GiB` `/dev/shm` and raising `bufferSizeMb` to `128` eliminated all `16W` flush drops and cut registration contention.** Larger coalesced Parquet files (`173.1 MB` avg / `182.1 MB` median vs `~95 MB`) reduced commit frequency from `15.2/s` to `9.0/s`, dropping `register_ms` p95 by `37.7%` (`1,503 -> 937 ms`), `register_ms` max by `72.8%` (`10,461 -> 2,850 ms`), `register_ms` share of flush wall from `33.0%` to `14.8%`, PostgreSQL rollbacks by `59.8%` (`2,043 -> 821`, `1.70%`), and peak PostgreSQL CPU by `45.4%` (`966m -> 527m`).
+4. **S/M/L full-payload session reads scale `6.45x` from Small to Large (`0` errors, `0` completeness failures, `sql_gate: true`).** Warm session reconstruction scales from `5.09 MB/s` (`Small`, `1R`) to `15.82 MB/s` (`Medium`, `2R`) and `32.87 MB/s` (`Large`, `4R`), with promoted columns `1.10x-2.16x` faster than `VARIANT` on point lookups and `2.92x-6.12x` faster on `GROUP BY` aggregations.
 
 ---
 
@@ -40,8 +40,9 @@ To isolate pure single-workspace horizontal write scaling without burst-timer or
 | **2W** | 1 / c=32 | 61.77s | **152.71 MB/s** | 4,714 | 1.97x (98.4%) | `292,480 / 292,480` (100%) | 13.59 GB (146) | 0.40c / 1.50c / 0.17c |
 | **4W** | 1 / c=64 | 64.50s | **296.60 MB/s** | 9,156 | 3.82x (95.6%) | `593,120 / 593,120` (100%) | 27.52 GB (294) | 0.56c / 1.54c / 0.23c |
 | **8W** | 1 / c=128 | 62.84s | **578.29 MB/s** | 17,853 | 7.45x (93.2%) | `1,126,880 / 1,126,880` (100%) | 50.35 GB (554) | 0.55c / 1.67c / 0.38c |
-| **16W (1d)** | 1 / c=256 | 61.53s | 783.65 MB/s | 24,192 | 10.10x (63.1%) | `1,498,880 / 1,498,880` (100%) | 66.03 GB (824) | 0.74c (NIC cap `6.14 Gbps`) / 1.71c / 0.52c |
-| **16W (2d)** | 2 / c=256 | 66.73s | **991.30 MB/s** (`1,010.8` overlap) | 31,203 | 12.78x (79.9%) | **`1,921,120 / 2,062,560` (93.1%)** | 88.33 GB (948) | 0.50c + 0.45c / 1.42c / 0.97c |
+| **16W (1d, 64MB)** | 1 / c=256 | 61.53s | 783.65 MB/s | 24,192 | 10.10x (63.1%) | `1,498,880 / 1,498,880` (100%) | 66.03 GB (824) | 0.74c (NIC cap `6.14 Gbps`) / 1.71c / 0.52c |
+| **16W (2d, 64MB, 64MiB shm)** | 2 / c=256 | 66.73s | 991.30 MB/s (`1,010.8` overlap) | 31,203 | 12.78x (79.9%) | `1,921,120 / 2,062,560` (93.1%) | 88.33 GB (948) | 0.50c + 0.45c / 1.42c / 0.97c |
+| **16W (2d, 128MB, 1GiB shm)** | 2 / c=256 | 66.56s | **1,133.51 MB/s** (`1,139.7` overlap) | **35,002** | **14.61x (91.3%)** | **`2,349,440 / 2,349,440` (100%)** | **101.24 GB (599)** | 0.54c + 0.73c / 1.63c / 0.53c |
 
 ### Driver Network Ceiling vs. True System Limit
 
@@ -59,8 +60,9 @@ At `16W (1d)`, throughput flattened at `783.65 MB/s` even though per-flush `tota
 | **2W** | 2.4 /s | 395 / 624 ms | 794 / 1,093 ms | **143 / 367 / 462 ms** | 12.6% | 5,019 | 50 (`1.00%`) | 0 |
 | **4W** | 4.6 /s | 378 / 594 ms | 755 / 971 ms | **161 / 427 / 618 ms** | 14.8% | 8,765 | 161 (`1.84%`) | 0 |
 | **8W** | 8.8 /s | 404 / 603 ms | 751 / 926 ms | **276 / 716 / 3,630 ms** | 22.3% | 22,192 | 673 (`3.03%`) | 0 |
-| **16W (1d)** | 13.4 /s | 331 / 455 ms | 669 / 884 ms | **269 / 847 / 4,087 ms** | 26.4% | 38,390 | 1,217 (`3.17%`) | 0 |
-| **16W (2d)** | 15.2 /s | 363 / 475 ms | 778 / 999 ms | **305 / 1,503 / 10,461 ms** | **33.0%** | 48,705 | **2,043 (`4.19%`)** | **68 (`6.9%` rows)** |
+| **16W (1d, 64MB)** | 13.4 /s | 331 / 455 ms | 669 / 884 ms | **269 / 847 / 4,087 ms** | 26.4% | 38,390 | 1,217 (`3.17%`) | 0 |
+| **16W (2d, 64MB, 64MiB shm)** | 15.2 /s | 363 / 475 ms | 778 / 999 ms | **305 / 1,503 / 10,461 ms** | **33.0%** | 48,705 | **2,043 (`4.19%`)** | **68 (`6.9%` rows)** |
+| **16W (2d, 128MB, 1GiB shm)** | **9.0 /s** | 765 / 1,289 ms | 1,350 / 1,823 ms | **302 / 937 / 2,850 ms** | **14.8%** | 47,573 | **821 (`1.70%`)** | **0 (`0%` rows)** |
 
 ### Key Evidence
 
@@ -115,5 +117,5 @@ make test-perf PERF_SUITE=session
 
 ### Engineering Follow-Ups
 
-1. **Mount a `1 GiB` memory-backed `/dev/shm` on PostgreSQL** in `deploy/helm/thelake-cluster/templates/postgres.yaml` so concurrent DuckLake conflict-resolution queries cannot exhaust the default `64 MiB` container `/dev/shm`.
-2. **Batch or bypass DuckDB `CALL ducklake_add_data_files` (`softprobe/dev#437`):** replacing per-flush DuckDB catalog calls with direct batched PostgreSQL metadata registration (or larger coalesced files per commit) is required to push single-workspace ingestion cleanly past `~15 commits/s` (`~1 GB/s`) without optimistic snapshot retry storms.
+1. **Completed (`1 GiB` `/dev/shm` + `128 MiB` flush batches):** `deploy/helm/thelake-cluster/templates/postgres.yaml` now mounts a `1 GiB` memory-backed `emptyDir` at `/dev/shm` (`postgres.shmSize: 1Gi`), and `values-large.yaml` / `run_writer_scaling_sweep.sh` default to `writer.bufferSizeMb=128`. This eliminated all `16W` flush drops (`2,349,440 / 2,349,440` committed rows) and raised `16W` single-workspace throughput to `1,133.51 MB/s` (`91.3%` linear).
+2. **Next (`softprobe/dev#437`):** replace per-flush DuckDB `CALL ducklake_add_data_files` with direct single-transaction PostgreSQL catalog registration to remove GCS footer re-reads and DuckDB optimistic snapshot retries, pushing `register_ms` from `302 / 937 ms` down toward single-digit milliseconds.
