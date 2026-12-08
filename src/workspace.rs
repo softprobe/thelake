@@ -1239,36 +1239,7 @@ fn map_spec_load_error(err: PromotionSpecLoadError) -> anyhow::Error {
     }
 }
 
-fn parse_postgres_kv_config(pg: &mut tokio_postgres::Config, metadata_path: &str) -> Result<()> {
-    // Bare Postgres KV string only (`host=... port=...`). DuckLake attach adds
-    // the `postgres:` scheme in one place; do not sniff schemes here.
-    let conn_str = metadata_path.trim();
-    for part in conn_str.split_whitespace() {
-        let (k, v) = part
-            .split_once('=')
-            .ok_or_else(|| anyhow!("invalid postgres kv segment in metadata_path: {}", part))?;
-        let v = v.trim_matches('\'');
-        match k {
-            "host" => {
-                pg.host(v);
-            }
-            "port" => {
-                pg.port(v.parse().context("metadata_path port")?);
-            }
-            "dbname" | "database" => {
-                pg.dbname(v);
-            }
-            "user" | "username" => {
-                pg.user(v);
-            }
-            "password" => {
-                pg.password(v);
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
+pub(crate) use crate::storage::ducklake::{parse_postgres_kv_config, quote_pg_ident};
 
 /// Config → [`PhysicalScope`] ingress only. Does not open a registry pool.
 ///
@@ -1276,10 +1247,6 @@ fn parse_postgres_kv_config(pg: &mut tokio_postgres::Config, metadata_path: &str
 /// already exists; use this for bootstrap paths that only need identity.
 pub(crate) fn physical_scope_from_config(config: &Config) -> PhysicalScope {
     PhysicalScope::from_ducklake(&config.ducklake)
-}
-
-pub(crate) fn quote_pg_ident(input: &str) -> String {
-    format!("\"{}\"", input.replace('"', "\"\""))
 }
 
 #[cfg(test)]

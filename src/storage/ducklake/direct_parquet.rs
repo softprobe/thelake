@@ -14,6 +14,7 @@ use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload, WriteMultipart};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
+use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::WriterProperties;
 use parquet_variant_compute::json_to_variant;
 use std::sync::Arc;
@@ -36,6 +37,17 @@ pub(super) struct WarehouseStore {
 pub(super) struct EncodedParquet {
     pub bytes: Bytes,
     pub partition: Option<(i32, u32, u32)>,
+    pub metadata: ParquetMetaData,
+    pub footer_size: i64,
+}
+
+pub(super) struct UploadedParquet {
+    pub file_uri: String,
+    pub table_relative_path: String,
+    pub partition: Option<(i32, u32, u32)>,
+    pub file_size_bytes: i64,
+    pub footer_size: i64,
+    pub metadata: ParquetMetaData,
 }
 
 pub(super) fn encode_otlp_variant_parquet(
@@ -73,11 +85,21 @@ pub(super) fn encode_otlp_variant_parquet(
             group_uncompressed_bytes = 0;
         }
     }
-    writer.close()?;
+    let metadata = writer.close()?;
+    if buffer.len() < 8 {
+        return Err(anyhow!("encoded Parquet buffer shorter than 8-byte footer"));
+    }
+    let footer_len = u32::from_le_bytes(
+        buffer[buffer.len() - 8..buffer.len() - 4]
+            .try_into()
+            .map_err(|_| anyhow!("failed to read Parquet footer length"))?,
+    );
 
     Ok(EncodedParquet {
         bytes: Bytes::from(buffer),
         partition,
+        metadata,
+        footer_size: i64::from(footer_len),
     })
 }
 
@@ -160,16 +182,18 @@ pub(super) async fn upload_parquet_to_warehouse(
     scope: &PhysicalScope,
     table_name: &str,
     encoded: EncodedParquet,
-) -> Result<String> {
+) -> Result<UploadedParquet> {
     let file_name = format!("thelake-{}.parquet", Uuid::new_v4());
-    let rel_path = match encoded.partition {
-        Some((year, month, day)) => format!(
-            "{}/{table_name}/year={year:04}/month={month}/day={day}/{file_name}",
-            scope.pg_namespace()
-        ),
-        None => format!("{}/{table_name}/{file_name}", scope.pg_namespace()),
+    let table_relative_path = match encoded.partition {
+        Some((year, month, day)) => format!("year={year:04}/month={month}/day={day}/{file_name}"),
+        None => file_name,
     };
+    let rel_path = format!(
+        "{}/{table_name}/{table_relative_path}",
+        scope.pg_namespace()
+    );
 
+    let file_size_bytes = encoded.bytes.len() as i64;
     let full_key = if warehouse.key_prefix.is_empty() {
         rel_path.clone()
     } else {
@@ -192,7 +216,14 @@ pub(super) async fn upload_parquet_to_warehouse(
             .await?;
     }
 
-    Ok(format!("{}/{rel_path}", warehouse.data_path))
+    Ok(UploadedParquet {
+        file_uri: format!("{}/{rel_path}", warehouse.data_path),
+        table_relative_path,
+        partition: encoded.partition,
+        file_size_bytes,
+        footer_size: encoded.footer_size,
+        metadata: encoded.metadata,
+    })
 }
 
 pub(super) fn build_warehouse_store(config: &Config, data_path: &str) -> Result<WarehouseStore> {

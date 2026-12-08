@@ -1,5 +1,7 @@
 //! Writer-side SQL helpers (checked execute).
 
+pub mod direct_register;
+
 pub fn add_column_sql(table: &str, column: &str, duck_type: &str) -> String {
     format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {duck_type};")
 }

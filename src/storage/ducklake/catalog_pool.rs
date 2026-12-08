@@ -249,6 +249,7 @@ pub(crate) struct CatalogPool {
     maintenance: MaintenanceLane,
     session_summary: MaintenanceLane,
     warehouse_store: tokio::sync::OnceCell<super::direct_parquet::WarehouseStore>,
+    direct_registrar: tokio::sync::OnceCell<super::direct_register::DirectCatalogRegistrar>,
 }
 
 impl CatalogPool {
@@ -333,6 +334,7 @@ impl CatalogPool {
             maintenance,
             session_summary: MaintenanceLane::empty(),
             warehouse_store: tokio::sync::OnceCell::new(),
+            direct_registrar: tokio::sync::OnceCell::new(),
         }))
     }
 
@@ -398,6 +400,20 @@ impl CatalogPool {
         self.warehouse_store
             .get_or_try_init(|| async {
                 super::direct_parquet::build_warehouse_store(&self.config, data_path)
+            })
+            .await
+    }
+
+    pub(super) async fn direct_registrar(
+        &self,
+    ) -> Result<&super::direct_register::DirectCatalogRegistrar> {
+        self.direct_registrar
+            .get_or_try_init(|| async {
+                let pool_size = self.config.ducklake.writer_pool_size.max(4) * 2;
+                super::direct_register::DirectCatalogRegistrar::from_metadata_path(
+                    &self.config.ducklake.metadata_path,
+                    pool_size,
+                )
             })
             .await
     }
