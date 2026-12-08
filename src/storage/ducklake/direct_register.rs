@@ -8,9 +8,9 @@
 //! without mutating catalog state so the caller falls back to DuckDB.
 
 use super::direct_parquet::UploadedParquet;
+use super::util::{parse_postgres_kv_config, quote_pg_ident};
 use super::PhysicalScope;
 use crate::sql::writer::direct_register as sql;
-use crate::workspace::{parse_postgres_kv_config, quote_pg_ident};
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, Timelike};
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
