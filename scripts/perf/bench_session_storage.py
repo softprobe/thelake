@@ -126,6 +126,7 @@ class PayloadProfile:
 
 PROFILES: dict[str, PayloadProfile] = {
     "small_chat": PayloadProfile("small_chat", traces_per_session=2, spans_per_trace=5, request_body_bytes=1024, response_body_bytes=3072),
+    "agent_16k": PayloadProfile("agent_16k", traces_per_session=20, spans_per_trace=8, request_body_bytes=4096, response_body_bytes=12288),
     "tool_agent": PayloadProfile("tool_agent", traces_per_session=4, spans_per_trace=8, request_body_bytes=8192, response_body_bytes=24576),
 }
 

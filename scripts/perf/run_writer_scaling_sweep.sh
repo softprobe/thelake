@@ -10,8 +10,10 @@ DRIVERS="${DRIVERS:-1}"
 CONCURRENCY="${CONCURRENCY:-16}"
 DURATION="${DURATION:-60}"
 BUFFER_SIZE_MB="${BUFFER_SIZE_MB:-128}"
-IMAGE_REPO="${IMAGE_REPO:-softprobe/thelake}"
-IMAGE_TAG="${IMAGE_TAG:-staging-8954acde88aa3d0545cd7fe4e6ce8587686f432d}"
+PROFILE="${PROFILE:-agent_16k}"
+BATCH_SESSIONS="${BATCH_SESSIONS:-2}"
+IMAGE_REPO="${IMAGE_REPO:-ghcr.io/softprobe/thelake}"
+IMAGE_TAG="${IMAGE_TAG:-sha-1c42f9bf076648bba7a74ceedf1879cdffd28599}"
 GCS_BUCKET="${GCS_BUCKET:-softprobe-thelake}"
 OUT_DIR="${OUT_DIR:-${SCRIPT_DIR}/results}"
 mkdir -p "${OUT_DIR}"
@@ -64,6 +66,7 @@ helm upgrade --install "${RELEASE}" "${CHART_DIR}" \
   --set "gcs.hmacAccessKeyId=${GCS_HMAC_ACCESS_KEY_ID}" \
   --set "gcs.hmacSecret=${GCS_HMAC_SECRET}" \
   --set "ducklake.dataInliningRowLimit=0" \
+  --set "postgres.maxConnections=800" \
   --set "writer.replicas=${WRITERS}" \
   --set "writer.writerPoolSize=4" \
   --set "writer.maxConcurrentFlushes=2" \
@@ -78,8 +81,8 @@ helm upgrade --install "${RELEASE}" "${CHART_DIR}" \
   --wait=false
 
 echo "[wait] waiting for postgres and ${WRITERS} writers..."
-kubectl -n "${NS}" rollout status statefulset/thelake-postgres --timeout=360s
-kubectl -n "${NS}" rollout status deployment/thelake-writer --timeout=360s
+kubectl -n "${NS}" rollout status statefulset/thelake-postgres --timeout=600s
+kubectl -n "${NS}" rollout status deployment/thelake-writer --timeout=600s
 
 (
   set +e
@@ -148,7 +151,8 @@ spec:
                 --workspace-id "11111111-1111-4111-8111-111111111111" \
                 --duration-seconds "${DURATION}" \
                 --concurrency "${CONCURRENCY}" \
-                --batch-sessions 5 \
+                --profile "${PROFILE}" \
+                --batch-sessions "${BATCH_SESSIONS}" \
                 --pool-batches 64 \
                 --warmup-batches "${WARMUP_BATCHES}"
           resources:
@@ -169,7 +173,7 @@ spec:
 EOF
 
 echo "[bench] waiting for job/scale-driver..."
-kubectl -n "${NS}" wait --for=condition=complete job/scale-driver --timeout=300s
+kubectl -n "${NS}" wait --for=condition=complete job/scale-driver --timeout=420s
 kubectl -n "${NS}" logs -l job-name=scale-driver --prefix=true --tail=-1 > "${DRIVER_OUT}"
 kubectl -n "${NS}" logs -l app=thelake-writer --prefix=true --tail=-1 > "${WRITER_LOG}"
 
