@@ -35,6 +35,22 @@ Product goals: [`docs/architecture/goals.md`](docs/architecture/goals.md).
 Architecture: [`docs/architecture/overview.md`](docs/architecture/overview.md).
 Full index: [`docs/README.md`](docs/README.md).
 
+## Performance
+
+Sustained single-workspace full-payload ingestion and session reconstruction on GKE Autopilot + GCS (`16 KiB` full payload per span = `4 KiB` request + `12 KiB` response, `160` spans / `2.50 MiB` per session, `0` errors, `100.0%` committed rows in Zstd Parquet):
+
+![TheLake Cluster Performance](docs/benchmarks/assets/writer-linear-scaling.png)
+
+| Scale | Sustained Ingest (Raw JSON) | Spans / sec | Full Sessions / sec | Parquet Written (`60s`) | Full-Session Read (`160` spans, `2.5 MiB`) p50 | PG Catalog CPU |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **1 writer** | **95.0 MB/s** | 5,666 | 35.4 | 8.05 GB | 303.8 ms | 1.6% |
+| **4 writers** | **385.4 MB/s** | 22,984 | 143.7 | 30.02 GB | 259.9 ms | 2.9% |
+| **8 writers** | **745.6 MB/s** (`98.1%` linear) | 44,470 | 277.9 | 59.87 GB | **199.5 ms** | 2.7% |
+| **16 writers** | **1.40 GB/s** (`92.4%` linear) | 83,739 | 523.4 | 118.28 GB | **240.9 ms** | 4.9% |
+| **32 writers** | **2.18 GB/s** | **130,132** | **813.3** | **196.54 GB** | **422.2 ms** | 7.8% |
+
+Full methodology, `1W`-`32W` tables, S/M/L read scaling, and reproduction scripts: [`docs/benchmarks/cluster-writer-scaling.md`](docs/benchmarks/cluster-writer-scaling.md).
+
 ## Architecture
 
 DuckLake is the only durable telemetry backend. The catalog is PostgreSQL in

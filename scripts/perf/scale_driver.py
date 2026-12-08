@@ -43,7 +43,8 @@ def main() -> None:
     p.add_argument("--assertion-secret", default="dev-assertion")
     p.add_argument("--duration-seconds", type=int, default=60)
     p.add_argument("--concurrency", type=int, default=32)
-    p.add_argument("--batch-sessions", type=int, default=5)
+    p.add_argument("--batch-sessions", type=int, default=2)
+    p.add_argument("--profile", default="agent_16k", choices=sorted(PROFILES.keys()))
     p.add_argument("--pool-batches", type=int, default=64)
     p.add_argument("--warmup-batches", type=int, default=16)
     p.add_argument("--workspace-id", default="")
@@ -77,7 +78,7 @@ def main() -> None:
             tag="scale",
         )
 
-    profile = PROFILES["tool_agent"]
+    profile = PROFILES[args.profile]
     now_ns = int(time.time() * 1_000_000_000)
     users = [f"user-{i:02d}" for i in range(16)]
     workflows = ["booking", "refund", "search", "support"]
