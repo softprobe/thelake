@@ -1,7 +1,7 @@
 # TheLake Cluster Mode Benchmark Report: Single-Workspace Linear Writer Scaling, PostgreSQL Catalog Contention, and S/M/L Read Evaluation
 
 **Date:** 2026-12-08
-**Image:** `softprobe/thelake:staging-8954acde88aa3d0545cd7fe4e6ce8587686f432d` (direct Parquet ingest + async `CatalogPool` lanes + `session_id` pruning)
+**Images:** `softprobe/thelake:staging-8954acde88aa3d0545cd7fe4e6ce8587686f432d` (DuckDB `CALL ducklake_add_data_files` baseline and Phase 1) and `2da5750` (direct PostgreSQL DuckLake `1.1` catalog registration)
 **Infrastructure:** GKE Autopilot (`us-central1`) + Google Cloud Storage (`gs://softprobe-thelake/bench/...`) + in-cluster PostgreSQL 17
 **Tracking:** `softprobe/dev#418`, `softprobe/dev#421`, `softprobe/dev#437`
 
@@ -9,9 +9,9 @@
 
 ## Executive Summary
 
-1. **Single-workspace durable ingestion scales linearly to `16W` (`1.13 GB/s`) with `1 GiB` `/dev/shm` and `128 MiB` flush batches.** Against an oversized PostgreSQL pod (`8 vCPU / 32 GiB`, `1 GiB` memory-backed `/dev/shm`), sustained durable throughput scales from **`77.60 MB/s`** (`1W`) to **`152.71 MB/s`** (`2W`, `1.97x`, `98.4%` linear), **`296.60 MB/s`** (`4W`, `3.82x`, `95.6%` linear), **`578.29 MB/s`** (`8W`, `7.45x`, `93.2%` linear), and **`1,133.51 MB/s`** (`16W`, `2` driver pods, `bufferSizeMb=128`, **`14.61x`**, **`91.3%` linear**, **`101.24 GB`** Parquet written to GCS in `66.6s`) with **`0` HTTP errors**, **`0` dropped flushes**, and **`100.0%` committed rows (`2,349,440 / 2,349,440`)** verified in `ducklake_data_file`.
-2. **Baseline `16W` (`64 MiB` buffer, `64 MiB` `/dev/shm`) proved the `CALL ducklake_add_data_files` contention cliff.** At `15.2` commits/s into one workspace, `register_ms` p95 jumped `4.65x` (`323 ms -> 1,503 ms`, max `10,461 ms`, `33.0%` of flush wall time), PostgreSQL `xact_rollback` rose from `0.78%` (`1W`) to `4.19%` (`16W`, `2,043` rollbacks), and `68` background flushes (`6.9%` of rows) failed after HTTP `200` ack because conflict-resolution queries exhausted Kubernetes's default `64 MiB` `/dev/shm`.
-3. **Mounting `1 GiB` `/dev/shm` and raising `bufferSizeMb` to `128` eliminated all `16W` flush drops and cut registration contention.** Larger coalesced Parquet files (`173.1 MB` avg / `182.1 MB` median vs `~95 MB`) reduced commit frequency from `15.2/s` to `9.0/s`, dropping `register_ms` p95 by `37.7%` (`1,503 -> 937 ms`), `register_ms` max by `72.8%` (`10,461 -> 2,850 ms`), `register_ms` share of flush wall from `33.0%` to `14.8%`, PostgreSQL rollbacks by `59.8%` (`2,043 -> 821`, `1.70%`), and peak PostgreSQL CPU by `45.4%` (`966m -> 527m`).
+1. **Direct PostgreSQL catalog registration pushes single-workspace ingestion to `1.22 GB/s` (`98.6%` linear at `16W`).** Against an oversized PostgreSQL pod (`8 vCPU / 32 GiB`, `1 GiB` memory-backed `/dev/shm`), sustained durable throughput scales from **`77.60 MB/s`** (`1W`) to **`152.71 MB/s`** (`2W`, `1.97x`, `98.4%` linear), **`296.60 MB/s`** (`4W`, `3.82x`, `95.6%` linear), **`578.29 MB/s`** (`8W`, `7.45x`, `93.2%` linear), and **`1,224.49 MB/s`** (`1,274.87 MB/s` overlap, `39,357` spans/s, **`15.78x`**, **`98.6%` linear**, **`117.20 GB`** Parquet written to GCS in `71.9s`) at `16W` (`2` driver pods, `bufferSizeMb=128`, `701/701` `direct_pg` commits, `0` fallbacks, `0` dropped flushes, `0` pod restarts, **`2,738,624 / 2,738,624` = `100.0%` committed rows**).
+2. **Direct PostgreSQL registration removes the `CALL ducklake_add_data_files` contention cliff.** Comparing `16W (2d)` baseline (`64 MiB`, `64 MiB` `/dev/shm`, DuckDB) -> Phase 1 (`128 MiB`, `1 GiB` `/dev/shm`, DuckDB) -> Phase 2 (`128 MiB`, `1 GiB` `/dev/shm`, Direct PG): `register_ms` p50 drops from `305 -> 302 -> 78 ms` (`-74.4%`), p95 drops from `1,503 -> 937 -> 262 ms` (`-82.6%`), max drops from `10,461 -> 2,850 -> 470 ms` (`-95.5%`), registration share of flush wall drops from `33.0% -> 14.8% -> 4.40%`, PostgreSQL `xact_rollback` drops `120x` from `2,043` (`4.19%`) -> `821` (`1.70%`) -> **`17` (`0.042%`)**, and peak PostgreSQL CPU drops from `966m` (`12.1%`) -> `527m` (`6.6%`) -> **`389m` (`4.9%`)**.
+3. **Single-session read out of `117.20 GB` (`701` Parquet files, `2.74M` spans in GCS) completes in `242-244 ms` warm (`p50`).** Immediately after the `16W (2d)` direct-PG run, both driver pods read their unique `32`-span (`1,049,280`-byte full payload) probe sessions from `thelake-reader` (`2 vCPU / 4 GiB`, peak `225m` CPU / `328 MiB` RAM) with `0` errors: cold read took `731.4 ms` and `1,477.2 ms`, and `10` warm reads per probe took **`242.1 ms` and `244.2 ms` p50** (`249.0 ms` and `255.0 ms` p95).
 4. **S/M/L full-payload session reads scale `6.45x` from Small to Large (`0` errors, `0` completeness failures, `sql_gate: true`).** Warm session reconstruction scales from `5.09 MB/s` (`Small`, `1R`) to `15.82 MB/s` (`Medium`, `2R`) and `32.87 MB/s` (`Large`, `4R`), with promoted columns `1.10x-2.16x` faster than `VARIANT` on point lookups and `2.92x-6.12x` faster on `GROUP BY` aggregations.
 
 ---
@@ -42,7 +42,8 @@ To isolate pure single-workspace horizontal write scaling without burst-timer or
 | **8W** | 1 / c=128 | 62.84s | **578.29 MB/s** | 17,853 | 7.45x (93.2%) | `1,126,880 / 1,126,880` (100%) | 50.35 GB (554) | 0.55c / 1.67c / 0.38c |
 | **16W (1d, 64MB)** | 1 / c=256 | 61.53s | 783.65 MB/s | 24,192 | 10.10x (63.1%) | `1,498,880 / 1,498,880` (100%) | 66.03 GB (824) | 0.74c (NIC cap `6.14 Gbps`) / 1.71c / 0.52c |
 | **16W (2d, 64MB, 64MiB shm)** | 2 / c=256 | 66.73s | 991.30 MB/s (`1,010.8` overlap) | 31,203 | 12.78x (79.9%) | `1,921,120 / 2,062,560` (93.1%) | 88.33 GB (948) | 0.50c + 0.45c / 1.42c / 0.97c |
-| **16W (2d, 128MB, 1GiB shm)** | 2 / c=256 | 66.56s | **1,133.51 MB/s** (`1,139.7` overlap) | **35,002** | **14.61x (91.3%)** | **`2,349,440 / 2,349,440` (100%)** | **101.24 GB (599)** | 0.54c + 0.73c / 1.63c / 0.53c |
+| **16W (2d, 128MB, 1GiB shm, DuckDB)** | 2 / c=256 | 66.56s | 1,133.51 MB/s (`1,139.7` overlap) | 35,002 | 14.61x (91.3%) | `2,349,440 / 2,349,440` (100%) | 101.24 GB (599) | 0.54c + 0.73c / 1.63c / 0.53c |
+| **16W (2d, 128MB, 1GiB shm, Direct PG)** | 2 / c=256 | 71.90s | **1,224.49 MB/s** (`1,274.9` overlap) | **39,357** | **15.78x (98.6%)** | **`2,738,624 / 2,738,624` (100%)** | **117.20 GB (701)** | 0.58c + 0.60c / 2.12c / 0.39c |
 
 ### Driver Network Ceiling vs. True System Limit
 
@@ -62,7 +63,17 @@ At `16W (1d)`, throughput flattened at `783.65 MB/s` even though per-flush `tota
 | **8W** | 8.8 /s | 404 / 603 ms | 751 / 926 ms | **276 / 716 / 3,630 ms** | 22.3% | 22,192 | 673 (`3.03%`) | 0 |
 | **16W (1d, 64MB)** | 13.4 /s | 331 / 455 ms | 669 / 884 ms | **269 / 847 / 4,087 ms** | 26.4% | 38,390 | 1,217 (`3.17%`) | 0 |
 | **16W (2d, 64MB, 64MiB shm)** | 15.2 /s | 363 / 475 ms | 778 / 999 ms | **305 / 1,503 / 10,461 ms** | **33.0%** | 48,705 | **2,043 (`4.19%`)** | **68 (`6.9%` rows)** |
-| **16W (2d, 128MB, 1GiB shm)** | **9.0 /s** | 765 / 1,289 ms | 1,350 / 1,823 ms | **302 / 937 / 2,850 ms** | **14.8%** | 47,573 | **821 (`1.70%`)** | **0 (`0%` rows)** |
+| **16W (2d, 128MB, 1GiB shm, DuckDB)** | 9.0 /s | 765 / 1,289 ms | 1,350 / 1,823 ms | 302 / 937 / 2,850 ms | 14.8% | 47,573 | 821 (`1.70%`) | 0 (`0%` rows) |
+| **16W (2d, 128MB, 1GiB shm, Direct PG)** | **9.8 /s** | 730 / 1,190 ms | 1,435 / 1,956 ms | **78 / 262 / 470 ms** | **4.40%** | 40,627 | **17 (`0.042%`)** | **0 (`0%` rows)** |
+
+### Post-Ingest Single-Session Read Latency (Against `117.20 GB` / `701` Parquet Files)
+
+Immediately after the `16W (2d)` direct-PG run drained, each driver pod read its unique `32`-span (`1,049,280`-byte full payload) probe session via `GET /v1/sessions/{session_id}?from=...&to=...` against `thelake-reader` (`1` replica, `2 vCPU / 4 GiB`, peak `225m` CPU / `328 MiB` RAM):
+
+| Probe Session | Spans / Payload Returned | Errors | Cold Read | Warm p50 (10 reads) | Warm p95 (10 reads) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Driver 1 (`bench-tool_agent-999999-7eeb4b69`) | `32 / 32` (`1,049,280 B`) | `0` | `1,477.2 ms` | **`242.1 ms`** | `255.0 ms` |
+| Driver 2 (`bench-tool_agent-999999-631670db`) | `32 / 32` (`1,049,280 B`) | `0` | `731.4 ms` | **`244.2 ms`** | `249.0 ms` |
 
 ### Key Evidence
 
@@ -117,5 +128,5 @@ make test-perf PERF_SUITE=session
 
 ### Engineering Follow-Ups
 
-1. **Completed (`1 GiB` `/dev/shm` + `128 MiB` flush batches):** `deploy/helm/thelake-cluster/templates/postgres.yaml` now mounts a `1 GiB` memory-backed `emptyDir` at `/dev/shm` (`postgres.shmSize: 1Gi`), and `values-large.yaml` / `run_writer_scaling_sweep.sh` default to `writer.bufferSizeMb=128`. This eliminated all `16W` flush drops (`2,349,440 / 2,349,440` committed rows) and raised `16W` single-workspace throughput to `1,133.51 MB/s` (`91.3%` linear).
-2. **Next (`softprobe/dev#437`):** replace per-flush DuckDB `CALL ducklake_add_data_files` with direct single-transaction PostgreSQL catalog registration to remove GCS footer re-reads and DuckDB optimistic snapshot retries, pushing `register_ms` from `302 / 937 ms` down toward single-digit milliseconds.
+1. **Completed (`1 GiB` `/dev/shm` + `128 MiB` flush batches, PR #206):** `deploy/helm/thelake-cluster/templates/postgres.yaml` mounts a `1 GiB` memory-backed `emptyDir` at `/dev/shm` (`postgres.shmSize: 1Gi`), and `values-large.yaml` / `run_writer_scaling_sweep.sh` default to `writer.bufferSizeMb=128`. This eliminated all `16W` flush drops (`2,349,440 / 2,349,440` committed rows) and raised `16W` throughput to `1,133.51 MB/s` (`91.3%` linear).
+2. **Completed (Direct PostgreSQL DuckLake `1.1` catalog registration, `softprobe/dev#437`, PR #207):** `DirectCatalogRegistrar` registers uploaded Parquet files in one advisory-locked PostgreSQL transaction per flush without GCS footer re-reads or DuckDB optimistic snapshot retries, raising `16W` single-workspace throughput to `1,224.49 MB/s` (`15.78x`, `98.6%` linear, `117.20 GB` Parquet in `71.9s`), cutting `register_ms` p95 by `82.6%` (`1,503 -> 262 ms`, max `10,461 -> 470 ms`), cutting PostgreSQL rollbacks `120x` (`4.19% -> 0.042%`), and keeping warm single-session reads at `242-244 ms` p50 against `117.20 GB` of Parquet in GCS.

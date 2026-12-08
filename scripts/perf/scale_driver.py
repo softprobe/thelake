@@ -124,7 +124,7 @@ def main() -> None:
 
     # Build one unique 32-span probe session so post-ingest read measures a true
     # single-session lookup (~1 MB payload) pruned out of the full workspace dataset.
-    probe_session = build_payload_session(
+    probe_body, probe_manifest = build_payload_session(
         profile=profile,
         session_idx=999_999,
         user_id="probe-user",
@@ -132,8 +132,7 @@ def main() -> None:
         now_ns=now_ns,
         entropy="realistic",
     )
-    probe_session_id = probe_session.session_id
-    probe_body = batch_payload_sessions([probe_session], 1)[0][0]
+    probe_session_id = probe_manifest.session_id
     probe_payload, _ = encode_otlp_payload(probe_body, "protobuf")
 
     with ThreadPoolExecutor(max_workers=min(args.concurrency, args.warmup_batches)) as ex:
@@ -248,7 +247,7 @@ def main() -> None:
                         req = sp.get("httpRequestBody") or sp.get("http_request_body") or attrs.get("http.request.body") or ""
                         resp = sp.get("httpResponseBody") or sp.get("http_response_body") or attrs.get("http.response.body") or ""
                         b_len += len(req) + len(resp)
-                    if len(spans) == probe_session.expected_spans and b_len > 0:
+                    if len(spans) == probe_manifest.expected_spans and b_len > 0:
                         read_spans = len(spans)
                         read_payload_bytes = b_len
                         if sample_idx == 0:
@@ -264,7 +263,7 @@ def main() -> None:
 
         single_session_read = {
             "session_id": probe_session_id,
-            "expected_spans": probe_session.expected_spans,
+            "expected_spans": probe_manifest.expected_spans,
             "observed_spans": read_spans,
             "payload_bytes": read_payload_bytes,
             "errors": read_errors,
