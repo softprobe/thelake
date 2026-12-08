@@ -61,7 +61,7 @@ thelake ingests arbitrary span attributes into DuckLake `VARIANT` / `MAP` column
 | **Medium** | 4W / 2R (4 vCPU) | 15.82 MB/s (`3.11x`) | 290.6 ms vs. 318.8 ms (**1.10x faster**) | 90.8 ms vs. 268.2 ms (**2.95x faster**) |
 | **Large** | 8W / 4R (4 vCPU) | **32.87 MB/s** (`6.45x`) | 1,824.6 ms vs. 3,935.8 ms (**2.16x faster**) | **97.7 ms vs. 597.6 ms (6.12x faster)** |
 
-Full methodology, `1W`-`32W` tables, S/M/L read scaling, promoted-column microbenchmarks, and reproduction scripts: [`docs/benchmarks/cluster-writer-scaling.md`](docs/benchmarks/cluster-writer-scaling.md).
+Full methodology, `1W`-`32W` tables, S/M/L read scaling, promoted-column microbenchmarks, and reproduction scripts: [`docs/benchmarks/report.md`](docs/benchmarks/report.md).
 
 ## Architecture
 

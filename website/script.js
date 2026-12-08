@@ -3,7 +3,7 @@
   if (reduce) return;
 
   const targets = document.querySelectorAll(
-    ".band h2, .section-lede, .split, .compare, .steps, .flow-strip, .tech-row, .code, .cta"
+    ".band h2, .section-lede, .split, .compare, .steps, .flow-strip, .tech-row, .code, .cta, .bench-figure, .table-wrapper"
   );
   targets.forEach((el) => el.classList.add("reveal"));
 
@@ -16,7 +16,7 @@
         }
       }
     },
-    { rootMargin: "0px 0px -8% 0px", threshold: 0.12 }
+    { rootMargin: "0px 0px -8% 0px", threshold: 0.08 }
   );
 
   targets.forEach((el) => io.observe(el));
