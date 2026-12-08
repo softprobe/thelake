@@ -9,6 +9,8 @@ WRITERS="${WRITERS:-1}"
 DRIVERS="${DRIVERS:-1}"
 CONCURRENCY="${CONCURRENCY:-16}"
 DURATION="${DURATION:-60}"
+BUFFER_SIZE_MB="${BUFFER_SIZE_MB:-128}"
+IMAGE_REPO="${IMAGE_REPO:-softprobe/thelake}"
 IMAGE_TAG="${IMAGE_TAG:-staging-8954acde88aa3d0545cd7fe4e6ce8587686f432d}"
 GCS_BUCKET="${GCS_BUCKET:-softprobe-thelake}"
 OUT_DIR="${OUT_DIR:-${SCRIPT_DIR}/results}"
@@ -48,13 +50,14 @@ if [[ -z "${GCS_HMAC_ACCESS_KEY_ID:-}" || -z "${GCS_HMAC_SECRET:-}" ]]; then
   GCS_HMAC_SECRET="$(kubectl -n staging get secret softprobe-gcs-hmac -o jsonpath='{.data.GCS_HMAC_SECRET}' | base64 -d)"
 fi
 
-echo "[deploy] ns=${NS} writers=${WRITERS} drivers=${DRIVERS} concurrency=${CONCURRENCY} duration=${DURATION}s pg=8vCPU/32Gi"
+echo "[deploy] ns=${NS} writers=${WRITERS} drivers=${DRIVERS} concurrency=${CONCURRENCY} duration=${DURATION}s buffer_mb=${BUFFER_SIZE_MB} pg=8vCPU/32Gi/1Gi-shm"
 kubectl create namespace "${NS}"
 kubectl label namespace "${NS}" app.kubernetes.io/part-of=thelake-bench run-id="${RUN_ID}" --overwrite
 
 helm upgrade --install "${RELEASE}" "${CHART_DIR}" \
   -n "${NS}" \
   -f "${CHART_DIR}/values-large.yaml" \
+  --set "image.repository=${IMAGE_REPO}" \
   --set "image.tag=${IMAGE_TAG}" \
   --set "gcs.bucket=${GCS_BUCKET}" \
   --set "gcs.prefix=${GCS_PREFIX}" \
@@ -65,7 +68,7 @@ helm upgrade --install "${RELEASE}" "${CHART_DIR}" \
   --set "writer.writerPoolSize=4" \
   --set "writer.maxConcurrentFlushes=2" \
   --set "writer.flushIntervalSeconds=1" \
-  --set "writer.bufferSizeMb=64" \
+  --set "writer.bufferSizeMb=${BUFFER_SIZE_MB}" \
   --set "writer.maintenanceEnabled=false" \
   --set "reader.replicas=1" \
   --set "reader.resources.requests.cpu=2" \

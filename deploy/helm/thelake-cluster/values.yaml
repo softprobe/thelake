@@ -54,6 +54,7 @@ reader:
 postgres:
   image: postgres:17
   storageSize: 20Gi
+  shmSize: 1Gi
   maxConnections: 200
   sharedBuffers: 1GB
   resources:
