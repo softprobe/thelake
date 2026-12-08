@@ -191,7 +191,7 @@ _REALISTIC_WORDS = (
     "diagnose", "diff", "discount", "dispatch", "document", "domain", "draft", "duration",
     "economy", "edition", "egress", "eligible", "email", "encode", "endpoint", "engine",
     "entity", "entry", "error", "escalate", "estimate", "evaluate", "event", "evidence",
-    "exchange", "execute", "expand", "expense", "explain", "export", "extract", "failure",
+    "exchange", "execute", "expand", "expense", "clarify", "export", "extract", "failure",
     "fallback", "fare", "feature", "feedback", "field", "filter", "finance", "flight",
     "flush", "forecast", "format", "forward", "gateway", "generate", "global", "graph",
     "guardrail", "handler", "header", "health", "history", "hotel", "identity", "impact",
