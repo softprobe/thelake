@@ -17,8 +17,10 @@ use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::statistics::Statistics;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio_postgres::error::SqlState;
+use tokio_postgres::types::ToSql;
 use tokio_postgres::NoTls;
 
 const SUPPORTED_DUCKLAKE_VERSION: &str = "1.1";
@@ -34,9 +36,21 @@ pub(super) enum DirectRegisterOutcome {
     Fallback(&'static str),
 }
 
+#[derive(Debug, Clone)]
+struct CachedTableMeta {
+    schema_version: i64,
+    table_id: i64,
+    active_columns: Vec<ActiveColumn>,
+    partition_spec: Option<PartitionSpec>,
+    mappings: BTreeMap<i64, Vec<NameMappingEntry>>,
+}
+
+type SchemaCache = Arc<RwLock<HashMap<(String, String), Arc<CachedTableMeta>>>>;
+
 #[derive(Clone)]
 pub(super) struct DirectCatalogRegistrar {
     pool: Pool,
+    schema_cache: SchemaCache,
 }
 
 #[derive(Debug, Clone)]
@@ -101,7 +115,34 @@ impl DirectCatalogRegistrar {
             .max_size(max_pool_size.max(2))
             .build()
             .context("failed to build direct catalog Postgres pool")?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            schema_cache: Arc::new(RwLock::new(HashMap::new())),
+        })
+    }
+
+    fn get_cached_meta(&self, schema_name: &str, table_name: &str) -> Option<Arc<CachedTableMeta>> {
+        let guard = self.schema_cache.read().ok()?;
+        guard
+            .get(&(schema_name.to_string(), table_name.to_string()))
+            .cloned()
+    }
+
+    fn put_cached_meta(&self, schema_name: &str, table_name: &str, meta: CachedTableMeta) {
+        if let Ok(mut guard) = self.schema_cache.write() {
+            let key = (schema_name.to_string(), table_name.to_string());
+            let should_update = match guard.get(&key) {
+                Some(existing) => {
+                    meta.schema_version > existing.schema_version
+                        || (meta.schema_version == existing.schema_version
+                            && meta.mappings.len() >= existing.mappings.len())
+                }
+                None => true,
+            };
+            if should_update {
+                guard.insert(key, Arc::new(meta));
+            }
+        }
     }
 
     pub(super) async fn register_files(
@@ -146,32 +187,68 @@ impl DirectCatalogRegistrar {
     ) -> Result<DirectRegisterOutcome> {
         let schema_name = scope.pg_namespace();
         let quoted_schema = quote_pg_ident(schema_name);
+        let cached = self.get_cached_meta(schema_name, table_name);
 
         let mut client = self
             .pool
             .get()
             .await
             .context("direct catalog Postgres checkout failed")?;
+
+        let lock_sql = sql::acquire_snapshot_lock_sql();
+        let snap_sql = sql::load_latest_snapshot_sql(&quoted_schema);
+        let meta_sql = sql::load_metadata_sql(&quoted_schema);
+        let ts_sql = sql::load_table_stats_sql(&quoted_schema);
+        let tcs_sql = sql::load_table_column_stats_sql(&quoted_schema);
+        let commit_sql = sql::commit_direct_register_sql(&quoted_schema);
+
+        // Prepare hot-path statements before acquiring the advisory lock so
+        // first-use Parse/Describe never extends lock hold time.
+        let (stmt_lock, stmt_snap, stmt_meta, stmt_ts, stmt_tcs, stmt_commit) = tokio::try_join!(
+            client.prepare_cached(lock_sql),
+            client.prepare_cached(&snap_sql),
+            client.prepare_cached(&meta_sql),
+            client.prepare_cached(&ts_sql),
+            client.prepare_cached(&tcs_sql),
+            client.prepare_cached(&commit_sql),
+        )
+        .context("direct catalog prepare_cached failed")?;
+
         let tx = client
             .transaction()
             .await
             .context("direct catalog BEGIN failed")?;
 
-        tx.execute(
-            sql::acquire_snapshot_lock_sql(),
-            &[&schema_name, &SNAPSHOT_LOCK_DOMAIN],
-        )
-        .await
-        .context("direct catalog advisory lock failed")?;
+        // RTT 1: Acquire the workspace advisory lock, then immediately read
+        // latest snapshot, metadata, and (when table_id is cached) table stats
+        // in one pipelined batch. PostgreSQL extended query protocol executes
+        // each Execute strictly in FIFO order with a fresh READ COMMITTED
+        // snapshot after pg_advisory_xact_lock returns.
+        let lock_params: [&(dyn ToSql + Sync); 2] = [&schema_name, &SNAPSHOT_LOCK_DOMAIN];
+        let empty_params: [&(dyn ToSql + Sync); 0] = [];
+        let (snap_row_opt, meta_rows, mut prefetched_stats) = if let Some(ref c) = cached {
+            let tid = c.table_id;
+            let tid_params: [&(dyn ToSql + Sync); 1] = [&tid];
+            let (_lock_n, snap_row, meta_rows, ts_row, tcs_rows) = tokio::try_join!(
+                tx.execute(&stmt_lock, &lock_params),
+                tx.query_opt(&stmt_snap, &empty_params),
+                tx.query(&stmt_meta, &empty_params),
+                tx.query_opt(&stmt_ts, &tid_params),
+                tx.query(&stmt_tcs, &tid_params),
+            )
+            .context("direct catalog pipelined state load failed")?;
+            (snap_row, meta_rows, Some((tid, ts_row, tcs_rows)))
+        } else {
+            let (_lock_n, snap_row, meta_rows) = tokio::try_join!(
+                tx.execute(&stmt_lock, &lock_params),
+                tx.query_opt(&stmt_snap, &empty_params),
+                tx.query(&stmt_meta, &empty_params),
+            )
+            .context("direct catalog pipelined lock and snapshot load failed")?;
+            (snap_row, meta_rows, None)
+        };
 
-        // Read the latest snapshot first so any concurrent DuckDB DDL or
-        // maintenance commit that does not acquire our advisory lock is
-        // guaranteed to collide on ducklake_snapshot_pkey and roll back.
-        let Some(snap_row) = tx
-            .query_opt(&sql::load_latest_snapshot_sql(&quoted_schema), &[])
-            .await
-            .context("direct catalog latest snapshot query failed")?
-        else {
+        let Some(snap_row) = snap_row_opt else {
             return Ok(DirectRegisterOutcome::Fallback("missing_snapshot"));
         };
         let prev_snapshot_id: i64 = snap_row.get(0);
@@ -179,11 +256,7 @@ impl DirectCatalogRegistrar {
         let next_catalog_id: i64 = snap_row.get(2);
         let prev_next_file_id: i64 = snap_row.get(3);
 
-        // 1. Validate catalog version and encryption flag at boundary.
-        let meta_rows = tx
-            .query(&sql::load_metadata_sql(&quoted_schema), &[])
-            .await
-            .context("direct catalog metadata query failed")?;
+        // 1. Validate catalog version and encryption flag on every commit.
         let mut version: Option<String> = None;
         let mut encrypted: Option<String> = None;
         for row in meta_rows {
@@ -206,73 +279,97 @@ impl DirectCatalogRegistrar {
             ));
         }
 
-        // 2. Resolve active schema & table identity and verify relative layout.
-        let Some(identity_row) = tx
-            .query_opt(
-                &sql::load_table_identity_sql(&quoted_schema),
-                &[&schema_name, &table_name],
-            )
-            .await
-            .context("direct catalog table identity query failed")?
-        else {
-            return Ok(DirectRegisterOutcome::Fallback("table_not_found"));
-        };
-        let schema_path: String = identity_row.get(1);
-        let schema_rel: bool = identity_row.get(2);
-        let table_id: i64 = identity_row.get(3);
-        let table_path: String = identity_row.get(4);
-        let table_rel: bool = identity_row.get(5);
-        if !schema_rel
-            || !table_rel
-            || schema_path != format!("{schema_name}/")
-            || table_path != format!("{table_name}/")
-        {
-            return Ok(DirectRegisterOutcome::Fallback("non_standard_table_path"));
-        }
-
-        // 3. Load active top-level columns.
-        let col_rows = tx
-            .query(&sql::load_active_columns_sql(&quoted_schema), &[&table_id])
-            .await
-            .context("direct catalog active columns query failed")?;
-        let mut active_columns = Vec::with_capacity(col_rows.len());
-        for row in col_rows {
-            let parent_column: Option<i64> = row.get(4);
-            if parent_column.is_some() {
-                return Ok(DirectRegisterOutcome::Fallback("nested_column_unsupported"));
-            }
-            active_columns.push(ActiveColumn {
-                column_id: row.get(0),
-                column_name: row.get(2),
-                column_type: row.get(3),
-            });
-        }
-        if active_columns.is_empty() {
-            return Ok(DirectRegisterOutcome::Fallback("empty_table_columns"));
-        }
-
-        // 4. Load active partition spec.
-        let part_rows = tx
-            .query(
-                &sql::load_active_partition_sql(&quoted_schema),
-                &[&table_id],
-            )
-            .await
-            .context("direct catalog partition query failed")?;
-        let partition_spec = if part_rows.is_empty() {
-            None
-        } else {
-            let partition_id: i64 = part_rows[0].get(0);
-            let mut keys = Vec::new();
-            for row in part_rows {
-                let key_idx: Option<i64> = row.get(1);
-                let col_id: Option<i64> = row.get(2);
-                let transform: Option<String> = row.get(3);
-                if let (Some(idx), Some(cid), Some(tf)) = (key_idx, col_id, transform) {
-                    keys.push((idx, cid, tf));
+        // 2. Resolve table identity, active columns, partition spec, and mappings.
+        // Cache hits are valid only when live ducklake_snapshot.schema_version matches.
+        let mut cache_dirty = false;
+        let (table_id, active_columns, partition_spec, mut existing_mappings) = match cached {
+            Some(ref c) if c.schema_version == schema_version => (
+                c.table_id,
+                c.active_columns.clone(),
+                c.partition_spec.clone(),
+                c.mappings.clone(),
+            ),
+            _ => {
+                cache_dirty = true;
+                let Some(identity_row) = tx
+                    .query_opt(
+                        &sql::load_table_identity_sql(&quoted_schema),
+                        &[&schema_name, &table_name],
+                    )
+                    .await
+                    .context("direct catalog table identity query failed")?
+                else {
+                    return Ok(DirectRegisterOutcome::Fallback("table_not_found"));
+                };
+                let schema_path: String = identity_row.get(1);
+                let schema_rel: bool = identity_row.get(2);
+                let tid: i64 = identity_row.get(3);
+                let table_path: String = identity_row.get(4);
+                let table_rel: bool = identity_row.get(5);
+                if !schema_rel
+                    || !table_rel
+                    || schema_path != format!("{schema_name}/")
+                    || table_path != format!("{table_name}/")
+                {
+                    return Ok(DirectRegisterOutcome::Fallback("non_standard_table_path"));
                 }
+
+                let col_sql = sql::load_active_columns_sql(&quoted_schema);
+                let part_sql = sql::load_active_partition_sql(&quoted_schema);
+                let map_sql = sql::load_column_mappings_sql(&quoted_schema);
+                let reload_tid_params: [&(dyn ToSql + Sync); 1] = [&tid];
+                let (col_rows, part_rows, map_rows) = tokio::try_join!(
+                    tx.query(&col_sql, &reload_tid_params),
+                    tx.query(&part_sql, &reload_tid_params),
+                    tx.query(&map_sql, &reload_tid_params),
+                )
+                .context("direct catalog schema metadata reload failed")?;
+
+                let mut cols = Vec::with_capacity(col_rows.len());
+                for row in col_rows {
+                    let parent_column: Option<i64> = row.get(4);
+                    if parent_column.is_some() {
+                        return Ok(DirectRegisterOutcome::Fallback("nested_column_unsupported"));
+                    }
+                    cols.push(ActiveColumn {
+                        column_id: row.get(0),
+                        column_name: row.get(2),
+                        column_type: row.get(3),
+                    });
+                }
+                if cols.is_empty() {
+                    return Ok(DirectRegisterOutcome::Fallback("empty_table_columns"));
+                }
+
+                let pspec = if part_rows.is_empty() {
+                    None
+                } else {
+                    let partition_id: i64 = part_rows[0].get(0);
+                    let mut keys = Vec::new();
+                    for row in part_rows {
+                        let key_idx: Option<i64> = row.get(1);
+                        let col_id: Option<i64> = row.get(2);
+                        let transform: Option<String> = row.get(3);
+                        if let (Some(idx), Some(cid), Some(tf)) = (key_idx, col_id, transform) {
+                            keys.push((idx, cid, tf));
+                        }
+                    }
+                    Some(PartitionSpec { partition_id, keys })
+                };
+
+                let mut maps: BTreeMap<i64, Vec<NameMappingEntry>> = BTreeMap::new();
+                for row in map_rows {
+                    let mapping_id: i64 = row.get(0);
+                    maps.entry(mapping_id).or_default().push(NameMappingEntry {
+                        column_id: row.get(1),
+                        source_name: row.get(2),
+                        target_field_id: row.get(3),
+                        parent_column: row.get(4),
+                        is_partition: row.get(5),
+                    });
+                }
+                (tid, cols, pspec, maps)
             }
-            Some(PartitionSpec { partition_id, keys })
         };
 
         let timestamp_col_id = active_columns
@@ -280,7 +377,7 @@ impl DirectCatalogRegistrar {
             .find(|c| c.column_name == "timestamp")
             .map(|c| c.column_id);
 
-        // Validate every file's partition values and stats before writing anything.
+        // Validate every file's partition values, mappings, and stats before any DML.
         let mut per_file_partitions: Vec<Vec<(i64, String)>> = Vec::with_capacity(files.len());
         let mut per_file_stats: Vec<Vec<FileColumnStatsRow>> = Vec::with_capacity(files.len());
         let mut per_file_mappings: Vec<Vec<NameMappingEntry>> = Vec::with_capacity(files.len());
@@ -313,27 +410,38 @@ impl DirectCatalogRegistrar {
             per_file_stats.push(stats);
         }
 
-        // 6. Resolve or create mapping_id for each file's column set.
-        // DuckLake allocates both mapping_id and data_file_id from ducklake_snapshot.next_file_id.
-        let existing_mapping_rows = tx
-            .query(&sql::load_column_mappings_sql(&quoted_schema), &[&table_id])
-            .await
-            .context("direct catalog column mappings query failed")?;
-        let mut existing_mappings: BTreeMap<i64, Vec<NameMappingEntry>> = BTreeMap::new();
-        for row in existing_mapping_rows {
-            let mapping_id: i64 = row.get(0);
-            existing_mappings
-                .entry(mapping_id)
-                .or_default()
-                .push(NameMappingEntry {
-                    column_id: row.get(1),
-                    source_name: row.get(2),
-                    target_field_id: row.get(3),
-                    parent_column: row.get(4),
-                    is_partition: row.get(5),
-                });
+        // If a cached table hit encounters an unseen column mapping, reload live
+        // mappings from Postgres once before allocating a new mapping_id so two
+        // pods never duplicate the same mapping.
+        if !cache_dirty
+            && per_file_mappings.iter().any(|entries| {
+                !existing_mappings
+                    .values()
+                    .any(|existing| existing.as_slice() == entries.as_slice())
+            })
+        {
+            let map_rows = tx
+                .query(&sql::load_column_mappings_sql(&quoted_schema), &[&table_id])
+                .await
+                .context("direct catalog column mappings reload failed")?;
+            existing_mappings.clear();
+            for row in map_rows {
+                let mapping_id: i64 = row.get(0);
+                existing_mappings
+                    .entry(mapping_id)
+                    .or_default()
+                    .push(NameMappingEntry {
+                        column_id: row.get(1),
+                        source_name: row.get(2),
+                        target_field_id: row.get(3),
+                        parent_column: row.get(4),
+                        is_partition: row.get(5),
+                    });
+            }
+            cache_dirty = true;
         }
 
+        // DuckLake allocates both mapping_id and data_file_id from ducklake_snapshot.next_file_id.
         let mut next_file_id = prev_next_file_id;
         let mut file_mapping_ids: Vec<i64> = Vec::with_capacity(files.len());
         for entries in &per_file_mappings {
@@ -365,32 +473,32 @@ impl DirectCatalogRegistrar {
             .await
             .context("direct catalog insert_name_mappings failed")?;
             existing_mappings.insert(mapping_id, entries.clone());
+            cache_dirty = true;
             file_mapping_ids.push(mapping_id);
         }
 
-        // 7. Load existing table_stats & table_column_stats.
-        let existing_table_stats = tx
-            .query_opt(&sql::load_table_stats_sql(&quoted_schema), &[&table_id])
-            .await
-            .context("direct catalog load_table_stats failed")?;
-        let (has_table_stats, mut total_records, mut next_row_id, mut total_bytes) =
-            match existing_table_stats {
-                Some(row) => (
-                    true,
-                    row.get::<_, i64>(0),
-                    row.get::<_, i64>(1),
-                    row.get::<_, i64>(2),
-                ),
-                None => (false, 0i64, 0i64, 0i64),
-            };
-
-        let existing_tcs_rows = tx
-            .query(
-                &sql::load_table_column_stats_sql(&quoted_schema),
-                &[&table_id],
+        // Reuse prefetched table stats if table_id matched; otherwise load them now.
+        let table_id_params: [&(dyn ToSql + Sync); 1] = [&table_id];
+        let (existing_table_stats, existing_tcs_rows) = match prefetched_stats.take() {
+            Some((prefetched_tid, ts_row, tcs_rows)) if prefetched_tid == table_id => {
+                (ts_row, tcs_rows)
+            }
+            _ => tokio::try_join!(
+                tx.query_opt(&stmt_ts, &table_id_params),
+                tx.query(&stmt_tcs, &table_id_params),
             )
-            .await
-            .context("direct catalog load_table_column_stats failed")?;
+            .context("direct catalog table stats load failed")?,
+        };
+
+        let (mut total_records, mut next_row_id, mut total_bytes) = match existing_table_stats {
+            Some(row) => (
+                row.get::<_, i64>(0),
+                row.get::<_, i64>(1),
+                row.get::<_, i64>(2),
+            ),
+            None => (0i64, 0i64, 0i64),
+        };
+
         let mut table_col_stats: BTreeMap<i64, TableColumnStatsRow> = BTreeMap::new();
         for row in existing_tcs_rows {
             let cid: i64 = row.get(0);
@@ -409,38 +517,27 @@ impl DirectCatalogRegistrar {
             );
         }
 
-        // 8. Allocate snapshot + file IDs and insert snapshot & snapshot_changes.
+        // Build all UNNEST arrays in memory before executing the single atomic commit CTE.
         let new_snapshot_id = prev_snapshot_id + 1;
         let first_data_file_id = next_file_id;
         let new_next_file_id = first_data_file_id + files.len() as i64;
-        tx.execute(
-            &sql::insert_snapshot_sql(&quoted_schema),
-            &[
-                &new_snapshot_id,
-                &schema_version,
-                &next_catalog_id,
-                &new_next_file_id,
-            ],
-        )
-        .await
-        .context("direct catalog insert_snapshot failed")?;
-
         let changes_made = format!("inserted_into_table:{table_id}");
-        tx.execute(
-            &sql::insert_snapshot_changes_sql(&quoted_schema),
-            &[&new_snapshot_id, &changes_made],
-        )
-        .await
-        .context("direct catalog insert_snapshot_changes failed")?;
 
-        // 9. Insert data_file, file_partition_value, and file_column_stats.
+        let mut df_ids = Vec::with_capacity(files.len());
+        let mut df_paths = Vec::with_capacity(files.len());
+        let mut df_record_counts = Vec::with_capacity(files.len());
+        let mut df_sizes = Vec::with_capacity(files.len());
+        let mut df_footers = Vec::with_capacity(files.len());
+        let mut df_row_id_starts = Vec::with_capacity(files.len());
+        let mut df_partition_ids = Vec::with_capacity(files.len());
+        let mut df_mapping_ids = Vec::with_capacity(files.len());
+        let mut df_row_group_counts = Vec::with_capacity(files.len());
+
         let mut all_pv_file_ids = Vec::new();
-        let mut all_pv_table_ids = Vec::new();
         let mut all_pv_key_indices = Vec::new();
         let mut all_pv_values = Vec::new();
 
         let mut all_fcs_file_ids = Vec::new();
-        let mut all_fcs_table_ids = Vec::new();
         let mut all_fcs_col_ids = Vec::new();
         let mut all_fcs_sizes = Vec::new();
         let mut all_fcs_val_counts = Vec::new();
@@ -464,24 +561,15 @@ impl DirectCatalogRegistrar {
             let partition_id = partition_spec.as_ref().map(|p| p.partition_id);
             let mapping_id = file_mapping_ids[idx];
 
-            tx.execute(
-                &sql::insert_data_file_sql(&quoted_schema),
-                &[
-                    &data_file_id,
-                    &table_id,
-                    &new_snapshot_id,
-                    &file.table_relative_path,
-                    &record_count,
-                    &file.file_size_bytes,
-                    &file.footer_size,
-                    &row_id_start,
-                    &partition_id,
-                    &mapping_id,
-                    &row_group_count,
-                ],
-            )
-            .await
-            .context("direct catalog insert_data_file failed")?;
+            df_ids.push(data_file_id);
+            df_paths.push(file.table_relative_path.as_str());
+            df_record_counts.push(record_count);
+            df_sizes.push(file.file_size_bytes);
+            df_footers.push(file.footer_size);
+            df_row_id_starts.push(row_id_start);
+            df_partition_ids.push(partition_id);
+            df_mapping_ids.push(mapping_id);
+            df_row_group_counts.push(row_group_count);
 
             total_records += record_count;
             next_row_id += record_count;
@@ -489,14 +577,12 @@ impl DirectCatalogRegistrar {
 
             for (key_idx, val) in &per_file_partitions[idx] {
                 all_pv_file_ids.push(data_file_id);
-                all_pv_table_ids.push(table_id);
                 all_pv_key_indices.push(*key_idx);
                 all_pv_values.push(val.as_str());
             }
 
             for fcs in &per_file_stats[idx] {
                 all_fcs_file_ids.push(data_file_id);
-                all_fcs_table_ids.push(table_id);
                 all_fcs_col_ids.push(fcs.column_id);
                 all_fcs_sizes.push(fcs.column_size_bytes);
                 all_fcs_val_counts.push(fcs.value_count);
@@ -516,87 +602,82 @@ impl DirectCatalogRegistrar {
             }
         }
 
-        if !all_pv_file_ids.is_empty() {
-            tx.execute(
-                &sql::insert_file_partition_values_sql(&quoted_schema),
-                &[
-                    &all_pv_file_ids,
-                    &all_pv_table_ids,
-                    &all_pv_key_indices,
-                    &all_pv_values,
-                ],
-            )
-            .await
-            .context("direct catalog insert_file_partition_values failed")?;
-        }
+        let tcs_rows: Vec<&TableColumnStatsRow> = table_col_stats.values().collect();
+        let tcs_c_ids: Vec<i64> = tcs_rows.iter().map(|r| r.column_id).collect();
+        let tcs_c_null: Vec<Option<bool>> = tcs_rows.iter().map(|r| r.contains_null).collect();
+        let tcs_c_nan: Vec<Option<bool>> = tcs_rows.iter().map(|r| r.contains_nan).collect();
+        let tcs_mins: Vec<Option<&str>> = tcs_rows.iter().map(|r| r.min_value.as_deref()).collect();
+        let tcs_maxs: Vec<Option<&str>> = tcs_rows.iter().map(|r| r.max_value.as_deref()).collect();
+        let tcs_extras: Vec<Option<&str>> =
+            tcs_rows.iter().map(|r| r.extra_stats.as_deref()).collect();
+        let tcs_min_ex: Vec<Option<bool>> = tcs_rows.iter().map(|r| r.min_is_exact).collect();
+        let tcs_max_ex: Vec<Option<bool>> = tcs_rows.iter().map(|r| r.max_is_exact).collect();
 
-        if !all_fcs_file_ids.is_empty() {
-            tx.execute(
-                &sql::insert_file_column_stats_sql(&quoted_schema),
-                &[
-                    &all_fcs_file_ids,
-                    &all_fcs_table_ids,
-                    &all_fcs_col_ids,
-                    &all_fcs_sizes,
-                    &all_fcs_val_counts,
-                    &all_fcs_null_counts,
-                    &all_fcs_mins,
-                    &all_fcs_maxs,
-                    &all_fcs_nans,
-                    &all_fcs_min_exact,
-                    &all_fcs_max_exact,
-                ],
-            )
-            .await
-            .context("direct catalog insert_file_column_stats failed")?;
-        }
-
-        // 10. Upsert table_stats and replace table_column_stats atomically.
-        if has_table_stats {
-            tx.execute(
-                &sql::update_table_stats_sql(&quoted_schema),
-                &[&table_id, &total_records, &next_row_id, &total_bytes],
-            )
-            .await
-            .context("direct catalog update_table_stats failed")?;
-        } else {
-            tx.execute(
-                &sql::insert_table_stats_sql(&quoted_schema),
-                &[&table_id, &total_records, &next_row_id, &total_bytes],
-            )
-            .await
-            .context("direct catalog insert_table_stats failed")?;
-        }
-
-        tx.execute(
-            &sql::delete_table_column_stats_sql(&quoted_schema),
-            &[&table_id],
+        // RTT 2: Single atomic writable CTE mutating all 7 DuckLake tables.
+        tx.query_one(
+            &stmt_commit,
+            &[
+                &new_snapshot_id,
+                &schema_version,
+                &next_catalog_id,
+                &new_next_file_id,
+                &changes_made,
+                &table_id,
+                &df_ids,
+                &df_paths,
+                &df_record_counts,
+                &df_sizes,
+                &df_footers,
+                &df_row_id_starts,
+                &df_partition_ids,
+                &df_mapping_ids,
+                &df_row_group_counts,
+                &all_pv_file_ids,
+                &all_pv_key_indices,
+                &all_pv_values,
+                &all_fcs_file_ids,
+                &all_fcs_col_ids,
+                &all_fcs_sizes,
+                &all_fcs_val_counts,
+                &all_fcs_null_counts,
+                &all_fcs_mins,
+                &all_fcs_maxs,
+                &all_fcs_nans,
+                &all_fcs_min_exact,
+                &all_fcs_max_exact,
+                &total_records,
+                &next_row_id,
+                &total_bytes,
+                &tcs_c_ids,
+                &tcs_c_null,
+                &tcs_c_nan,
+                &tcs_mins,
+                &tcs_maxs,
+                &tcs_extras,
+                &tcs_min_ex,
+                &tcs_max_ex,
+            ],
         )
         .await
-        .context("direct catalog delete_table_column_stats failed")?;
+        .context("direct catalog atomic commit CTE failed")?;
 
-        if !table_col_stats.is_empty() {
-            let rows: Vec<&TableColumnStatsRow> = table_col_stats.values().collect();
-            let t_ids: Vec<i64> = vec![table_id; rows.len()];
-            let c_ids: Vec<i64> = rows.iter().map(|r| r.column_id).collect();
-            let c_null: Vec<Option<bool>> = rows.iter().map(|r| r.contains_null).collect();
-            let c_nan: Vec<Option<bool>> = rows.iter().map(|r| r.contains_nan).collect();
-            let mins: Vec<Option<&str>> = rows.iter().map(|r| r.min_value.as_deref()).collect();
-            let maxs: Vec<Option<&str>> = rows.iter().map(|r| r.max_value.as_deref()).collect();
-            let extras: Vec<Option<&str>> = rows.iter().map(|r| r.extra_stats.as_deref()).collect();
-            let min_ex: Vec<Option<bool>> = rows.iter().map(|r| r.min_is_exact).collect();
-            let max_ex: Vec<Option<bool>> = rows.iter().map(|r| r.max_is_exact).collect();
-            tx.execute(
-                &sql::insert_table_column_stats_sql(&quoted_schema),
-                &[
-                    &t_ids, &c_ids, &c_null, &c_nan, &mins, &maxs, &extras, &min_ex, &max_ex,
-                ],
-            )
-            .await
-            .context("direct catalog insert_table_column_stats failed")?;
-        }
-
+        // RTT 3: Commit and release pg_advisory_xact_lock.
         tx.commit().await.context("direct catalog COMMIT failed")?;
+
+        // Update in-memory schema cache only after PostgreSQL commit succeeds.
+        if cache_dirty {
+            self.put_cached_meta(
+                schema_name,
+                table_name,
+                CachedTableMeta {
+                    schema_version,
+                    table_id,
+                    active_columns,
+                    partition_spec,
+                    mappings: existing_mappings,
+                },
+            );
+        }
 
         Ok(DirectRegisterOutcome::Committed {
             snapshot_id: new_snapshot_id,
@@ -1254,7 +1335,7 @@ mod tests {
         let (scope_b, _conn_b) =
             setup_ducklake_scope(&schema_b, dir_b.path(), &metadata_path).await;
 
-        let trace_schema = crate::storage::schema::tables::TraceTable::schema();
+        let trace_schema = Arc::new(crate::storage::schema::tables::TraceTable::schema());
         // Flush 1: 2 spans on 2026-12-06 with nulls, long >64B strings, float64, int32, int64, VARIANT.
         let mut s1 = crate::session_summary::test_span::span_at("sess-001", 1_796_550_000);
         s1.span_id = "span-1".into();
@@ -1410,5 +1491,248 @@ mod tests {
         );
         let after_fallback = dump_catalog_tables(&registrar.pool, &schema_b).await;
         assert_eq!(after_fallback, before_fallback);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local ducklake-postgres; run with --ignored"]
+    async fn concurrent_pipelined_registration_has_zero_races_or_catalog_corruption() {
+        let metadata_path = test_pg_metadata_path();
+        let dir = tempfile::tempdir().unwrap();
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let schema_name = format!("dl_stress_{}", &suffix[..12]);
+        let (scope, conn) = setup_ducklake_scope(&schema_name, dir.path(), &metadata_path).await;
+        let trace_schema = Arc::new(crate::storage::schema::tables::TraceTable::schema());
+
+        // Simulate 4 independent writer pods (4 distinct schema caches) × 4 concurrent
+        // flush tasks each = 16 concurrent writers × 5 flushes = 80 direct commits.
+        let registrars: Vec<Arc<DirectCatalogRegistrar>> = (0..4)
+            .map(|_| {
+                Arc::new(
+                    DirectCatalogRegistrar::from_metadata_path(&metadata_path, 8)
+                        .expect("build registrar"),
+                )
+            })
+            .collect();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(17));
+        let mut handles = Vec::new();
+
+        for worker_idx in 0..16usize {
+            let reg = Arc::clone(&registrars[worker_idx % 4]);
+            let scope_c = scope.clone();
+            let dir_path = dir.path().to_path_buf();
+            let schema_c = schema_name.clone();
+            let trace_schema_c = Arc::clone(&trace_schema);
+            let bar = Arc::clone(&barrier);
+
+            handles.push(tokio::spawn(async move {
+                bar.wait().await;
+                for batch_idx in 0..5usize {
+                    let base_ts = if batch_idx % 2 == 0 {
+                        1_796_550_000i64
+                    } else {
+                        1_796_636_400i64
+                    };
+                    let mut spans = Vec::with_capacity(4);
+                    for s_idx in 0..4usize {
+                        let sid = format!("sess-w{worker_idx:02}-b{batch_idx:02}-s{s_idx:02}");
+                        let mut sp = crate::session_summary::test_span::span_at(
+                            &sid,
+                            base_ts + (worker_idx as i64) * 10 + (s_idx as i64),
+                        );
+                        sp.span_id = format!("sp-{worker_idx}-{batch_idx}-{s_idx}");
+                        sp.http_response_status_code = Some(200);
+                        spans.push(sp);
+                    }
+                    let batch =
+                        crate::models::Span::to_record_batches_by_date(spans, &trace_schema_c)
+                            .expect("encode batch")
+                            .into_iter()
+                            .next()
+                            .unwrap();
+                    let encoded =
+                        crate::storage::ducklake::direct_parquet::encode_otlp_variant_parquet(
+                            "traces", &batch, 1,
+                        )
+                        .expect("encode parquet");
+                    let (year, month, day) = encoded.partition.expect("partition");
+                    let table_rel = format!(
+                        "year={year:04}/month={month}/day={day}/stress-w{worker_idx:02}-b{batch_idx:02}.parquet"
+                    );
+                    let full_path = dir_path.join(&schema_c).join("traces").join(&table_rel);
+                    std::fs::create_dir_all(full_path.parent().unwrap()).unwrap();
+                    std::fs::write(&full_path, &encoded.bytes).unwrap();
+
+                    let uploaded = UploadedParquet {
+                        file_uri: full_path.to_string_lossy().to_string(),
+                        table_relative_path: table_rel,
+                        partition: encoded.partition,
+                        file_size_bytes: encoded.bytes.len() as i64,
+                        footer_size: encoded.footer_size,
+                        metadata: encoded.metadata,
+                    };
+                    let outcome = reg
+                        .register_files(&scope_c, "traces", &[uploaded])
+                        .await
+                        .expect("direct register under 16-way contention");
+                    assert!(
+                        matches!(
+                            outcome,
+                            DirectRegisterOutcome::Committed {
+                                files_registered: 1,
+                                ..
+                            }
+                        ),
+                        "expected Committed, got {outcome:?}"
+                    );
+                }
+            }));
+        }
+
+        // Concurrent external DuckDB DDL (schema_version bump) + official ducklake_add_data_files.
+        let ext_dir = dir.path().to_path_buf();
+        let ext_schema = schema_name.clone();
+        let ext_scope = scope.clone();
+        let ext_trace_schema = Arc::clone(&trace_schema);
+        let ext_bar = Arc::clone(&barrier);
+        let ext_handle = tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Handle::current();
+            rt.block_on(ext_bar.wait());
+            std::thread::sleep(Duration::from_millis(15));
+            let qualified = format!("{}.{}.traces", ext_scope.attach_alias(), ext_schema);
+            let alter_sql = crate::sql::writer::add_column_sql(
+                &qualified,
+                "\"stress_promoted_col\"",
+                "VARCHAR",
+            );
+            conn.execute_batch(&alter_sql)
+                .expect("concurrent DuckDB column addition");
+
+            // Interleave an official DuckDB ducklake_add_data_files commit without our advisory lock.
+            let mut ext_spans = Vec::new();
+            for i in 0..2 {
+                let mut sp = crate::session_summary::test_span::span_at(
+                    &format!("sess-ext-{i}"),
+                    1_796_636_500 + i,
+                );
+                sp.span_id = format!("sp-ext-{i}");
+                ext_spans.push(sp);
+            }
+            let batch =
+                crate::models::Span::to_record_batches_by_date(ext_spans, &ext_trace_schema)
+                    .unwrap()
+                    .into_iter()
+                    .next()
+                    .unwrap();
+            let encoded = crate::storage::ducklake::direct_parquet::encode_otlp_variant_parquet(
+                "traces", &batch, 1,
+            )
+            .unwrap();
+            let (year, month, day) = encoded.partition.unwrap();
+            let table_rel = format!("year={year:04}/month={month}/day={day}/stress-ext.parquet");
+            let full_path = ext_dir.join(&ext_schema).join("traces").join(&table_rel);
+            std::fs::create_dir_all(full_path.parent().unwrap()).unwrap();
+            std::fs::write(&full_path, &encoded.bytes).unwrap();
+            let add_sql = crate::sql::writer::add_data_files_sql(
+                ext_scope.attach_alias(),
+                &ext_schema,
+                "traces",
+                full_path.to_string_lossy().as_ref(),
+            );
+            conn.execute_batch(&add_sql)
+                .expect("concurrent official ducklake_add_data_files");
+            conn
+        });
+
+        for h in handles {
+            h.await.expect("join worker");
+        }
+        let conn = ext_handle.await.expect("join external DuckDB task");
+
+        // Audit every catalog invariant in PostgreSQL.
+        let pg_client = registrars[0].pool.get().await.expect("pg client");
+        let audit_sql = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/integration/sql/direct_register_integrity_audit.sql"
+        ))
+        .replace("{{schema}}", &quote_pg_ident(&schema_name));
+        let audit_raw: String = pg_client
+            .query_one(&audit_sql, &[&2i64])
+            .await
+            .expect("integrity audit query")
+            .get(0);
+        let audit: serde_json::Value = serde_json::from_str(&audit_raw).unwrap();
+
+        let expected_rows = 16 * 5 * 4 + 2; // 322
+        let expected_files = 16 * 5 + 1; // 81
+        assert_eq!(audit["file_count"].as_i64(), Some(expected_files));
+        assert_eq!(audit["sum_records"].as_i64(), Some(expected_rows));
+        assert_eq!(audit["table_stats_row_count"].as_i64(), Some(1));
+        assert_eq!(audit["table_stats_records"].as_i64(), Some(expected_rows));
+        assert_eq!(
+            audit["table_stats_next_row_id"].as_i64(),
+            Some(expected_rows)
+        );
+        assert_eq!(audit["table_stats_bytes"], audit["sum_bytes"]);
+        assert_eq!(
+            audit["distinct_mappings"].as_i64(),
+            Some(1),
+            "4 independent caches x 16 concurrent writers must share 1 column mapping without duplicates"
+        );
+        assert_eq!(
+            audit["session_id_stats"]["min"].as_str(),
+            Some("sess-ext-0")
+        );
+        assert_eq!(
+            audit["session_id_stats"]["max"].as_str(),
+            Some("sess-w15-b04-s03")
+        );
+        assert_eq!(
+            audit["session_id_stats"]["contains_null"].as_bool(),
+            Some(false)
+        );
+
+        // Verify strictly contiguous, gap-free, overlap-free row_id_start across all 81 files.
+        let ranges = audit["row_id_ranges"].as_array().unwrap();
+        assert_eq!(ranges.len() as i64, expected_files);
+        let mut expected_start = 0i64;
+        for r in ranges {
+            let start = r["row_id_start"].as_i64().unwrap();
+            let count = r["record_count"].as_i64().unwrap();
+            assert_eq!(
+                start, expected_start,
+                "gap or overlap in row_id_start: expected {expected_start}, got {start}"
+            );
+            expected_start += count;
+        }
+        assert_eq!(expected_start, expected_rows);
+
+        // Verify DuckDB reads exact row count and full maintenance lifecycle succeeds.
+        let qualified = format!("{}.{}.traces", scope.attach_alias(), schema_name);
+        let count_sql = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/integration/sql/direct_lifecycle_count_traces.sql"
+        ))
+        .replace("{{table}}", &qualified)
+        .replace("{{from_ts}}", "2026-12-01 00:00:00")
+        .replace("{{to_ts}}", "2026-12-10 00:00:00");
+        let (duck_rows, duck_sessions): (i64, i64) = conn
+            .query_row(&count_sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("DuckDB count after 16-way stress");
+        assert_eq!(duck_rows, expected_rows);
+        assert_eq!(duck_sessions, expected_rows);
+
+        let maint_sql = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/integration/sql/direct_lifecycle_maintenance.sql"
+        ))
+        .replace("{{catalog}}", scope.attach_alias());
+        conn.execute_batch(&maint_sql)
+            .expect("DuckLake maintenance after 16-way stress");
+
+        let (post_rows, _): (i64, i64) = conn
+            .query_row(&count_sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("DuckDB count after maintenance");
+        assert_eq!(post_rows, expected_rows);
     }
 }

@@ -37,19 +37,31 @@ Full index: [`docs/README.md`](docs/README.md).
 
 ## Performance
 
-Sustained single-workspace full-payload ingestion and session reconstruction on GKE Autopilot + GCS (`16 KiB` full payload per span = `4 KiB` request + `12 KiB` response, `160` spans / `2.50 MiB` per session, `0` errors, `100.0%` committed rows in Zstd Parquet):
+Sustained single-workspace full-payload ingestion and session reconstruction on GKE Autopilot + GCS (realistic LLM/API JSON, `16 KiB` full payload per span, `160` spans / `2.50 MiB` per session, `2.6x-2.9x` Zstd Parquet compression, `100.0%` committed rows, sequential `1W`-`32W` sweep with identical `30s` sustained measurement):
 
 ![TheLake Cluster Performance](docs/benchmarks/assets/writer-linear-scaling.png)
 
-| Scale | Sustained Ingest (Raw JSON) | Spans / sec | Full Sessions / sec | Parquet Written (`60s`) | Full-Session Read (`160` spans, `2.5 MiB`) p50 | PG Catalog CPU |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **1 writer** | **95.0 MB/s** | 5,666 | 35.4 | 8.05 GB | 303.8 ms | 1.6% |
-| **4 writers** | **385.4 MB/s** | 22,984 | 143.7 | 30.02 GB | 259.9 ms | 2.9% |
-| **8 writers** | **745.6 MB/s** (`98.1%` linear) | 44,470 | 277.9 | 59.87 GB | **199.5 ms** | 2.7% |
-| **16 writers** | **1.40 GB/s** (`92.4%` linear) | 83,739 | 523.4 | 118.28 GB | **240.9 ms** | 4.9% |
-| **32 writers** | **2.18 GB/s** | **130,132** | **813.3** | **196.54 GB** | **422.2 ms** | 7.8% |
+| Scale | Sustained Ingest (Raw JSON) | Committed Parquet Flush | Spans / sec | Full Sessions / sec | Parquet Written (`Zstd`) | Full-Session Read (`160` spans, `2.5 MiB`) p50 | Catalog `register_ms` / PG CPU |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **1 writer** | **99.6 MB/s** | **99.6 MB/s** | 5,333 | 33.3 | 2.82 GB (`2.62x`) | **229 ms** | 5 ms / 2.3% |
+| **4 writers** | **459.1 MB/s** | **444.4 MB/s** | 24,587 | 153.7 | 11.17 GB (`2.87x`) | **159 ms** | 6 ms / 2.4% |
+| **8 writers** | **863.7 MB/s** | **829.7 MB/s** | 46,261 | 289.1 | 37.71 GB (`2.95x`) | **283 ms** | 7 ms / 1.7% |
+| **16 writers** | **1.83 GB/s** (`114.1 MB/s/W`) | **1.77 GB/s** | 97,760 | 611.0 | 85.59 GB (`2.77x`) | **312 ms** | 8 ms / 2.8% |
+| **32 writers** | **3.65 GB/s** (`114.1 MB/s/W`) | **3.54 GB/s** (`110.5 MB/s/W`) | **195,605** | **1,222.5** | **196.37 GB** (`2.71x`) | **396 ms** | **12 ms / 5.7%** |
 
-Full methodology, `1W`-`32W` tables, S/M/L read scaling, and reproduction scripts: [`docs/benchmarks/cluster-writer-scaling.md`](docs/benchmarks/cluster-writer-scaling.md).
+### Workspace Column Promotion (`Promoted` vs. `VARIANT` SQL)
+
+thelake ingests arbitrary span attributes into DuckLake `VARIANT` / `MAP` columns with zero upfront schema changes, then lets each workspace promote hot attributes into typed Parquet columns for vectorized scans and zone-map pruning — delivering up to **`6.12x` faster `GROUP BY` aggregations** and **`2.16x` faster point lookups** without discarding original payloads:
+
+![S/M/L Read Scaling and Promoted vs VARIANT SQL](docs/benchmarks/assets/sml-read-scaling.png)
+
+| Cluster Tier | Topology | Warm Read Throughput | Point Lookup (`Promoted` vs. `VARIANT`) | `GROUP BY` Aggregation (`Promoted` vs. `VARIANT`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Small** | 1W / 1R (2 vCPU) | 5.09 MB/s | 128.1 ms vs. 167.1 ms (**1.30x faster**) | 70.0 ms vs. 204.5 ms (**2.92x faster**) |
+| **Medium** | 4W / 2R (4 vCPU) | 15.82 MB/s (`3.11x`) | 290.6 ms vs. 318.8 ms (**1.10x faster**) | 90.8 ms vs. 268.2 ms (**2.95x faster**) |
+| **Large** | 8W / 4R (4 vCPU) | **32.87 MB/s** (`6.45x`) | 1,824.6 ms vs. 3,935.8 ms (**2.16x faster**) | **97.7 ms vs. 597.6 ms (6.12x faster)** |
+
+Full methodology, `1W`-`32W` tables, S/M/L read scaling, promoted-column microbenchmarks, and reproduction scripts: [`docs/benchmarks/cluster-writer-scaling.md`](docs/benchmarks/cluster-writer-scaling.md).
 
 ## Architecture
 
