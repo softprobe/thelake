@@ -8,6 +8,11 @@
 use crate::storage::ducklake::PhysicalScope;
 use crate::workspace_scope::SharedScopeErrorCode;
 
+pub(crate) const FORBIDDEN_WRITE_KEYWORDS: &[&str] = &[
+    "ATTACH", "DETACH", "CREATE", "ALTER", "DROP", "INSERT", "UPDATE", "DELETE", "COPY", "CALL",
+    "MERGE", "TRUNCATE", "VACUUM", "PRAGMA", "SET", "LOAD", "INSTALL", "EXPORT", "IMPORT",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TrustedSql(String);
 
@@ -28,17 +33,17 @@ impl TrustedSql {
         if sql.trim().is_empty() {
             return Err(TrustedSqlError::Empty);
         }
-        let upper = sql.to_ascii_uppercase();
+        let code = crate::sql::bounds::lex::blank_sql_literals_and_comments(&sql);
+        if code.trim().is_empty() {
+            return Err(TrustedSqlError::Empty);
+        }
+        let upper = code.to_ascii_uppercase();
         if upper.matches(';').count() > 1
             || (upper.contains(';') && !upper.trim_end().ends_with(';'))
         {
             return Err(TrustedSqlError::Forbidden("multiple SQL statements"));
         }
-        for token in [
-            "ATTACH", "DETACH", "CREATE", "ALTER", "DROP", "INSERT", "UPDATE", "DELETE", "COPY",
-            "CALL", "MERGE", "TRUNCATE", "VACUUM", "PRAGMA", "SET", "LOAD", "INSTALL", "EXPORT",
-            "IMPORT",
-        ] {
+        for token in FORBIDDEN_WRITE_KEYWORDS {
             if contains_sql_token(&upper, token) {
                 return Err(TrustedSqlError::Forbidden(token));
             }
@@ -50,7 +55,8 @@ impl TrustedSql {
     }
 
     pub(crate) fn validate_for_scope(&self, scope: &PhysicalScope) -> Result<(), TrustedSqlError> {
-        let upper = self.0.to_ascii_uppercase();
+        let code = crate::sql::bounds::lex::blank_sql_literals_and_comments(&self.0);
+        let upper = code.to_ascii_uppercase();
         for identifier in physical_identifiers(scope) {
             if !identifier.trim().is_empty() && upper.contains(&identifier.to_ascii_uppercase()) {
                 return Err(TrustedSqlError::Forbidden("physical identifier"));
@@ -86,7 +92,7 @@ fn physical_identifiers(scope: &PhysicalScope) -> Vec<String> {
 }
 
 fn contains_sql_token(sql: &str, token: &str) -> bool {
-    sql.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+    sql.split(|ch: char| !crate::sql::bounds::lex::is_sql_ident_continue_char(ch))
         .any(|part| part == token)
 }
 
@@ -99,12 +105,12 @@ fn contains_qualified_table_reference(sql: &str) -> bool {
             let boundary_before = before
                 .chars()
                 .next_back()
-                .map(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
+                .map(|ch| !crate::sql::bounds::lex::is_sql_ident_continue_char(ch))
                 .unwrap_or(true);
             let boundary_after = after
                 .chars()
                 .next()
-                .map(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
+                .map(|ch| !crate::sql::bounds::lex::is_sql_ident_continue_char(ch))
                 .unwrap_or(true);
             if boundary_before && boundary_after {
                 let table = after
@@ -194,6 +200,39 @@ mod tests {
             assert!(
                 TrustedSql::from_builder(sql, &scope).is_err(),
                 "qualified table was accepted: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_sql_allows_write_keywords_and_scope_terms_inside_string_literals_and_idents() {
+        let scope = scope();
+        for sql in [
+            "SELECT CAST(attributes['http.set.cookie'] AS VARCHAR) FROM traces",
+            "SELECT CAST(attributes['db.update.count'] AS VARCHAR) FROM traces",
+            "SELECT CAST(attributes['cache.load.ms'] AS VARCHAR) FROM traces",
+            "SELECT CAST(attributes['record.create.ts'] AS VARCHAR) FROM traces",
+            "SELECT CAST(attributes['softprobe.sdk.version'] AS VARCHAR) FROM traces",
+            "SELECT CAST(attributes['main'] AS VARCHAR) FROM traces",
+            "SELECT 'from foo.bar' AS note FROM traces",
+            "SELECT x$INSERT$y FROM traces",
+            "SELECT 'a;b' AS semi FROM traces",
+        ] {
+            assert!(
+                TrustedSql::from_builder(sql, &scope).is_ok(),
+                "string literal or $-ident falsely rejected: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_sql_rejects_comment_only_sql_as_empty() {
+        let scope = scope();
+        for sql in ["/* comment */", "-- comment", "/* a /* b */ c */"] {
+            assert_eq!(
+                TrustedSql::from_builder(sql, &scope),
+                Err(TrustedSqlError::Empty),
+                "comment-only SQL must return Empty: {sql}"
             );
         }
     }

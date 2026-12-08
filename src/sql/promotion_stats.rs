@@ -20,13 +20,6 @@ impl StatsTable {
             Self::Logs => "logs",
         }
     }
-
-    pub(crate) fn time_column(self) -> &'static str {
-        match self {
-            Self::Traces => "start_time",
-            Self::Logs => "timestamp",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -61,13 +54,8 @@ pub(crate) fn compile_attribute_stats_query(
     }
 
     let mut time_predicates = Vec::new();
-    push_otlp_ns_window_predicates(
-        &mut time_predicates,
-        start_ns,
-        end_ns,
-        [table.time_column().to_string()],
-    )
-    .map_err(|_| TrustedSqlError::Forbidden("invalid time window"))?;
+    push_otlp_ns_window_predicates(&mut time_predicates, start_ns, end_ns, std::iter::empty())
+        .map_err(|_| TrustedSqlError::Forbidden("invalid time window"))?;
     let where_clause = if time_predicates.is_empty() {
         String::new()
     } else {
@@ -139,11 +127,149 @@ mod tests {
         let sql = query.as_str();
         assert!(sql.contains("FROM traces"));
         assert!(sql.contains("WHERE "));
-        assert!(sql.contains("start_time"));
+        assert!(!sql.contains("start_time"));
+        crate::sql::assert_sql_has_otlp_time_predicates(sql);
         assert!(sql.contains("LIMIT 10000"));
         assert!(sql.contains("CAST(attributes['tenant.tier'] AS VARCHAR) AS c_0"));
         assert!(sql.contains("CAST(resource_attributes['o''reilly.env'] AS VARCHAR) AS c_1"));
         assert!(sql.contains("strlen(c_0)"));
         assert!(sql.contains("approx_count_distinct(c_1)"));
+    }
+
+    #[test]
+    fn compiled_stats_queries_execute_against_real_traces_and_logs_schemas() {
+        let conn = duckdb::Connection::open_in_memory().expect("duckdb");
+        conn.execute_batch(crate::sql::schema::TRACES_DDL)
+            .expect("create traces");
+        conn.execute_batch(crate::sql::schema::LOGS_DDL)
+            .expect("create logs");
+        conn.execute_batch(
+            "INSERT INTO traces (session_id, trace_id, span_id, app_id, message_type, timestamp, attributes, resource_attributes) \
+             VALUES ('s1', 't1', 'sp1', 'app', 'INTERNAL', '2026-12-05T10:00:00.000000000Z'::TIMESTAMP_NS, \
+                     {'tenant.tier': 'enterprise', 'retry.count': '3', 'is.vip': 'true'}::VARIANT, \
+                     {'o''reilly.env': 'prod'}::VARIANT); \
+             INSERT INTO logs (timestamp, severity_number, severity_text, body, attributes, resource_attributes) \
+             VALUES ('2026-12-05T10:00:00.000000000Z'::TIMESTAMP_NS, 9, 'INFO', 'hello', \
+                     {'mcp.tool.name': 'search'}::VARIANT, {'deploy.env': 'staging'}::VARIANT);",
+        )
+        .expect("seed rows");
+
+        let start_ns = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let end_ns = chrono::DateTime::parse_from_rfc3339("2026-12-08T00:00:00Z")
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+
+        let traces_query = compile_attribute_stats_query(
+            StatsTable::Traces,
+            start_ns,
+            end_ns,
+            &[
+                StatsCandidateKey {
+                    source: StatsSource::Attribute,
+                    key: "tenant.tier".to_string(),
+                },
+                StatsCandidateKey {
+                    source: StatsSource::ResourceAttribute,
+                    key: "o'reilly.env".to_string(),
+                },
+                StatsCandidateKey {
+                    source: StatsSource::Attribute,
+                    key: "retry.count".to_string(),
+                },
+                StatsCandidateKey {
+                    source: StatsSource::Attribute,
+                    key: "is.vip".to_string(),
+                },
+            ],
+        )
+        .expect("traces query");
+        crate::sql::ensure_fact_scan_uses_timestamp_pruning(&conn, traces_query.as_str())
+            .expect("traces query must satisfy timestamp pruning gate");
+        let (total_rows, non_null_0, non_null_1, int_2, bool_3): (i64, i64, i64, i64, i64) = conn
+            .query_row(traces_query.as_str(), [], |row| {
+                Ok((
+                    row.get("total_rows")?,
+                    row.get("non_null_0")?,
+                    row.get("non_null_1")?,
+                    row.get("int_2")?,
+                    row.get("bool_3")?,
+                ))
+            })
+            .expect("traces stats query must execute");
+        assert_eq!(
+            (total_rows, non_null_0, non_null_1, int_2, bool_3),
+            (1, 1, 1, 1, 1)
+        );
+
+        let logs_query = compile_attribute_stats_query(
+            StatsTable::Logs,
+            start_ns,
+            end_ns,
+            &[
+                StatsCandidateKey {
+                    source: StatsSource::Attribute,
+                    key: "mcp.tool.name".to_string(),
+                },
+                StatsCandidateKey {
+                    source: StatsSource::ResourceAttribute,
+                    key: "deploy.env".to_string(),
+                },
+            ],
+        )
+        .expect("logs query");
+        crate::sql::ensure_fact_scan_uses_timestamp_pruning(&conn, logs_query.as_str())
+            .expect("logs query must satisfy timestamp pruning gate");
+        let (log_rows, log_attr, log_res): (i64, i64, i64) = conn
+            .query_row(logs_query.as_str(), [], |row| {
+                Ok((
+                    row.get("total_rows")?,
+                    row.get("non_null_0")?,
+                    row.get("non_null_1")?,
+                ))
+            })
+            .expect("logs stats query must execute");
+        assert_eq!((log_rows, log_attr, log_res), (1, 1, 1));
+    }
+
+    #[test]
+    fn compiles_attribute_stats_query_for_keys_containing_sql_keywords() {
+        let query = compile_attribute_stats_query(
+            StatsTable::Traces,
+            1_700_000_000_000_000_000,
+            1_700_086_400_000_000_000,
+            &[
+                StatsCandidateKey {
+                    source: StatsSource::Attribute,
+                    key: "http.set_cookie".to_string(),
+                },
+                StatsCandidateKey {
+                    source: StatsSource::Attribute,
+                    key: "http.set.cookie".to_string(),
+                },
+                StatsCandidateKey {
+                    source: StatsSource::Attribute,
+                    key: "db.update.count".to_string(),
+                },
+                StatsCandidateKey {
+                    source: StatsSource::Attribute,
+                    key: "cache.load.ms".to_string(),
+                },
+                StatsCandidateKey {
+                    source: StatsSource::ResourceAttribute,
+                    key: "record.create.ts".to_string(),
+                },
+            ],
+        )
+        .expect("attribute keys containing SQL keywords must not be rejected by TrustedSql");
+        let sql = query.as_str();
+        assert!(sql.contains("'http.set_cookie'"));
+        assert!(sql.contains("'http.set.cookie'"));
+        assert!(sql.contains("'db.update.count'"));
+        assert!(sql.contains("'cache.load.ms'"));
+        assert!(sql.contains("'record.create.ts'"));
     }
 }

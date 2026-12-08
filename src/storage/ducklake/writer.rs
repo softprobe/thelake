@@ -466,10 +466,20 @@ impl DuckLakeWriter {
         let select_prefix_owned = select_prefix.clone();
         let order_clause_owned = order_clause.to_string();
 
+        // Serialize deduped `scores` / `score_configs` inserts across the pool so
+        // concurrent writers cannot run `WHERE NOT EXISTS` against the same snapshot
+        // and append duplicate rows for the same `score_id` / `config_id`.
+        let dedupe_guard = if deduplicate_scores {
+            Some(pool.table_lock(table_name).lock_owned().await)
+        } else {
+            None
+        };
+
         pool.with_writer(move |conn| {
-            // Keep the staged Parquet file alive until the blocking DuckDB
-            // insert finishes, including when the caller drops the future.
+            // Keep the staged Parquet file and dedupe lock alive until the blocking
+            // DuckDB transaction finishes, including when the caller drops the future.
             let _temp_guard = temp_guard;
+            let _dedupe_guard = dedupe_guard;
             super::layout::apply_otlp_writer_session(conn, &table_name_owned)?;
             crate::sql::execute_batch_checked(conn, "BEGIN TRANSACTION;")?;
             let insert_result = (|| {

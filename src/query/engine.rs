@@ -49,7 +49,7 @@ pub struct QueryEngine {
 }
 
 type InflightWaiters = Vec<oneshot::Sender<Result<QueryResult>>>;
-type InflightKey = (u64, String);
+type InflightKey = (u64, bool, String);
 
 struct InflightEntry {
     subscribers: usize,
@@ -68,81 +68,15 @@ struct QueryEngineInner {
 }
 
 fn is_sql_ident_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    crate::sql::bounds::lex::is_sql_ident_continue_char(c)
 }
 
 /// True when `pos` lies inside a SQL string/identifier literal or comment.
 ///
-/// Recognizes single-quoted strings, double-quoted identifiers, `--` line comments,
-/// and `/* */` block comments so qualify does not treat apostrophes/`--` inside them
-/// as string/comment toggles.
+/// Delegates to the shared DuckDB/PG-aware lexical scanner (`'...'`, `E'...'`,
+/// `$tag$...$tag$`, `"..."`, `--`, and nested `/* /* */ */`).
 fn inside_sql_string_or_comment(s: &str, pos: usize) -> bool {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut in_line_comment = false;
-    let mut in_block_comment = false;
-    let mut i = 0;
-    let bytes = s.as_bytes();
-    while i < pos && i < bytes.len() {
-        if in_line_comment {
-            if bytes[i] == b'\n' {
-                in_line_comment = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_block_comment {
-            if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                in_block_comment = false;
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if in_single {
-            if bytes[i] == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            if bytes[i] == b'"' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                    i += 2;
-                    continue;
-                }
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-        match bytes[i] {
-            b'\'' => {
-                in_single = true;
-                i += 1;
-            }
-            b'"' => {
-                in_double = true;
-                i += 1;
-            }
-            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
-                in_line_comment = true;
-                i += 2;
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                in_block_comment = true;
-                i += 2;
-            }
-            _ => i += 1,
-        }
-    }
-    in_single || in_double || in_line_comment || in_block_comment
+    crate::sql::bounds::lex::inside_sql_string_or_comment(s, pos)
 }
 
 fn replace_standalone_ident(s: &str, from: &str, to: &str) -> String {
@@ -491,6 +425,28 @@ impl Drop for InflightLeaderGuard {
 }
 
 fn clone_error_preserving_chain(err: &anyhow::Error) -> anyhow::Error {
+    // Preserve typed policy errors (`ReadOnlySqlError`, `SharedScopeError`) so
+    // coalesced follower waiters keep exact HTTP 400/403 status mapping.
+    let mut outer_contexts: Vec<String> = Vec::new();
+    let mut typed_root: Option<anyhow::Error> = None;
+    for cause in err.chain() {
+        if let Some(ro) = cause.downcast_ref::<crate::sql::ReadOnlySqlError>() {
+            typed_root = Some(anyhow::Error::from(ro.clone()));
+            break;
+        }
+        if let Some(shared) = cause.downcast_ref::<SharedScopeError>() {
+            typed_root = Some(anyhow::Error::from(shared.clone()));
+            break;
+        }
+        outer_contexts.push(cause.to_string());
+    }
+    if let Some(mut out) = typed_root {
+        for ctx in outer_contexts.into_iter().rev() {
+            out = out.context(ctx);
+        }
+        return out;
+    }
+
     let chain: Vec<String> = err.chain().map(ToString::to_string).collect();
     let mut iter = chain.into_iter().rev();
     let mut out = anyhow!(iter
@@ -552,15 +508,31 @@ impl QueryEngineInner {
     }
 
     pub(crate) async fn execute_query(self: &Arc<Self>, query: &str) -> Result<QueryResult> {
-        if sql_is_ducklake_mutating(query) {
+        self.execute_query_with_mode(query, false).await
+    }
+
+    pub(crate) async fn execute_read_only_query(
+        self: &Arc<Self>,
+        query: &str,
+    ) -> Result<QueryResult> {
+        crate::sql::validate_read_only_sql(query).map_err(|err| anyhow!(err))?;
+        self.execute_query_with_mode(query, true).await
+    }
+
+    async fn execute_query_with_mode(
+        self: &Arc<Self>,
+        query: &str,
+        read_only: bool,
+    ) -> Result<QueryResult> {
+        if !read_only && sql_is_ducklake_mutating(query) {
             let cancel_token = QueryCancelToken::new();
             let mut drop_guard = CancelOnDrop::new(cancel_token.clone());
-            let result = self.dispatch_query(query, cancel_token).await;
+            let result = self.dispatch_query(query, false, cancel_token).await;
             drop_guard.disarm();
             return result;
         }
 
-        let key = (sql_coalesce_key(query), query.to_string());
+        let key = (sql_coalesce_key(query), read_only, query.to_string());
         let (entry, rx, cancel_token, is_leader) = {
             let mut pending = lock_inflight_map(&self.inflight);
             let mut joined = None;
@@ -605,7 +577,9 @@ impl QueryEngineInner {
                     cancel_token: leader_token.clone(),
                     armed: true,
                 };
-                let result = inner.dispatch_query(&sql_owned, leader_token).await;
+                let result = inner
+                    .dispatch_query(&sql_owned, read_only, leader_token)
+                    .await;
                 {
                     let mut map = lock_inflight_map(&inner.inflight);
                     if map
@@ -640,6 +614,7 @@ impl QueryEngineInner {
     async fn dispatch_query(
         &self,
         query: &str,
+        read_only: bool,
         cancel_token: QueryCancelToken,
     ) -> Result<QueryResult> {
         let enqueued_at = std::time::Instant::now();
@@ -651,7 +626,7 @@ impl QueryEngineInner {
                 &self.core.workspace_id,
                 cancel_token,
                 move |slot, caller, token| {
-                    run_query_job(&core, slot, caller, &sql, enqueued_at, token)
+                    run_query_job(&core, slot, caller, &sql, read_only, enqueued_at, token)
                 },
             )
             .await?;
@@ -698,7 +673,10 @@ impl QueryEngineInner {
                 cancel_token,
                 move |slot, _, token| {
                     sqls.iter()
-                        .map(|sql| core.execute_on_slot_cancellable(slot, sql, token).result)
+                        .map(|sql| {
+                            core.execute_on_slot_cancellable(slot, sql, false, token)
+                                .result
+                        })
                         .collect()
                 },
             )
@@ -715,6 +693,7 @@ fn run_query_job(
     slot: &mut QuerySlot,
     caller: &QueryCaller,
     sql: &str,
+    read_only: bool,
     enqueued_at: std::time::Instant,
     cancel_token: &QueryCancelToken,
 ) -> QueryWorkerResponse {
@@ -734,7 +713,7 @@ fn run_query_job(
     }
     crate::self_monitoring::gauge_store::QUERY_WORKERS_BUSY.fetch_add(1, Ordering::Relaxed);
     let exec_start = std::time::Instant::now();
-    let mut timed = core.execute_on_slot_cancellable(slot, sql, cancel_token);
+    let mut timed = core.execute_on_slot_cancellable(slot, sql, read_only, cancel_token);
     let mut result = timed.result;
     let mut gate_elapsed = timed.gate_elapsed;
     let mut run_elapsed = timed.run_elapsed;
@@ -748,7 +727,7 @@ fn run_query_job(
                 && kind == Poison::Collateral
                 && !cancel_token.is_cancelled()
             {
-                timed = core.execute_on_slot_cancellable(slot, sql, cancel_token);
+                timed = core.execute_on_slot_cancellable(slot, sql, read_only, cancel_token);
                 result = timed.result;
                 gate_elapsed = timed.gate_elapsed;
                 run_elapsed = timed.run_elapsed;
@@ -841,6 +820,11 @@ impl QueryEngine {
     pub async fn execute_query(&self, query: &str) -> Result<QueryResult> {
         self.ensure_raw_sql_allowed()?;
         self.inner.execute_query(query).await
+    }
+
+    pub async fn execute_read_only_query(&self, query: &str) -> Result<QueryResult> {
+        self.ensure_raw_sql_allowed()?;
+        self.inner.execute_read_only_query(query).await
     }
 
     pub async fn execute_query_uninstrumented(&self, query: &str) -> Result<QueryResult> {
@@ -979,8 +963,8 @@ impl QueryEngine {
         self.execute_trusted(query).await
     }
 
-    pub async fn score_exists(&self, score_id: &str, timestamp: DateTime<Utc>) -> Result<bool> {
-        let window = QueryWindow::try_new(timestamp, timestamp).map_err(|e| anyhow!(e))?;
+    pub async fn score_exists(&self, score_id: &str, _timestamp: DateTime<Utc>) -> Result<bool> {
+        let window = crate::sql::bounds::score_idempotency_window();
         let query =
             crate::sql::lake_reads::score_exists(score_id, window).map_err(|e| anyhow!(e))?;
         let result = match self.execute_trusted(query).await {
@@ -1153,10 +1137,13 @@ impl DuckDBCore {
         &self,
         slot: &mut QuerySlot,
         query: &str,
+        read_only: bool,
         cancel_token: &QueryCancelToken,
     ) -> TimedExecute {
         match slot.session() {
-            Ok(session) => self.execute_query_on_state_cancellable(session, query, cancel_token),
+            Ok(session) => {
+                self.execute_query_on_state_cancellable(session, query, read_only, cancel_token)
+            }
             Err(err) => TimedExecute {
                 result: Err(err),
                 gate_elapsed: std::time::Duration::ZERO,
@@ -1168,13 +1155,14 @@ impl DuckDBCore {
     #[cfg(test)]
     fn execute_query_on_state(&self, state: &mut QuerySession, query: &str) -> TimedExecute {
         let token = QueryCancelToken::new();
-        self.execute_query_on_state_cancellable(state, query, &token)
+        self.execute_query_on_state_cancellable(state, query, false, &token)
     }
 
     fn execute_query_on_state_cancellable(
         &self,
         state: &mut QuerySession,
         query: &str,
+        read_only: bool,
         cancel_token: &QueryCancelToken,
     ) -> TimedExecute {
         // Catalog visibility: Postgres metadata is visible without reconnect.
@@ -1182,8 +1170,8 @@ impl DuckDBCore {
         // reattach or mem::forget connections after writes.
 
         let query_run = self.ducklake_inline_sql(query);
-        let is_mutating =
-            sql_needs_softprobe_txn_wrap(&query_run) || sql_is_ducklake_mutating(&query_run);
+        let is_mutating = !read_only
+            && (sql_needs_softprobe_txn_wrap(&query_run) || sql_is_ducklake_mutating(&query_run));
         let _interrupt_guard = if !is_mutating {
             match cancel_token.bind_interrupt(Arc::clone(&state.interrupt_handle)) {
                 Ok(guard) => Some(guard),
@@ -1199,8 +1187,38 @@ impl DuckDBCore {
             None
         };
 
-        // Optional query-worker fact-scan gate (`query.sql_gate`, default off).
+        // Optional query-worker fact-scan gate (`query.sql_gate`, default off)
+        // plus strict DuckDB parser verification for read-only `/v1/query/sql`.
         let gate_start = std::time::Instant::now();
+        if read_only {
+            let validated = match crate::sql::validate_read_only_sql(&query_run) {
+                Ok(v) => v,
+                Err(err) => {
+                    return TimedExecute {
+                        result: Err(anyhow!(err)),
+                        gate_elapsed: gate_start.elapsed(),
+                        run_elapsed: std::time::Duration::ZERO,
+                    };
+                }
+            };
+            if let Err(err) = crate::sql::verify_read_only_with_duckdb(
+                &state.conn,
+                validated.statement_for_parser_check(),
+            ) {
+                let err = if cancel_token.is_cancelled()
+                    || err.to_string().starts_with("Interrupt Error")
+                {
+                    anyhow!(QUERY_CANCELLED_MESSAGE)
+                } else {
+                    err
+                };
+                return TimedExecute {
+                    result: Err(err),
+                    gate_elapsed: gate_start.elapsed(),
+                    run_elapsed: std::time::Duration::ZERO,
+                };
+            }
+        }
         if self.config.query.sql_gate {
             if let Err(e) =
                 crate::sql::ensure_fact_scan_uses_timestamp_pruning(&state.conn, &query_run)
@@ -1226,7 +1244,7 @@ impl DuckDBCore {
         // DuckLake publishes snapshots only on COMMIT. SQL-API DML (harness materialize,
         // ad-hoc INSERT) must not leave orphan parquet invisible to Prom workers.
         // CALL expire/merge/cleanup must NOT be txn-wrapped (AC-N3).
-        if sql_needs_softprobe_txn_wrap(&query_run) {
+        if !read_only && sql_needs_softprobe_txn_wrap(&query_run) {
             let trimmed = query_run.trim().trim_end_matches(';');
             let batch = format!("BEGIN TRANSACTION;\n{trimmed};\nCOMMIT;");
             let query_start = std::time::Instant::now();
@@ -1249,7 +1267,7 @@ impl DuckDBCore {
                 run_elapsed: query_start.elapsed(),
             };
         }
-        if sql_is_ducklake_mutating(&query_run) {
+        if !read_only && sql_is_ducklake_mutating(&query_run) {
             // CALL / other mutating non-wrap path (expire, merge, cleanup, set_option).
             let trimmed = query_run.trim().trim_end_matches(';');
             let query_start = std::time::Instant::now();
@@ -1535,6 +1553,18 @@ mod tests {
             "double-quoted -- must not start a line comment: {out}"
         );
         assert!(out.contains(r#""col--name""#), "got {out}");
+    }
+
+    #[test]
+    fn replace_standalone_ident_preserves_dollar_backtick_and_non_ascii_identifiers() {
+        let traces = "softprobe.ducklake_softprobe_local.traces";
+        let s = "SELECT a$traces, traces$1, étraces, tracesé, `traces` FROM traces";
+        let out = replace_standalone_ident(s, "traces", traces);
+        assert_eq!(
+            out,
+            format!("SELECT a$traces, traces$1, étraces, tracesé, `traces` FROM {traces}"),
+            "identifier continuations ($, UTF-8) and backtick identifiers must not be rewritten"
+        );
     }
 
     #[test]
@@ -2160,7 +2190,7 @@ mod tests {
     #[test]
     fn inflight_leader_guard_cleans_up_map_and_notifies_waiters_on_abort() {
         let inflight: Arc<Mutex<InflightMap>> = Arc::new(Mutex::new(HashMap::new()));
-        let key: InflightKey = (sql_coalesce_key("SELECT 1"), "SELECT 1".to_string());
+        let key: InflightKey = (sql_coalesce_key("SELECT 1"), false, "SELECT 1".to_string());
         let (tx1, mut rx1) = oneshot::channel();
         let (tx2, mut rx2) = oneshot::channel();
         let cancel_token = QueryCancelToken::new();
@@ -2233,6 +2263,44 @@ mod tests {
             assert!(
                 kind.retryable,
                 "coalesced follower must preserve retryable 503 classification"
+            );
+        }
+    }
+
+    #[test]
+    fn fan_out_inflight_error_preserves_typed_policy_errors_for_all_waiters() {
+        let (tx1, mut rx1) = oneshot::channel();
+        let (tx2, mut rx2) = oneshot::channel();
+        let ro_err = anyhow::Error::from(crate::sql::ReadOnlySqlError::Forbidden(
+            "function `postgres_query`".into(),
+        ))
+        .context("execute read-only sql");
+        fan_out_inflight_result(vec![tx1, tx2], Err(ro_err));
+        for rx in [&mut rx1, &mut rx2] {
+            let err = rx.try_recv().expect("waiter").err().expect("error");
+            assert!(
+                err.chain()
+                    .any(|c| c.downcast_ref::<crate::sql::ReadOnlySqlError>().is_some()),
+                "coalesced waiter lost ReadOnlySqlError: {err:?}"
+            );
+        }
+
+        let (tx3, mut rx3) = oneshot::channel();
+        let (tx4, mut rx4) = oneshot::channel();
+        let shared_err = anyhow::Error::from(SharedScopeError::new(
+            SharedScopeErrorCode::RawSqlForbidden,
+            "raw SQL disabled",
+        ))
+        .context("execute workspace sql");
+        fan_out_inflight_result(vec![tx3, tx4], Err(shared_err));
+        for rx in [&mut rx3, &mut rx4] {
+            let err = rx.try_recv().expect("waiter").err().expect("error");
+            assert!(
+                err.chain().any(|c| {
+                    c.downcast_ref::<SharedScopeError>()
+                        .is_some_and(|e| e.code() == SharedScopeErrorCode::RawSqlForbidden)
+                }),
+                "coalesced waiter lost SharedScopeError: {err:?}"
             );
         }
     }

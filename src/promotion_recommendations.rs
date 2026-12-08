@@ -717,6 +717,15 @@ pub fn active_promoted_views(
     out
 }
 
+fn is_missing_table_error(err: &anyhow::Error, table: &str) -> bool {
+    let message = err.to_string();
+    let Some(first_line) = message.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return false;
+    };
+    let expected = format!("Table with name {table} does not exist");
+    first_line.starts_with("Catalog Error:") && first_line.contains(&expected)
+}
+
 pub async fn build_recommendations(
     ws: &WorkspaceContext,
     usage: &[TrackedAttributeUsage],
@@ -752,10 +761,13 @@ pub async fn build_recommendations(
             .collect();
         let stats_vec =
             match compile_attribute_stats_query(table.to_stats_table(), start_ns, end_ns, &keys) {
-                Ok(sql) => {
-                    let result = ws.query().execute_trusted(sql).await?;
-                    parse_stats_result(Some(&result), candidates.len())
-                }
+                Ok(sql) => match ws.query().execute_trusted(sql).await {
+                    Ok(result) => parse_stats_result(Some(&result), candidates.len()),
+                    Err(err) if is_missing_table_error(&err, table.as_str()) => {
+                        parse_stats_result(None, candidates.len())
+                    }
+                    Err(err) => return Err(err),
+                },
                 Err(_) => parse_stats_result(None, candidates.len()),
             };
 
@@ -1203,5 +1215,27 @@ columns:
         assert_eq!(m.target.tables, vec![TelemetryTable::Traces]);
         assert_eq!(m.columns.len(), 1);
         assert_eq!(m.columns[0].name, "attr_traces_only");
+    }
+
+    #[test]
+    fn missing_table_error_check_is_anchored_to_first_line_catalog_error() {
+        assert!(is_missing_table_error(
+            &anyhow::anyhow!("Catalog Error: Table with name traces does not exist!"),
+            "traces"
+        ));
+        assert!(!is_missing_table_error(
+            &anyhow::anyhow!("Catalog Error: Table with name traces does not exist!"),
+            "logs"
+        ));
+        assert!(!is_missing_table_error(
+            &anyhow::anyhow!("Catalog Error: Table with name ducklake_table does not exist!"),
+            "traces"
+        ));
+        assert!(!is_missing_table_error(
+            &anyhow::anyhow!(
+                "Binder Error: column missing\nLINE 2: SELECT attributes['Catalog Error: Table with name traces does not exist']"
+            ),
+            "traces"
+        ));
     }
 }

@@ -577,6 +577,30 @@ fn map_execute_result_maps_missing_optional_table() {
 fn map_execute_result_preserves_non_optional_errors() {
     let err = anyhow::anyhow!("Catalog Error: Table with name spans does not exist!");
     assert!(super::map_execute_result(Err(err)).is_err());
+
+    let policy_err = anyhow::Error::from(crate::sql::ReadOnlySqlError::Forbidden(
+        "Catalog Error: Table with name traces does not exist".into(),
+    ));
+    assert!(super::map_missing_optional_table(policy_err)
+        .err()
+        .expect("policy error must not be swallowed")
+        .downcast_ref::<crate::sql::ReadOnlySqlError>()
+        .is_some());
+
+    let shared_err = anyhow::Error::from(crate::workspace_scope::SharedScopeError::new(
+        crate::workspace_scope::SharedScopeErrorCode::RawSqlForbidden,
+        "Catalog Error: Table with name traces does not exist",
+    ));
+    assert!(super::map_missing_optional_table(shared_err)
+        .err()
+        .expect("shared scope error must not be swallowed")
+        .downcast_ref::<crate::workspace_scope::SharedScopeError>()
+        .is_some());
+
+    let multiline_binder = anyhow::anyhow!(
+        "Binder Error: missing col\nLINE 2: 'Catalog Error: Table with name traces does not exist'"
+    );
+    assert!(super::map_missing_optional_table(multiline_binder).is_err());
 }
 
 #[test]
@@ -614,4 +638,463 @@ fn openapi_session_search_request_matches_rust_dto_and_reexport() {
         req.order_by,
         crate::session_summary::list_query::SessionOrderBy::StartTime
     );
+}
+
+#[cfg(test)]
+mod query_score_and_promotion_tests {
+    use super::*;
+    use crate::models::{Score, ScoreDataType, ScoreSource, Span};
+    use crate::promotion_recommendations::{RecommendationSource, RecommendationTable, UsageKind};
+    use chrono::Utc;
+    use std::collections::HashMap;
+
+    async fn post_sql(router: &axum::Router, sql: &str) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/query/sql")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "sql": sql }).to_string()))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.expect("query sql");
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        let json = serde_json::from_slice(&body).expect("json body");
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn unit_query_sql_enforces_strict_read_only_policy() {
+        let (router, _t) = crate::test_support::local_router().await.expect("router");
+
+        for valid_sql in [
+            "SELECT 1 AS n",
+            "WITH x AS (SELECT 1 AS n) SELECT * FROM x",
+            "WITH query AS (SELECT 1 AS n) SELECT * FROM query",
+            "DESCRIBE SELECT 1 AS n",
+            "DESC SELECT 1 AS n",
+            "SHOW TABLES",
+            "SUMMARIZE SELECT 1 AS n",
+            "VALUES (1, 'ok')",
+            "EXPLAIN (SELECT 1)",
+            "EXPLAIN ( (SELECT 1) )",
+            "EXPLAIN /* c */ (FORMAT JSON) SELECT 1",
+            "EXPLAIN (/* ) */ FORMAT JSON) SELECT 1",
+            "EXPLAIN (FORMAT JSON) (SELECT 1)",
+            "EXPLAIN ANALYZE (FORMAT JSON) SELECT 1",
+            "SELECT 1 AS a$x$",
+            "SELECT 1 AS `a;b`",
+            "SELECT $é$hello;world$é$ AS utf8_dollar",
+            "SELECT TRIM('x' FROM 'xyz')",
+            "SELECT TRIM(BOTH 'x' FROM 'xyz')",
+            "SELECT SUBSTRING('abcdef' FROM 3 FOR 2)",
+            "SELECT EXTRACT(YEAR FROM TIMESTAMP '2026-01-01 00:00:00')",
+            "SELECT a.json FROM (SELECT 1 AS json) a",
+            "SELECT 'a', 'b'",
+            "SELECT * FROM information_schema.tables",
+            "/* leading comment */ SELECT 'DROP TABLE traces; DELETE FROM traces' AS msg;",
+            "-- comment\nSELECT 1; -- trailing comment",
+        ] {
+            let (status, body) = post_sql(&router, valid_sql).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "expected 200 OK for valid read-only SQL `{valid_sql}`, got {status} {body}"
+            );
+            assert!(body["columns"].is_array(), "missing columns: {body}");
+        }
+
+        for comment_only in ["", "   ", "-- comment only", "/* block only */"] {
+            let (status, body) = post_sql(&router, comment_only).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "expected 400 BAD_REQUEST for empty/comment-only SQL `{comment_only}`, got {status} {body}"
+            );
+        }
+
+        for forbidden_sql in [
+            "CREATE TABLE pwn (id INT)",
+            "INSERT INTO traces VALUES (1)",
+            "UPDATE traces SET app_id = 'pwn'",
+            "DELETE FROM traces",
+            "DROP TABLE traces",
+            "ALTER TABLE traces ADD COLUMN pwn VARCHAR",
+            "TRUNCATE traces",
+            "COPY (SELECT 1) TO '/tmp/pwn.csv'",
+            "ATTACH ':memory:' AS pwn",
+            "PRAGMA version",
+            "SET threads = 1",
+            "SELECT 1; DROP TABLE traces",
+            "/* c */ DROP TABLE traces",
+            "WITH x AS (SELECT 1) INSERT INTO traces SELECT * FROM x",
+            "EXPLAIN DELETE FROM traces",
+            "EXPLAIN (DELETE FROM traces)",
+            "EXPLAIN ANALYZE DELETE FROM traces",
+            r#"SELECT * FROM "postgres_execute"('pg', 'DROP TABLE x')"#,
+            "SELECT * FROM `postgres_execute`('pg', 'SELECT 1')",
+            "SELECT * FROM postgres_query('pg', 'SELECT 1')",
+            "SELECT * FROM query('SELECT 1')",
+            "SELECT ('SELECT 1').query()",
+            "SELECT * FROM query_table('traces')",
+            "SELECT * FROM json_execute_serialized_sql('{}')",
+            "SELECT getenv('HOME')",
+            "SELECT ('HOME').getenv()",
+            "SELECT * FROM enable_logging()",
+            "SELECT * FROM checkpoint()",
+            "SELECT * FROM duckdb_logs()",
+            "SELECT * FROM duckdb_variables()",
+            "SELECT * FROM duckdb_external_resources()",
+            "SELECT * FROM duckdb_external_resource_types()",
+            "SELECT * FROM duckdb_log_contexts()",
+            "SELECT * FROM duckdb_profiling_settings()",
+            "SELECT sleep_ms(1000)",
+            "SELECT pg_sleep(1)",
+            "SELECT * FROM arrow_scan(0, 0, 0)",
+            "SELECT * FROM read_text('/etc/passwd')",
+            "FROM '/etc/passwd'",
+            "SELECT * FROM '/etc/passwd'",
+            "SELECT * FROM 'Makefile'",
+            "SELECT * FROM ('Makefile')",
+            "SHOW 'Makefile'",
+            "SELECT * FROM (TABLE 'Makefile')",
+            "WITH x AS (TABLE 'Makefile') SELECT * FROM x",
+            "DESCRIBE TABLE 'Makefile'",
+            "SUMMARIZE TABLE 'Makefile'",
+            r#"SELECT name, version FROM "packages/thelake-explorer/package".json"#,
+            "SELECT name, version FROM package.json",
+            "SELECT * FROM `packages/thelake-explorer/package`.json",
+            r#"DESCRIBE "packages/thelake-explorer/package".json"#,
+            r#"TABLE "packages/thelake-explorer/package".json"#,
+            r#"SHOW "packages/thelake-explorer/package".json"#,
+            r#"SELECT * FROM "http://169.254.169.254/latest/meta-data/iam".json"#,
+            r#"SELECT * FROM "s3://bucket/key".parquet"#,
+            "SELECT * FROM duckdb_secrets()",
+            "SELECT * FROM duckdb_databases()",
+            "SELECT * FROM duckdb_databases",
+            "SELECT * FROM pragma_database_list",
+            "SELECT * FROM pg_settings",
+            "SELECT * FROM pg_tables",
+            "SELECT * FROM sqlite_master",
+            "SELECT current_setting('threads')",
+            "SELECT * FROM __ducklake_metadata_main.ducklake_table",
+            "SHOW DATABASES",
+            r#"SHOW "DATABASES""#,
+            "SELECT * FROM (SHOW DATABASES)",
+            "WITH x AS (SHOW DATABASES) SELECT * FROM x",
+            "SELECT 1 AS a$x$; DROP TABLE traces; SELECT 1 AS b$x$",
+            "SELECT 1 AS é$x$; DROP TABLE traces; SELECT 1 AS é$x$",
+            "SELECT 1 AS `a'`; DROP TABLE traces; SELECT 1 AS `'b`",
+        ] {
+            let (status, body) = post_sql(&router, forbidden_sql).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "expected 403 FORBIDDEN for write/smuggled SQL `{forbidden_sql}`, got {status} {body}"
+            );
+            assert!(
+                body["error"].is_string(),
+                "expected JSON error string for `{forbidden_sql}`, got {body}"
+            );
+        }
+
+        let (check_status, check_body) = post_sql(
+            &router,
+            "SELECT COUNT(*)::BIGINT FROM duckdb_tables() WHERE table_name = 'pwn'",
+        )
+        .await;
+        assert_eq!(check_status, StatusCode::OK, "check body: {check_body}");
+        assert_eq!(check_body["rows"][0][0], json!(0));
+    }
+
+    #[tokio::test]
+    async fn unit_score_create_is_idempotent_across_different_timestamps() {
+        let (router, state, _t) = local_router_and_state().await.expect("router");
+
+        let first_req = Request::builder()
+            .method("POST")
+            .uri("/v1/scores")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "score_id": "score-py-001",
+                    "timestamp": "2026-12-08T05:00:00.100Z",
+                    "trace_id": "trace-py-001",
+                    "session_id": "sess-py-001",
+                    "name": "correctness",
+                    "data_type": "numeric",
+                    "numeric_value": 0.9,
+                    "source": "api",
+                    "metadata": { "sdk": "python" }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let first_resp = router
+            .clone()
+            .oneshot(first_req)
+            .await
+            .expect("first score");
+        assert_eq!(first_resp.status(), StatusCode::CREATED);
+
+        let second_req = Request::builder()
+            .method("POST")
+            .uri("/v1/scores")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "score_id": "score-py-001",
+                    "timestamp": "2026-12-08T05:00:02.900Z",
+                    "trace_id": "trace-py-001",
+                    "session_id": "sess-py-001",
+                    "name": "correctness",
+                    "data_type": "numeric",
+                    "numeric_value": 0.2,
+                    "source": "api",
+                    "metadata": { "sdk": "python" }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let second_resp = router
+            .clone()
+            .oneshot(second_req)
+            .await
+            .expect("second score");
+        assert_eq!(second_resp.status(), StatusCode::OK);
+
+        // Also exercise the write-side dedupe path directly with a third timestamp to
+        // prove concurrent races cannot append a duplicate row.
+        let ws = state.workspace_for_id("").await.expect("default workspace");
+        ws.ingest()
+            .add_scores(vec![Score {
+                score_id: "score-py-001".to_string(),
+                timestamp: chrono::DateTime::parse_from_rfc3339("2026-12-09T12:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+                trace_id: Some("trace-py-001".to_string()),
+                span_id: None,
+                session_id: Some("sess-py-001".to_string()),
+                name: "correctness".to_string(),
+                data_type: ScoreDataType::Numeric,
+                numeric_value: Some(0.1),
+                string_value: None,
+                boolean_value: None,
+                source: ScoreSource::Api,
+                comment: None,
+                config_id: None,
+                author_id: None,
+                metadata: HashMap::new(),
+                workspace_id: None,
+            }])
+            .await
+            .expect("direct add_scores");
+
+        let (status, body) = post_sql(
+            &router,
+            "SELECT COUNT(*)::BIGINT, MIN(numeric_value) FROM scores WHERE score_id = 'score-py-001'",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "query scores: {body}");
+        assert_eq!(body["rows"][0][0], json!(1));
+        assert_eq!(body["rows"][0][1], json!(0.9));
+
+        // Out-of-range TIMESTAMP_NS timestamps (including exact boundary +/- 1s)
+        // must be rejected with HTTP 400.
+        for bad_ts in [
+            "3000-01-01T00:00:00Z",
+            "1677-09-21T23:59:59Z",
+            "2262-04-11T00:00:01Z",
+        ] {
+            let overflow_req = Request::builder()
+                .method("POST")
+                .uri("/v1/scores")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "score_id": "score-overflow-001",
+                        "timestamp": bad_ts,
+                        "trace_id": "trace-py-001",
+                        "session_id": "sess-py-001",
+                        "name": "correctness",
+                        "data_type": "numeric",
+                        "numeric_value": 0.5,
+                        "source": "api"
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let overflow_resp = router
+                .clone()
+                .oneshot(overflow_req)
+                .await
+                .expect("overflow");
+            assert_eq!(
+                overflow_resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 BAD_REQUEST for {bad_ts}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unit_score_create_concurrent_writes_produce_single_row() {
+        let (router, state, _t) = local_router_and_state().await.expect("router");
+        let ws = state.workspace_for_id("").await.expect("default workspace");
+
+        let make_score = |ts: &str, value: f64| Score {
+            score_id: "score-concurrent-001".to_string(),
+            timestamp: chrono::DateTime::parse_from_rfc3339(ts)
+                .unwrap()
+                .with_timezone(&Utc),
+            trace_id: Some("trace-conc-1".to_string()),
+            span_id: None,
+            session_id: Some("sess-conc-1".to_string()),
+            name: "correctness".to_string(),
+            data_type: ScoreDataType::Numeric,
+            numeric_value: Some(value),
+            string_value: None,
+            boolean_value: None,
+            source: ScoreSource::Api,
+            comment: None,
+            config_id: None,
+            author_id: None,
+            metadata: HashMap::new(),
+            workspace_id: None,
+        };
+
+        let (r1, r2, r3, r4) = tokio::join!(
+            ws.ingest()
+                .add_scores(vec![make_score("2026-12-08T05:00:00.100Z", 0.9)]),
+            ws.ingest()
+                .add_scores(vec![make_score("2026-12-08T05:00:01.200Z", 0.8)]),
+            ws.ingest()
+                .add_scores(vec![make_score("2026-12-08T05:00:02.300Z", 0.7)]),
+            ws.ingest()
+                .add_scores(vec![make_score("2026-12-08T05:00:03.400Z", 0.6)]),
+        );
+        r1.expect("concurrent write 1");
+        r2.expect("concurrent write 2");
+        r3.expect("concurrent write 3");
+        r4.expect("concurrent write 4");
+
+        let (status, body) = post_sql(
+            &router,
+            "SELECT COUNT(*)::BIGINT FROM scores WHERE score_id = 'score-concurrent-001'",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "query scores: {body}");
+        assert_eq!(body["rows"][0][0], json!(1));
+    }
+
+    #[tokio::test]
+    async fn unit_promotions_recommendations_executes_against_traces_schema() {
+        let (router, state, _t) = local_router_and_state().await.expect("router");
+        let auth = test_auth();
+        provision_test_scope(&state, &auth.workspace_id).await;
+        let ws = state.workspace_for_auth(&auth).await.expect("workspace");
+
+        let now = Utc::now();
+        let mut attrs = HashMap::new();
+        attrs.insert("tenant.tier".to_string(), "enterprise".to_string());
+        attrs.insert("db.update.count".to_string(), "7".to_string());
+        attrs.insert("cache.load.ms".to_string(), "12.5".to_string());
+        attrs.insert("softprobe.sdk.version".to_string(), "1.2.3".to_string());
+        ws.ingest()
+            .add_spans(
+                vec![Span {
+                    session_id: "sess-promo-1".to_string(),
+                    trace_id: "trace-promo-1".to_string(),
+                    span_id: "span-promo-1".to_string(),
+                    parent_span_id: None,
+                    app_id: "promo-app".to_string(),
+                    organization_id: None,
+                    workspace_id: None,
+                    agent_id: None,
+                    agent_name: None,
+                    message_type: "INTERNAL".to_string(),
+                    span_kind: Some("INTERNAL".to_string()),
+                    timestamp: now,
+                    end_timestamp: Some(now + chrono::Duration::milliseconds(50)),
+                    attributes: attrs,
+                    resource_attributes: HashMap::new(),
+                    events: Vec::new(),
+                    status_code: Some("OK".to_string()),
+                    status_message: None,
+                    http_request_method: None,
+                    http_request_path: None,
+                    http_request_headers: None,
+                    http_request_body: None,
+                    http_response_status_code: None,
+                    http_response_headers: None,
+                    http_response_body: None,
+                }],
+                0,
+            )
+            .await
+            .expect("ingest span");
+        ws.ingest().force_flush_spans().await.expect("flush spans");
+
+        state.workspaces.promotion_usage().record(
+            &auth.workspace_id,
+            RecommendationTable::Traces,
+            RecommendationSource::Attribute,
+            "tenant.tier",
+            UsageKind::Filter,
+        );
+        state.workspaces.promotion_usage().record(
+            &auth.workspace_id,
+            RecommendationTable::Traces,
+            RecommendationSource::Attribute,
+            "db.update.count",
+            UsageKind::Filter,
+        );
+        state.workspaces.promotion_usage().record(
+            &auth.workspace_id,
+            RecommendationTable::Traces,
+            RecommendationSource::Attribute,
+            "cache.load.ms",
+            UsageKind::Filter,
+        );
+        state.workspaces.promotion_usage().record(
+            &auth.workspace_id,
+            RecommendationTable::Traces,
+            RecommendationSource::Attribute,
+            "softprobe.sdk.version",
+            UsageKind::Filter,
+        );
+
+        let mut req = Request::builder()
+            .method("GET")
+            .uri("/v1/promotions/recommendations")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(auth);
+
+        let resp = router
+            .oneshot(req)
+            .await
+            .expect("promotion recommendations");
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(status, StatusCode::OK, "recommendations failed: {json}");
+        let recs = json["recommendations"]
+            .as_array()
+            .expect("recommendations array");
+        for expected_key in [
+            "tenant.tier",
+            "db.update.count",
+            "cache.load.ms",
+            "softprobe.sdk.version",
+        ] {
+            assert!(
+                recs.iter().any(|rec| rec["attributeKey"] == expected_key),
+                "expected recommendation for {expected_key}, got {json}"
+            );
+        }
+    }
 }

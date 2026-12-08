@@ -21,8 +21,8 @@ pub enum ScoreSource {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-/// A score event. Deduplication identity is `(score_id, timestamp)` and also
-/// includes the authenticated tenant in shared workspace mode.
+/// A score event. Deduplication identity is `score_id` (scoped to the
+/// authenticated tenant in shared workspace mode).
 pub struct Score {
     pub score_id: String,
     pub timestamp: DateTime<Utc>,
@@ -49,6 +49,11 @@ impl Score {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.score_id.trim().is_empty() {
             return Err("score_id cannot be empty");
+        }
+        if self.timestamp < crate::sql::bounds::timestamp_ns_min()
+            || self.timestamp > crate::sql::bounds::timestamp_ns_max()
+        {
+            return Err("timestamp out of supported TIMESTAMP_NS range");
         }
         if self.name.trim().is_empty() {
             return Err("name cannot be empty");
@@ -153,5 +158,42 @@ mod tests {
             score.validate(),
             Err("score value does not match data_type")
         );
+    }
+
+    #[test]
+    fn enforces_unified_timestamp_ns_bounds() {
+        use chrono::TimeZone;
+        let mut score = numeric_score();
+
+        for rejected in [
+            Utc.with_ymd_and_hms(3000, 1, 1, 0, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(1600, 1, 1, 0, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(1677, 9, 21, 23, 59, 59).unwrap(),
+            Utc.with_ymd_and_hms(2262, 4, 11, 0, 0, 1).unwrap(),
+            DateTime::<Utc>::from_timestamp_nanos(i64::MIN),
+            DateTime::<Utc>::from_timestamp_nanos(i64::MIN + 1),
+            DateTime::<Utc>::from_timestamp_nanos(i64::MAX),
+        ] {
+            score.timestamp = rejected;
+            assert_eq!(
+                score.validate(),
+                Err("timestamp out of supported TIMESTAMP_NS range"),
+                "expected rejection for {rejected}"
+            );
+        }
+
+        for accepted in [
+            Utc.with_ymd_and_hms(1677, 9, 22, 0, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(1677, 10, 1, 0, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2262, 3, 1, 0, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2262, 4, 11, 0, 0, 0).unwrap(),
+        ] {
+            score.timestamp = accepted;
+            assert_eq!(
+                score.validate(),
+                Ok(()),
+                "expected acceptance for {accepted}"
+            );
+        }
     }
 }

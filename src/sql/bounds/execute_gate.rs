@@ -1,96 +1,39 @@
 //! D12: require partition-prunable timestamp predicates on fact scans.
 
 const FORBIDDEN_TIME_COLUMNS: &[&str] = &["record_date", "event_date", "window_ts"];
+pub(crate) const EXPLAIN_KEYWORD: &str = "EXPLAIN";
 
 /// Replace string literals and comments with spaces while preserving quoted
 /// identifiers and statement punctuation. Gate matching must inspect SQL code,
 /// not example text or a timestamp-looking value in a string.
 fn code_view(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = bytes.to_vec();
-    let mut i = 0;
-    let mut single = false;
-    let mut line_comment = false;
-    let mut block_comment = false;
-    while i < bytes.len() {
-        if line_comment {
-            if bytes[i] == b'\n' {
-                line_comment = false;
-            } else {
-                out[i] = b' ';
-            }
-            i += 1;
-            continue;
-        }
-        if block_comment {
-            if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                out[i] = b' ';
-                out[i + 1] = b' ';
-                i += 2;
-                block_comment = false;
-            } else {
-                out[i] = b' ';
-                i += 1;
-            }
-            continue;
-        }
-        if single {
-            out[i] = b' ';
-            if bytes[i] == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    out[i + 1] = b' ';
-                    i += 2;
-                    continue;
-                }
-                single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'\'' {
-            out[i] = b' ';
-            single = true;
-            i += 1;
-        } else if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            out[i] = b' ';
-            out[i + 1] = b' ';
-            line_comment = true;
-            i += 2;
-        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            out[i] = b' ';
-            out[i + 1] = b' ';
-            block_comment = true;
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    String::from_utf8(out).expect("SQL is UTF-8")
+    crate::sql::bounds::lex::blank_sql_literals_and_comments(sql)
 }
 
-/// Blank quoted identifiers for clause-keyword recognition. They remain in
-/// `code_view` for table-name matching but must not manufacture WHERE/ORDER BY.
+/// Blank quoted identifiers (`"..."` and `` `...` ``) for clause-keyword
+/// recognition. They remain in `code_view` for table-name matching but must not
+/// manufacture WHERE/ORDER BY.
 fn keyword_view(sql: &str) -> String {
     let mut out = code_view(sql).into_bytes();
-    let mut quoted = false;
+    let mut quote: Option<u8> = None;
     let mut i = 0;
     while i < out.len() {
-        if quoted {
-            if out[i] == b'"' && out.get(i + 1) == Some(&b'"') {
+        if let Some(q) = quote {
+            if out[i] == q && out.get(i + 1) == Some(&q) {
                 out[i] = b' ';
                 out[i + 1] = b' ';
                 i += 2;
                 continue;
             }
-            if out[i] == b'"' {
+            if out[i] == q {
                 out[i] = b' ';
-                quoted = false;
+                quote = None;
             } else if out[i] != b'\n' {
                 out[i] = b' ';
             }
-        } else if out[i] == b'"' {
+        } else if out[i] == b'"' || out[i] == b'`' {
+            quote = Some(out[i]);
             out[i] = b' ';
-            quoted = true;
         }
         i += 1;
     }
@@ -98,74 +41,7 @@ fn keyword_view(sql: &str) -> String {
 }
 
 fn statements(sql: &str) -> Vec<&str> {
-    let bytes = sql.as_bytes();
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut i = 0;
-    let mut single = false;
-    let mut double = false;
-    let mut line_comment = false;
-    let mut block_comment = false;
-    while i < bytes.len() {
-        if line_comment {
-            if bytes[i] == b'\n' {
-                line_comment = false;
-            }
-            i += 1;
-            continue;
-        }
-        if block_comment {
-            if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                block_comment = false;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if single {
-            if bytes[i] == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    i += 2;
-                    continue;
-                }
-                single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if double {
-            if bytes[i] == b'"' {
-                if bytes.get(i + 1) == Some(&b'"') {
-                    i += 2;
-                    continue;
-                }
-                double = false;
-            }
-            i += 1;
-            continue;
-        }
-        match bytes[i] {
-            b'\'' => single = true,
-            b'"' => double = true,
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                line_comment = true;
-                i += 1;
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                block_comment = true;
-                i += 1;
-            }
-            b';' => {
-                out.push(&sql[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    out.push(&sql[start..]);
-    out
+    crate::sql::bounds::lex::split_sql_statements(sql)
 }
 
 /// Allowlisted infra / DDL that is not a fact scan.
@@ -210,7 +86,7 @@ pub fn is_allowlisted_infra(sql: &str) -> bool {
 
 pub fn names_fact_table(sql: &str) -> bool {
     let words = code_view(sql)
-        .replace('"', "")
+        .replace(['"', '`'], "")
         .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
         .map(str::to_ascii_lowercase)
         .collect::<Vec<_>>();
@@ -369,6 +245,7 @@ fn is_non_scanning_statement(upper: &str) -> bool {
         "COMMIT",
         "CREATE ",
         "DETACH ",
+        "DESC ",
         "DESCRIBE ",
         "DROP ",
         "IMPORT ",
@@ -395,31 +272,88 @@ fn is_zero_row_probe(sql: &str) -> bool {
     words.ends_with(&["LIMIT", "0"])
 }
 
+fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    pos
+}
+
+/// Extract the first leading SQL keyword from `code_upper` (already comment/literal
+/// blanked), stripping any interleaved `(` and ASCII whitespace (e.g. `(( (SELECT ...`).
+fn first_keyword_ignoring_leading_parens(code_upper: &str) -> Option<&str> {
+    let mut rest = code_upper;
+    loop {
+        let trimmed = rest.trim_start();
+        if let Some(after_paren) = trimmed.strip_prefix('(') {
+            rest = after_paren;
+            continue;
+        }
+        return trimmed
+            .split(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '(' | ')' | ';'))
+            .next()
+            .filter(|word| !word.is_empty());
+    }
+}
+
 fn query_for_explain(sql: &str) -> Option<&str> {
     let trimmed = sql.trim();
     let code = code_view(trimmed);
     let upper = code.to_ascii_uppercase();
-    let query = if upper.trim_start().starts_with("EXPLAIN ") {
-        let offset = upper.find("EXPLAIN")? + "EXPLAIN".len();
-        let mut rest = trimmed[offset..].trim_start();
-        if rest.starts_with('(') {
-            let close = rest.find(')')?;
-            rest = rest[close + 1..].trim_start();
-        } else if rest.to_ascii_uppercase().starts_with("ANALYZE ") {
-            rest = rest["ANALYZE".len()..].trim_start();
+    let bytes = upper.as_bytes();
+    let mut pos = skip_ascii_ws(bytes, 0);
+
+    let has_explain_prefix = upper[pos..]
+        .strip_prefix(EXPLAIN_KEYWORD)
+        .is_some_and(|after| {
+            after
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_whitespace() || ch == '(')
+        });
+
+    let query = if has_explain_prefix {
+        pos = skip_ascii_ws(bytes, pos + EXPLAIN_KEYWORD.len());
+        let mut saw_option_list = false;
+        loop {
+            if upper[pos..].strip_prefix("ANALYZE").is_some_and(|after| {
+                after
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_whitespace() || ch == '(')
+            }) {
+                pos = skip_ascii_ws(bytes, pos + "ANALYZE".len());
+                continue;
+            }
+            if !saw_option_list && bytes.get(pos) == Some(&b'(') {
+                let inner_first = first_keyword_ignoring_leading_parens(&upper[pos..]);
+                if matches!(
+                    inner_first,
+                    Some("SELECT" | "WITH" | "VALUES" | "TABLE" | "FROM")
+                ) {
+                    break;
+                }
+                let close = matching_close_paren(&upper, pos)?;
+                pos = skip_ascii_ws(bytes, close + 1);
+                saw_option_list = true;
+                continue;
+            }
+            break;
         }
-        rest
+        trimmed.get(pos..)?.trim_start()
     } else {
         trimmed
     };
-    let query_code = code_view(query);
-    let first_keyword = query_code.split_whitespace().next()?.to_ascii_uppercase();
-    if matches!(first_keyword.as_str(), "COPY" | "CREATE" | "ANALYZE") {
+
+    let query_code = code_view(query).to_ascii_uppercase();
+    let first_keyword = first_keyword_ignoring_leading_parens(&query_code)?;
+    if matches!(first_keyword, "COPY" | "CREATE" | "ANALYZE") {
         return Some(query);
     }
     [
         "SELECT",
         "WITH",
+        "VALUES",
         "TABLE",
         "FROM",
         "INSERT",
@@ -430,8 +364,136 @@ fn query_for_explain(sql: &str) -> Option<&str> {
         "PIVOT",
         "ANALYZE",
     ]
-    .contains(&first_keyword.as_str())
+    .contains(&first_keyword)
     .then_some(query)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GateToken {
+    Word(String),
+    QuotedIdent(String),
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Comma,
+    Dot,
+    Other,
+}
+
+fn tokenize_gate_code(code: &str) -> Vec<GateToken> {
+    let bytes = code.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = code[i..].chars().next().expect("valid utf-8");
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+            continue;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'`' {
+            let quote = bytes[i];
+            i += 1;
+            let mut text = String::new();
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    if bytes.get(i + 1) == Some(&quote) {
+                        text.push(quote as char);
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let c = code[i..].chars().next().expect("valid utf-8");
+                text.push(c);
+                i += c.len_utf8();
+            }
+            tokens.push(GateToken::QuotedIdent(text));
+            continue;
+        }
+        if crate::sql::bounds::lex::is_sql_ident_start(bytes[i]) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && crate::sql::bounds::lex::is_sql_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            tokens.push(GateToken::Word(code[start..i].to_string()));
+            continue;
+        }
+        let tok = match bytes[i] {
+            b'(' => {
+                i += 1;
+                GateToken::LParen
+            }
+            b')' => {
+                i += 1;
+                GateToken::RParen
+            }
+            b'[' => {
+                i += 1;
+                GateToken::LBracket
+            }
+            b']' => {
+                i += 1;
+                GateToken::RBracket
+            }
+            b'{' => {
+                i += 1;
+                GateToken::LBrace
+            }
+            b'}' => {
+                i += 1;
+                GateToken::RBrace
+            }
+            b',' => {
+                i += 1;
+                GateToken::Comma
+            }
+            b'.' => {
+                i += 1;
+                GateToken::Dot
+            }
+            _ => {
+                i += ch.len_utf8();
+                GateToken::Other
+            }
+        };
+        tokens.push(tok);
+    }
+    tokens
+}
+
+fn gate_token_ident(tok: &GateToken) -> Option<&str> {
+    match tok {
+        GateToken::Word(w) | GateToken::QuotedIdent(w) => Some(w.as_str()),
+        _ => None,
+    }
+}
+
+fn relation_at_is_fact_table(tokens: &[GateToken], start_idx: usize) -> bool {
+    let mut cur = start_idx;
+    loop {
+        match tokens.get(cur) {
+            Some(GateToken::LParen) => cur += 1,
+            Some(GateToken::Word(w)) if w.eq_ignore_ascii_case("ONLY") => cur += 1,
+            _ => break,
+        }
+    }
+    let mut last_segment: Option<&str> = None;
+    while let Some(seg) = tokens.get(cur).and_then(gate_token_ident) {
+        last_segment = Some(seg);
+        if matches!(tokens.get(cur + 1), Some(GateToken::Dot)) {
+            cur += 2;
+        } else {
+            break;
+        }
+    }
+    last_segment.is_some_and(|name| {
+        crate::sql::schema::fact_table_specs().any(|spec| spec.name.eq_ignore_ascii_case(name))
+    })
 }
 
 fn has_fact_table_source(sql: &str) -> bool {
@@ -439,61 +501,118 @@ fn has_fact_table_source(sql: &str) -> bool {
 }
 
 fn fact_table_source_count(sql: &str) -> usize {
-    let lower = code_view(sql).replace('"', "").to_ascii_lowercase();
-    crate::sql::schema::fact_table_specs()
-        .map(|table| {
-            ["from", "join"]
-                .iter()
-                .map(|keyword| {
-                    lower
-                        .match_indices(keyword)
-                        .filter(|(start, _)| {
-                            let before_ok = *start == 0
-                                || !lower.as_bytes()[*start - 1].is_ascii_alphanumeric()
-                                    && lower.as_bytes()[*start - 1] != b'_';
-                            let after_keyword = *start + keyword.len();
-                            let keyword_boundary = after_keyword == lower.len()
-                                || !lower.as_bytes()[after_keyword].is_ascii_alphanumeric()
-                                    && lower.as_bytes()[after_keyword] != b'_';
-                            if !(before_ok && keyword_boundary) {
-                                return false;
+    let code = code_view(sql);
+    let tokens = tokenize_gate_code(&code);
+    // Per-nesting-depth state: `(inside_scalar_from_fn, inside_from_clause)`.
+    let mut scope_stack: Vec<(bool, bool)> = vec![(false, false)];
+    let mut count = 0usize;
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        let prev = idx.checked_sub(1).map(|p| &tokens[p]);
+        match tok {
+            GateToken::LParen => {
+                let is_scalar_from = prev.and_then(gate_token_ident).is_some_and(|name| {
+                    matches!(
+                        name.to_ascii_uppercase().as_str(),
+                        "EXTRACT"
+                            | "TRIM"
+                            | "BTRIM"
+                            | "LTRIM"
+                            | "RTRIM"
+                            | "SUBSTRING"
+                            | "SUBSTR"
+                            | "OVERLAY"
+                    )
+                });
+                scope_stack.push((is_scalar_from, false));
+            }
+            GateToken::LBracket | GateToken::LBrace => {
+                scope_stack.push((false, false));
+            }
+            GateToken::RParen | GateToken::RBracket | GateToken::RBrace => {
+                if scope_stack.len() > 1 {
+                    scope_stack.pop();
+                }
+            }
+            GateToken::Comma => {
+                if scope_stack.last().is_some_and(|&(_, in_from)| in_from)
+                    && relation_at_is_fact_table(&tokens, idx + 1)
+                {
+                    count += 1;
+                }
+            }
+            GateToken::Word(word) if !matches!(prev, Some(GateToken::Dot)) => {
+                let upper = word.to_ascii_uppercase();
+                match upper.as_str() {
+                    "FROM" => {
+                        if scope_stack
+                            .last()
+                            .is_some_and(|&(is_scalar_from, _)| !is_scalar_from)
+                        {
+                            if relation_at_is_fact_table(&tokens, idx + 1) {
+                                count += 1;
                             }
-                            let table_ref = lower[after_keyword..]
-                                .trim_start()
-                                .split(|c: char| {
-                                    c.is_ascii_whitespace() || matches!(c, ',' | '(' | ')')
-                                })
-                                .next()
-                                .unwrap_or_default();
-                            table_ref
-                                .rsplit('.')
-                                .next()
-                                .is_some_and(|name| name.eq_ignore_ascii_case(table.name))
-                        })
-                        .count()
-                })
-                .sum::<usize>()
-        })
-        .sum()
+                            scope_stack.last_mut().expect("root scope").1 = true;
+                        }
+                    }
+                    "JOIN" => {
+                        if relation_at_is_fact_table(&tokens, idx + 1) {
+                            count += 1;
+                        }
+                        scope_stack.last_mut().expect("root scope").1 = true;
+                    }
+                    "TABLE" => {
+                        let is_ddl = matches!(
+                            prev,
+                            Some(GateToken::Word(p))
+                                if matches!(
+                                    p.to_ascii_uppercase().as_str(),
+                                    "CREATE" | "DROP" | "ALTER" | "TRUNCATE" | "EXISTS"
+                                )
+                        );
+                        if !is_ddl && relation_at_is_fact_table(&tokens, idx + 1) {
+                            count += 1;
+                        }
+                    }
+                    "SUMMARIZE" | "PIVOT" | "UNPIVOT" => {
+                        if relation_at_is_fact_table(&tokens, idx + 1) {
+                            count += 1;
+                        }
+                    }
+                    "WHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "OFFSET" | "QUALIFY"
+                    | "WINDOW" | "UNION" | "INTERSECT" | "EXCEPT" | "SELECT" | "RETURNING"
+                    | "FETCH" | "FOR" => {
+                        scope_stack.last_mut().expect("root scope").1 = false;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    count
 }
 
 /// DuckDB may remove a safe timestamp filter after proving it redundant from
 /// file statistics. In that case, require a source-local bound for every fact
 /// table reference, including nested lookups (for example scores by trace).
 fn has_timestamp_bound_for_each_fact_source(sql: &str) -> bool {
+    let code = code_view(sql);
     let upper = keyword_view(sql).to_ascii_uppercase();
     if upper.trim_start().starts_with("WITH RECURSIVE") {
         return false;
     }
     let sources = fact_table_from_positions(&upper);
-    if sources.is_empty() || sources.len() != fact_table_source_count(&upper) {
-        // JOIN-based fact sources are deliberately left to physical-plan
-        // verification; this source parser only proves isolated FROM scopes.
+    if sources.is_empty() || sources.len() != fact_table_source_count(sql) {
+        // JOIN-based, quoted, comma-join, or TABLE fact sources are deliberately
+        // left to physical-plan verification; this source parser only proves
+        // isolated unquoted FROM scopes.
         return false;
     }
     sources.into_iter().all(|(from, table)| {
-        enclosing_query_body(&upper, from)
-            .is_some_and(|query| has_isolated_fact_scope_timestamp_bound(query, &table))
+        enclosing_query_body_range(&upper, from).is_some_and(|range| {
+            has_isolated_fact_scope_timestamp_bound(&upper[range.clone()], &code[range], &table)
+        })
     })
 }
 
@@ -526,7 +645,7 @@ fn fact_table_from_positions(sql: &str) -> Vec<(usize, String)> {
     sources
 }
 
-fn has_isolated_fact_scope_timestamp_bound(query: &str, table: &str) -> bool {
+fn has_isolated_fact_scope_timestamp_bound(query: &str, code_query: &str, table: &str) -> bool {
     if !query.trim_start().starts_with("SELECT")
         || top_level_keyword_count(query, "FROM") != 1
         || top_level_keyword_count(query, "JOIN") != 0
@@ -537,10 +656,12 @@ fn has_isolated_fact_scope_timestamp_bound(query: &str, table: &str) -> bool {
     let Some(from) = find_top_level_keyword(query, "FROM") else {
         return false;
     };
-    let source = &query[from + "FROM".len()..];
+    let source_start = from + "FROM".len();
+    let source = &query[source_start..];
     let source_end = find_top_level_keyword(source, "WHERE").unwrap_or(source.len());
     let source_ref = source[..source_end].trim();
-    if source_ref.contains(',') || source_ref.contains('"') {
+    let raw_source_ref = &code_query[source_start..source_start + source_end];
+    if source_ref.contains(',') || raw_source_ref.contains('"') || raw_source_ref.contains('`') {
         return false;
     }
     let mut source_words = source_ref.split_whitespace();
@@ -572,10 +693,10 @@ fn has_isolated_fact_scope_timestamp_bound(query: &str, table: &str) -> bool {
         .unwrap_or(predicate.len());
     let predicate = &predicate[..end];
     filter_guarantees_timestamp_pruning(predicate)
-        && timestamp_references_match_source(predicate, source_alias, table)
+        && timestamp_references_match_source(predicate, source_alias)
 }
 
-fn timestamp_references_match_source(predicate: &str, alias: &str, table: &str) -> bool {
+fn timestamp_references_match_source(predicate: &str, alias: &str) -> bool {
     let code = code_view(predicate).to_ascii_lowercase();
     let bytes = code.as_bytes();
     let needle = b"timestamp";
@@ -610,8 +731,7 @@ fn timestamp_references_match_source(predicate: &str, alias: &str, table: &str) 
                     .next()
                     .unwrap_or_default()
                     .trim();
-                if !qualifier.eq_ignore_ascii_case(alias) && !qualifier.eq_ignore_ascii_case(table)
-                {
+                if !qualifier.eq_ignore_ascii_case(alias) {
                     return false;
                 }
             }
@@ -634,7 +754,7 @@ fn top_level_keyword_count(sql: &str, keyword: &str) -> usize {
     count
 }
 
-fn enclosing_query_body(sql: &str, from: usize) -> Option<&str> {
+fn enclosing_query_body_range(sql: &str, from: usize) -> Option<std::ops::Range<usize>> {
     let mut stack = Vec::new();
     for (position, byte) in sql.as_bytes().iter().copied().enumerate().take(from) {
         match byte {
@@ -658,10 +778,10 @@ fn enclosing_query_body(sql: &str, from: usize) -> Option<&str> {
             })
             .map(|(start, _)| start)
             .last()?;
-        return Some(&sql[select..]);
+        return Some(select..sql.len());
     };
     let close = matching_close_paren(sql, open)?;
-    Some(sql[open + 1..close].trim())
+    Some(open + 1..close)
 }
 
 fn matching_close_paren(sql: &str, open: usize) -> Option<usize> {
@@ -1527,6 +1647,64 @@ mod tests {
                             WHERE value = 1";
         assert!(ensure_fact_scan_uses_timestamp_pruning(&conn, quoted_alias).is_err());
 
+        let backtick_alias = "SELECT * FROM traces AS `WHERE timestamp >= 1 AND timestamp < 2`";
+        assert!(ensure_fact_scan_uses_timestamp_pruning(&conn, backtick_alias).is_err());
+
+        let backtick_alias_with_where =
+            "SELECT * FROM traces AS `WHERE timestamp >= 1 AND timestamp < 2` WHERE value = 1";
+        assert!(ensure_fact_scan_uses_timestamp_pruning(&conn, backtick_alias_with_where).is_err());
+
+        let backtick_table = "SELECT * FROM `traces`";
+        assert_eq!(fact_table_source_count(backtick_table), 1);
+        assert!(names_fact_table(backtick_table));
+        assert!(ensure_fact_scan_uses_timestamp_pruning(&conn, backtick_table).is_err());
+
+        let bounded_backtick_col = "SELECT value AS `WHERE_id` FROM traces \
+                                    WHERE timestamp >= TIMESTAMP_NS '2026-01-01' \
+                                    AND timestamp < TIMESTAMP_NS '2026-01-02'";
+        ensure_fact_scan_uses_timestamp_pruning(&conn, bounded_backtick_col)
+            .expect("bounded query with backtick-quoted identifier must pass");
+
+        // Regression tests for quoted/comma-join/TABLE/parenthesized secondary fact
+        // sources and quoted alias shadowing when optimizer prunes empty scans.
+        for bypass_sql in [
+            "WITH b AS (SELECT value FROM traces WHERE timestamp >= TIMESTAMP_NS '2020-01-01' AND timestamp < TIMESTAMP_NS '2030-01-01') \
+             SELECT * FROM b JOIN `logs` ON b.value = logs.value",
+            "SELECT * FROM traces WHERE timestamp >= TIMESTAMP_NS '2020-01-01' AND timestamp < TIMESTAMP_NS '2030-01-01' \
+             AND EXISTS (SELECT 1 FROM \"logs\")",
+            "WITH b AS (SELECT value FROM traces WHERE timestamp >= TIMESTAMP_NS '2020-01-01' AND timestamp < TIMESTAMP_NS '2030-01-01') \
+             SELECT * FROM b, logs",
+            "SELECT * FROM traces WHERE timestamp >= TIMESTAMP_NS '2020-01-01' AND timestamp < TIMESTAMP_NS '2030-01-01' \
+             AND EXISTS (TABLE logs)",
+            "SELECT * FROM traces WHERE timestamp >= TIMESTAMP_NS '2020-01-01' AND timestamp < TIMESTAMP_NS '2030-01-01' \
+             AND EXISTS (SELECT 1 FROM (logs))",
+            "SELECT * FROM dimensions traces WHERE EXISTS (\
+             SELECT 1 FROM traces `x` WHERE traces.timestamp >= TIMESTAMP_NS '2020-01-01' \
+             AND traces.timestamp < TIMESTAMP_NS '2030-01-01')",
+            "SELECT * FROM dimensions traces WHERE EXISTS (\
+             SELECT 1 FROM traces x WHERE traces.timestamp >= TIMESTAMP_NS '2020-01-01' \
+             AND traces.timestamp < TIMESTAMP_NS '2030-01-01')",
+            "WITH b AS (SELECT value FROM traces WHERE timestamp >= TIMESTAMP_NS '2020-01-01' AND timestamp < TIMESTAMP_NS '2030-01-01') \
+             SELECT * FROM b VALUES, logs",
+            "WITH b AS (SELECT value FROM traces WHERE timestamp >= TIMESTAMP_NS '2020-01-01' AND timestamp < TIMESTAMP_NS '2030-01-01') \
+             SELECT * FROM b AS SET, logs",
+            "SELECT * FROM traces WHERE timestamp >= TIMESTAMP_NS '2020-01-01' AND timestamp < TIMESTAMP_NS '2030-01-01' \
+             AND EXISTS (SELECT * FROM (SUMMARIZE logs))",
+            "SELECT * FROM traces WHERE timestamp >= TIMESTAMP_NS '2020-01-01' AND timestamp < TIMESTAMP_NS '2030-01-01' \
+             AND EXISTS (SELECT * FROM (UNPIVOT logs ON value))",
+            "SELECT * FROM traces WHERE timestamp >= TIMESTAMP_NS '2020-01-01' AND timestamp < TIMESTAMP_NS '2030-01-01' \
+             AND EXISTS (SELECT * FROM (PIVOT logs ON value USING count(*)))",
+        ] {
+            assert!(
+                !has_timestamp_bound_for_each_fact_source(bypass_sql),
+                "source-level fallback must reject unbounded secondary/aliased fact scan: {bypass_sql}"
+            );
+            assert!(
+                ensure_fact_scan_uses_timestamp_pruning(&conn, bypass_sql).is_err(),
+                "execute gate must reject unbounded secondary/aliased fact scan: {bypass_sql}"
+            );
+        }
+
         let unrelated_exists = "SELECT * FROM traces WHERE value = 1 AND \
                                 EXISTS (SELECT timestamp >= TIMESTAMP_NS '2020-01-01')";
         assert!(ensure_fact_scan_uses_timestamp_pruning(&conn, unrelated_exists).is_err());
@@ -1890,5 +2068,35 @@ mod tests {
             assert!(crate::sql::schema::table_spec(name).is_some(), "{name}");
         }
         assert!(!names_fact_table("SELECT * FROM softprobe.score_configs"));
+    }
+
+    #[test]
+    fn explain_gate_handles_parenthesized_explain_option_order_comments_and_desc() {
+        let conn = plan_connection();
+        for bounded in [
+            "EXPLAIN (SELECT * FROM traces WHERE timestamp >= TIMESTAMP_NS '2026-01-01' AND timestamp < TIMESTAMP_NS '2026-01-02')",
+            "EXPLAIN ( (SELECT * FROM traces WHERE timestamp >= TIMESTAMP_NS '2026-01-01' AND timestamp < TIMESTAMP_NS '2026-01-02') )",
+            "EXPLAIN /* c */ (FORMAT JSON) SELECT * FROM traces WHERE timestamp >= TIMESTAMP_NS '2026-01-01' AND timestamp < TIMESTAMP_NS '2026-01-02'",
+            "EXPLAIN (/* ) */ FORMAT JSON) SELECT * FROM traces WHERE timestamp >= TIMESTAMP_NS '2026-01-01' AND timestamp < TIMESTAMP_NS '2026-01-02'",
+            "EXPLAIN (FORMAT JSON) (SELECT * FROM traces WHERE timestamp >= TIMESTAMP_NS '2026-01-01' AND timestamp < TIMESTAMP_NS '2026-01-02')",
+            "EXPLAIN ANALYZE (FORMAT JSON) SELECT * FROM traces WHERE timestamp >= TIMESTAMP_NS '2026-01-01' AND timestamp < TIMESTAMP_NS '2026-01-02'",
+            "DESC traces",
+        ] {
+            ensure_fact_scan_uses_timestamp_pruning(&conn, bounded)
+                .unwrap_or_else(|e| panic!("expected bounded/non-scanning SQL to pass: {bounded}: {e}"));
+        }
+        for unbounded in [
+            "EXPLAIN (SELECT * FROM traces)",
+            "EXPLAIN ( (SELECT * FROM traces) )",
+            "EXPLAIN /* c */ (FORMAT JSON) SELECT * FROM traces",
+            "EXPLAIN (/* ) */ FORMAT JSON) SELECT * FROM traces",
+            "EXPLAIN (FORMAT JSON) (SELECT * FROM traces)",
+            "EXPLAIN ANALYZE (FORMAT JSON) SELECT * FROM traces",
+        ] {
+            assert!(
+                ensure_fact_scan_uses_timestamp_pruning(&conn, unbounded).is_err(),
+                "unbounded parenthesized/commented EXPLAIN must be rejected: {unbounded}"
+            );
+        }
     }
 }

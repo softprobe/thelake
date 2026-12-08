@@ -142,6 +142,37 @@ pub(crate) fn push_otlp_ns_window_predicates(
     Ok(())
 }
 
+/// Inclusive lower bound of the DuckDB-safe `TIMESTAMP_NS` domain
+/// (`1677-09-22T00:00:00Z`).
+///
+/// Strictly above `i64::MIN` (`1677-09-21T00:12:43.145224192Z`) because DuckDB
+/// rejects timestamps on `1677-09-21` during `TIMESTAMP_NS` literal conversion.
+pub fn timestamp_ns_min() -> DateTime<Utc> {
+    chrono::TimeZone::with_ymd_and_hms(&Utc, 1677, 9, 22, 0, 0, 0)
+        .single()
+        .expect("valid TIMESTAMP_NS lower bound")
+}
+
+/// Inclusive upper bound of the DuckDB-safe `TIMESTAMP_NS` domain
+/// (`2262-04-11T00:00:00Z`).
+pub fn timestamp_ns_max() -> DateTime<Utc> {
+    chrono::TimeZone::with_ymd_and_hms(&Utc, 2262, 4, 11, 0, 0, 0)
+        .single()
+        .expect("valid TIMESTAMP_NS upper bound")
+}
+
+/// Finite `TIMESTAMP_NS` window for `score_id` idempotency lookups and write-side
+/// deduplication.
+///
+/// Unconditionally spans the full validated `TIMESTAMP_NS` domain
+/// (`[timestamp_ns_min(), timestamp_ns_max()]`) so retries carrying any valid
+/// timestamp (including SDK retries with newly generated timestamps) always find
+/// prior rows from any supported epoch while keeping bare lower+upper `timestamp`
+/// bounds for the execute gate.
+pub(crate) fn score_idempotency_window() -> QueryWindow {
+    QueryWindow::try_new(timestamp_ns_min(), timestamp_ns_max()).expect("min <= max")
+}
+
 /// Assert SQL embeds both required OTLP timestamp predicates (no day columns).
 ///
 /// Product bounds must be **bare** `timestamp >=` / `<=`. The
@@ -296,5 +327,28 @@ mod tests {
         assert_eq!(conditions[0], "trace_id = 't'");
         assert!(conditions[1].contains("'2023-11-14T22:13:20.000000001Z'::TIMESTAMP_NS"));
         assert!(!conditions[1].contains("record_date"));
+    }
+
+    #[test]
+    fn score_idempotency_window_covers_full_validated_timestamp_ns_domain() {
+        let w = score_idempotency_window();
+        assert_eq!(w.from, timestamp_ns_min());
+        assert_eq!(w.to, timestamp_ns_max());
+
+        let early_1677 = Utc.with_ymd_and_hms(1677, 10, 1, 0, 0, 0).unwrap();
+        let pre_epoch = Utc.with_ymd_and_hms(1969, 12, 31, 23, 59, 59).unwrap();
+        let late_2262 = Utc.with_ymd_and_hms(2262, 3, 1, 0, 0, 0).unwrap();
+        assert!(w.from <= early_1677);
+        assert!(w.from <= pre_epoch);
+        assert!(w.to >= late_2262);
+        assert!(w.from.timestamp_nanos_opt().is_some());
+        assert!(w.to.timestamp_nanos_opt().is_some());
+
+        let conn = duckdb::Connection::open_in_memory().expect("duckdb");
+        let filter = w.timestamp_filter_sql("");
+        conn.execute_batch(&format!(
+            "CREATE TABLE s (timestamp TIMESTAMP_NS); SELECT 1 FROM s WHERE {filter};"
+        ))
+        .expect("score idempotency window bounds must parse cleanly in DuckDB TIMESTAMP_NS");
     }
 }

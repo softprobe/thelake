@@ -30,12 +30,14 @@ pub(crate) use bounds::ensure_fact_scan_uses_timestamp_pruning;
 #[cfg(test)]
 pub(crate) use bounds::ensure_sql_has_bare_timestamp_predicate;
 pub(crate) use bounds::push_otlp_ns_window_predicates;
+pub(crate) use bounds::verify_read_only_with_duckdb;
 pub(crate) use bounds::{
     execute_batch_checked, execute_batch_for_parquet_ingest, execute_maintenance_script,
     prepare_checked,
 };
 pub use bounds::{
-    push_otlp_time_predicates, query_window_from_exclusive_ns, QueryWindow, TimestampFilteredSql,
+    push_otlp_time_predicates, query_window_from_exclusive_ns, validate_read_only_sql, QueryWindow,
+    ReadOnlySqlError, TimestampFilteredSql, ValidatedReadOnlySql,
 };
 pub use literal::{sql_string_literal, timestamp_ns_literal, timestamptz_literal};
 
