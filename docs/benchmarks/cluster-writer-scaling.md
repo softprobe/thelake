@@ -48,17 +48,25 @@
 
 ---
 
-## 2. S/M/L Cluster Read Scaling & Promoted vs. `VARIANT` SQL
+## 2. Workspace Column Promotion (`Promoted` vs. `VARIANT` SQL) & S/M/L Read Scaling
 
-![S/M/L Read Scaling and VARIANT SQL](assets/sml-read-scaling.png)
+![S/M/L Read Scaling and Promoted vs VARIANT SQL](assets/sml-read-scaling.png)
 
-Executed via `scripts/perf/run_cluster_bench.sh` (`SKIP_VARIANT_INGEST=0`, `ducklake.dataInliningRowLimit=0`, `query.sql_gate=true`, `DAYS=3`, `ENTROPY=realistic`, `FORMAT=protobuf`). All three tiers completed with `0` errors, `0` completeness failures, and `0` pod restarts.
+thelake stores flexible span attributes in DuckLake `VARIANT` / `MAP` columns so teams never drop fields or manage ingest-time schemas, while **workspace-scoped column promotion** materializes hot filter and grouping keys into typed Parquet columns. That enables DuckDB vectorized column scans and Parquet row-group pruning without re-ingesting historical data.
 
-| Size | Topology | Workload | Cold Read (MB/s / qps / p50) | Warm Read Median (MB/s / qps / p50) | Point Lookup (Promoted vs `VARIANT`) | Group By Workflow (Promoted vs `VARIANT`) |
+Executed on GKE + GCS via `scripts/perf/run_cluster_bench.sh` (`SKIP_VARIANT_INGEST=0`, `ducklake.dataInliningRowLimit=0`, `query.sql_gate=true`, `DAYS=3`, `ENTROPY=realistic`, `FORMAT=protobuf`). All three tiers completed with `0` errors, `0` completeness failures, and `0` pod restarts.
+
+| Size | Topology | Workload | Cold Read (MB/s / qps / p50) | Warm Read Median (MB/s / qps / p50) | Point Lookup (`Promoted` vs. `VARIANT`) | `GROUP BY` Workflow (`Promoted` vs. `VARIANT`) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Small** | 1W/1R (2 vCPU) | 100 sess, c=8 | 4.71 MB/s / 4.55 / 1,811.5 ms | 5.09 MB/s / 4.92 / 1,614.7 ms | 128.1 ms vs 167.1 ms (`1.30x`) | 70.0 ms vs 204.5 ms (`2.92x`) |
-| **Medium** | 4W/2R (4 vCPU) | 200 sess, c=16 | 12.88 MB/s / 12.44 / 1,164.7 ms | 15.82 MB/s / 15.27 / 944.0 ms | 290.6 ms vs 318.8 ms (`1.10x`) | 90.8 ms vs 268.2 ms (`2.95x`) |
-| **Large** | 8W/4R (4 vCPU) | 400 sess, c=32 | 23.05 MB/s / 22.25 / 1,374.2 ms | 32.87 MB/s / 31.74 / 937.4 ms | 1,824.6 ms vs 3,935.8 ms (`2.16x`) | 97.7 ms vs 597.6 ms (`6.12x`) |
+| **Small** | 1W/1R (2 vCPU) | 100 sess, c=8 | 4.71 MB/s / 4.55 / 1,811.5 ms | 5.09 MB/s / 4.92 / 1,614.7 ms | 128.1 ms vs. 167.1 ms (**1.30x faster**) | 70.0 ms vs. 204.5 ms (**2.92x faster**) |
+| **Medium** | 4W/2R (4 vCPU) | 200 sess, c=16 | 12.88 MB/s / 12.44 / 1,164.7 ms | 15.82 MB/s / 15.27 / 944.0 ms | 290.6 ms vs. 318.8 ms (**1.10x faster**) | 90.8 ms vs. 268.2 ms (**2.95x faster**) |
+| **Large** | 8W/4R (4 vCPU) | 400 sess, c=32 | 23.05 MB/s / 22.25 / 1,374.2 ms | **32.87 MB/s** / 31.74 / 937.4 ms | 1,824.6 ms vs. 3,935.8 ms (**2.16x faster**) | **97.7 ms vs. 597.6 ms (6.12x faster)** |
+
+### Promoted Column Takeaways
+
+- **Up to `6.12x` faster `GROUP BY` aggregations at scale:** as dataset volume grows from Small (`100` sessions) to Large (`400` sessions), `VARIANT` `GROUP BY` latency increases from `204.5 ms` to `597.6 ms` while the promoted typed column stays nearly flat at **`70.0-97.7 ms`**.
+- **Up to `2.16x` faster point lookups on GCS Parquet:** promoted columns avoid per-row `VARIANT` decoding on large scans (`1,824.6 ms` vs. `3,935.8 ms` at Large scale), matching the single-node DuckLake `1.1` microbenchmark (`15.63 ms` promoted vs. `25.07 ms` `VARIANT` = `1.60x` faster on flushed Parquet; `13.92 ms` vs. `16.13 ms` on inlined PostgreSQL tail — see [`variant-ducklake-1-1.md`](variant-ducklake-1-1.md)).
+- **Near-linear reader scaling (`6.45x` from `1R` to `4R`):** warm full-payload multi-session read throughput scales from `5.09 MB/s` (`1R`, `2 vCPU`) to `15.82 MB/s` (`2R`, `4 vCPU`) and `32.87 MB/s` (`4R`, `4 vCPU`) with `0` OOMs and `query.sql_gate=true`.
 
 ---
 

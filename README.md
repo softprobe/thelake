@@ -49,7 +49,19 @@ Sustained single-workspace full-payload ingestion and session reconstruction on 
 | **16 writers** | **1.44 GB/s** (`91.4%` linear) | **1.36 GB/s** | 85,803 | 536.3 | 133.34 GB | **310.9 ms** | 9 ms / 4.0% |
 | **32 writers** | **2.98 GB/s** (`94.6%` linear) | **2.89 GB/s** (`96.2%` linear) | **177,515** | **1,109.5** | **394.13 GB** | **423.1 ms** | **12 ms / 8.5%** |
 
-Full methodology, `1W`-`32W` tables, S/M/L read scaling, and reproduction scripts: [`docs/benchmarks/cluster-writer-scaling.md`](docs/benchmarks/cluster-writer-scaling.md).
+### Workspace Column Promotion (`Promoted` vs. `VARIANT` SQL)
+
+thelake ingests arbitrary span attributes into DuckLake `VARIANT` / `MAP` columns with zero upfront schema changes, then lets each workspace promote hot attributes into typed Parquet columns for vectorized scans and zone-map pruning — delivering up to **`6.12x` faster `GROUP BY` aggregations** and **`2.16x` faster point lookups** without discarding original payloads:
+
+![S/M/L Read Scaling and Promoted vs VARIANT SQL](docs/benchmarks/assets/sml-read-scaling.png)
+
+| Cluster Tier | Topology | Warm Read Throughput | Point Lookup (`Promoted` vs. `VARIANT`) | `GROUP BY` Aggregation (`Promoted` vs. `VARIANT`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Small** | 1W / 1R (2 vCPU) | 5.09 MB/s | 128.1 ms vs. 167.1 ms (**1.30x faster**) | 70.0 ms vs. 204.5 ms (**2.92x faster**) |
+| **Medium** | 4W / 2R (4 vCPU) | 15.82 MB/s (`3.11x`) | 290.6 ms vs. 318.8 ms (**1.10x faster**) | 90.8 ms vs. 268.2 ms (**2.95x faster**) |
+| **Large** | 8W / 4R (4 vCPU) | **32.87 MB/s** (`6.45x`) | 1,824.6 ms vs. 3,935.8 ms (**2.16x faster**) | **97.7 ms vs. 597.6 ms (6.12x faster)** |
+
+Full methodology, `1W`-`32W` tables, S/M/L read scaling, promoted-column microbenchmarks, and reproduction scripts: [`docs/benchmarks/cluster-writer-scaling.md`](docs/benchmarks/cluster-writer-scaling.md).
 
 ## Architecture
 
