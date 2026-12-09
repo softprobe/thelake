@@ -1,15 +1,15 @@
 <p align="center">
-  <a href="https://thelake.softprobe.ai/">
+  <a href="https://www.softprobe.ai/thelake">
     <img src="website/assets/logos/thelake.svg" alt="thelake" width="96" height="96" />
   </a>
 </p>
 
 <h1 align="center">
-  <a href="https://thelake.softprobe.ai/">thelake</a>
+  <a href="https://www.softprobe.ai/thelake">thelake</a>
 </h1>
 
 <p align="center">
-  <a href="https://thelake.softprobe.ai/">thelake.softprobe.ai</a>
+  <a href="https://www.softprobe.ai/thelake">https://www.softprobe.ai/thelake</a>
 </p>
 
 > **A storage engine optimized for end-to-end session tracing with full payloads.**
