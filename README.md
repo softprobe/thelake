@@ -15,7 +15,7 @@
 > **A storage engine optimized for end-to-end session tracing with full payloads.**
 > thelake preserves complete production AI and application sessions, including
 > every trace, span, prompt, tool call, and HTTP body, as customer-controlled
-> Parquet data assets in DuckLake.
+> Parquet data assets.
 
 Rust storage engine for authenticated OTLP ingestion, workspace-scoped DuckLake
 storage, DuckDB queries, and telemetry search. Softprobe builds hosted
