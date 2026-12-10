@@ -27,36 +27,63 @@ impl TraceService for GrpcTraceService {
         &self,
         request: Request<ExportTraceServiceRequest>,
     ) -> Result<Response<ExportTraceServiceResponse>, Status> {
-        let metadata = request.metadata().clone();
-        let inner = request.into_inner();
-        let body_size = inner.encoded_len();
-        let baggage_headers: Vec<String> = metadata
-            .get_all("baggage")
-            .iter()
-            .filter_map(|v| v.to_str().ok().map(str::to_owned))
-            .collect();
-
-        let auth = extract_grpc_workspace_auth(&self.state, &metadata).await?;
-        process_traces_with_baggage(
-            self.state.clone(),
-            inner,
-            body_size,
-            Some(auth),
-            &baggage_headers,
-        )
-        .await
-        .map_err(|e| {
-            if let Some(val_err) = e.downcast_ref::<crate::models::span::SpanValidationError>() {
-                return Status::invalid_argument(val_err.to_string());
-            }
-            let msg = e.to_string();
-            if msg.contains("payload exceeds") || msg.contains("max_spans_per_request") {
-                return Status::resource_exhausted(msg);
-            }
-            Status::unavailable(msg)
-        })?;
-        Ok(Response::new(ExportTraceServiceResponse::default()))
+        export_traces_with_default_workspace(&self.state, None, request).await
     }
+}
+
+struct GrpcLocalTraceService {
+    state: AppState,
+    default_workspace: crate::authn::WorkspaceAuth,
+}
+
+#[tonic::async_trait]
+impl TraceService for GrpcLocalTraceService {
+    async fn export(
+        &self,
+        request: Request<ExportTraceServiceRequest>,
+    ) -> Result<Response<ExportTraceServiceResponse>, Status> {
+        export_traces_with_default_workspace(&self.state, Some(&self.default_workspace), request)
+            .await
+    }
+}
+
+async fn export_traces_with_default_workspace(
+    state: &AppState,
+    default_workspace: Option<&crate::authn::WorkspaceAuth>,
+    request: Request<ExportTraceServiceRequest>,
+) -> Result<Response<ExportTraceServiceResponse>, Status> {
+    let metadata = request.metadata().clone();
+    let inner = request.into_inner();
+    let body_size = inner.encoded_len();
+    let baggage_headers: Vec<String> = metadata
+        .get_all("baggage")
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(str::to_owned))
+        .collect();
+
+    let auth = match default_workspace {
+        Some(ws) => ws.clone(),
+        None => extract_grpc_workspace_auth(state, &metadata).await?,
+    };
+    process_traces_with_baggage(
+        state.clone(),
+        inner,
+        body_size,
+        Some(auth),
+        &baggage_headers,
+    )
+    .await
+    .map_err(|e| {
+        if let Some(val_err) = e.downcast_ref::<crate::models::span::SpanValidationError>() {
+            return Status::invalid_argument(val_err.to_string());
+        }
+        let msg = e.to_string();
+        if msg.contains("payload exceeds") || msg.contains("max_spans_per_request") {
+            return Status::resource_exhausted(msg);
+        }
+        Status::unavailable(msg)
+    })?;
+    Ok(Response::new(ExportTraceServiceResponse::default()))
 }
 
 #[allow(clippy::result_large_err)]
@@ -164,6 +191,26 @@ pub async fn run_trace_grpc_server(
     Server::builder()
         .add_service(TraceServiceServer::new(svc))
         .serve(addr)
+        .await?;
+    Ok(())
+}
+
+/// Serve OTLP/gRPC traces on a pre-bound listener in local zero-auth mode,
+/// assigning unauthenticated exports to `default_workspace`.
+pub async fn run_trace_grpc_server_local(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+    default_workspace: crate::authn::WorkspaceAuth,
+) -> anyhow::Result<()> {
+    let incoming = tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
+        .map_err(|e| anyhow::anyhow!("bind local gRPC trace listener: {e}"))?;
+    let svc = GrpcLocalTraceService {
+        state,
+        default_workspace,
+    };
+    Server::builder()
+        .add_service(TraceServiceServer::new(svc))
+        .serve_with_incoming(incoming)
         .await?;
     Ok(())
 }
@@ -457,5 +504,128 @@ mod tests {
             Some(v) => std::env::set_var("ASSERTION_HMAC_SECRET", v),
             None => std::env::remove_var("ASSERTION_HMAC_SECRET"),
         }
+    }
+
+    #[tokio::test]
+    async fn local_grpc_server_accepts_unauthenticated_trace_into_default_workspace() {
+        use opentelemetry_proto::tonic::common::v1::{any_value, AnyValue, KeyValue};
+        use opentelemetry_proto::tonic::resource::v1::Resource;
+        use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span as OtlpSpan};
+
+        let (_r, state, _t) = crate::test_support::local_router_and_state()
+            .await
+            .expect("state");
+        let ws_id = "550e8400-e29b-41d4-a716-446655440000";
+        let ducklake = state.workspaces.config().ducklake.clone();
+        state
+            .workspaces
+            .provision_scope(crate::workspace::ScopeProvisioningRequest {
+                scope_id: ws_id.to_string(),
+                metadata_schema: ducklake.effective_metadata_schema().to_string(),
+                data_path: ducklake.data_path,
+            })
+            .await
+            .expect("provision scope");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let default_ws = crate::authn::WorkspaceAuth {
+            workspace_id: ws_id.to_string(),
+            bucket_name: String::new(),
+            dataset_id: String::new(),
+            agent_id: None,
+            agent_name: None,
+        };
+
+        let srv_state = state.clone();
+        let server_task = tokio::spawn(async move {
+            let _ = run_trace_grpc_server_local(listener, srv_state, default_ws).await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let mut client = opentelemetry_proto::tonic::collector::trace::v1::trace_service_client::TraceServiceClient::connect(endpoint)
+            .await
+            .expect("connect gRPC client");
+
+        let trace_id = vec![0x71u8; 16];
+        let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0).max(0) as u64;
+        let req = ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                resource: Some(Resource {
+                    attributes: vec![KeyValue {
+                        key: "service.name".into(),
+                        value: Some(AnyValue {
+                            value: Some(any_value::Value::StringValue("grpc-local-svc".into())),
+                        }),
+                    }],
+                    ..Default::default()
+                }),
+                scope_spans: vec![ScopeSpans {
+                    spans: vec![OtlpSpan {
+                        trace_id: trace_id.clone(),
+                        span_id: vec![0x22u8; 8],
+                        name: "local.grpc.op".into(),
+                        start_time_unix_nano: now_ns,
+                        end_time_unix_nano: now_ns + 1_000_000,
+                        attributes: vec![KeyValue {
+                            key: "session.id".into(),
+                            value: Some(AnyValue {
+                                value: Some(any_value::Value::StringValue(
+                                    "sess-local-grpc".into(),
+                                )),
+                            }),
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+
+        // Local zero-auth gRPC ingest must accept both unauthenticated requests and requests
+        // carrying an arbitrary SDK authorization header (matching local HTTP ingest parity).
+        let mut req_with_header = tonic::Request::new(req);
+        req_with_header.metadata_mut().insert(
+            "authorization",
+            "Bearer local-dev-token".parse().expect("ascii header"),
+        );
+        client
+            .export(req_with_header)
+            .await
+            .expect("local zero-auth gRPC export");
+
+        let ws = state.workspace_for_id(ws_id).await.expect("workspace");
+        ws.ingest().force_flush_spans().await.expect("flush");
+        let trace_hex = hex::encode(&trace_id);
+        let detail = crate::api::traces::get_trace(
+            axum::extract::State(state.clone()),
+            Some(axum::extract::Extension(crate::authn::WorkspaceAuth {
+                workspace_id: ws_id.to_string(),
+                bucket_name: String::new(),
+                dataset_id: String::new(),
+                agent_id: None,
+                agent_name: None,
+            })),
+            axum::extract::Path(trace_hex),
+            axum::extract::Query(crate::api::traces::DetailQuery {
+                from: None,
+                to: None,
+                limit: Some(10),
+                cursor: None,
+                session_id: None,
+            }),
+        )
+        .await
+        .expect("query local gRPC trace")
+        .0;
+        assert_eq!(detail.spans.len(), 1);
+        assert_eq!(
+            detail.spans[0].summary.session_id.as_deref(),
+            Some("sess-local-grpc")
+        );
+
+        server_task.abort();
     }
 }
