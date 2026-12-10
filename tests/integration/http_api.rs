@@ -214,9 +214,11 @@ async fn landing_page_is_served_at_root_without_shadowing_health() {
     assert!(html.contains("thelake"));
     assert!(html.contains("make run"));
     assert!(html.contains("private enterprise AI dataset"));
+    assert!(html.contains("Open Parquet"));
     assert!(html.contains("3.65 GB/s"));
     assert!(html.contains("DuckDB"));
     assert!(html.contains("DuckLake"));
+    assert!(html.contains("Apache Parquet"));
     assert!(!html.contains("200x"));
     assert!(html.contains("https://www.softprobe.ai/"));
     assert!(html.contains("/styles.css"));

@@ -152,9 +152,11 @@ mod tests {
         assert!(html.contains("thelake"));
         assert!(html.contains("make run"));
         assert!(html.contains("private enterprise AI dataset"));
+        assert!(html.contains("Open Parquet"));
         assert!(html.contains("3.65 GB/s"));
         assert!(html.contains("DuckDB"));
         assert!(html.contains("DuckLake"));
+        assert!(html.contains("Apache Parquet"));
         assert!(!html.contains("200x"));
         assert!(html.contains("https://www.softprobe.ai/"));
         assert!(html.contains("https://github.com/softprobe/thelake"));
@@ -284,6 +286,8 @@ mod tests {
         assert!(llms.contains("https://github.com/softprobe/thelake"));
         assert!(llms.contains("DuckDB"));
         assert!(llms.contains("DuckLake"));
+        assert!(llms.contains("Apache Parquet"));
+        assert!(llms.contains("column promotion"));
         assert!(llms.contains("private enterprise AI dataset"));
         assert!(llms.contains("3.65 GB/s"));
         assert!(llms.contains("make run"));

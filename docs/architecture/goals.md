@@ -7,8 +7,9 @@
 `thelake` is a **storage engine optimized for end-to-end session tracing with
 full payloads**. Its single most important goal is to capture and store complete
 production AI and application sessions, including every trace, span, prompt,
-tool call, and HTTP body, as durable, customer-controlled Parquet data in
-DuckLake.
+tool call, and HTTP body, as durable, customer-controlled Apache Parquet.
+DuckLake is the catalog (PostgreSQL metadata plus those Parquet files). DuckDB
+is the embedded SQL engine inside the runtime.
 
 Keeping complete session payloads directly queryable with SQL lets engineers
 and AI agents reuse production recordings across investigation, evaluation,
@@ -38,6 +39,9 @@ relying on sampled, short-lived operational telemetry.
    - Support telemetry APIs for common evidence searches.
    - Provide workspace-scoped connection material for local DuckDB clients
      (isolated mode).
+   - Keep flushed data as Apache Parquet under `data_path` so any Parquet
+     reader, including engines used with Apache Iceberg, can open the current
+     files listed in the DuckLake catalog.
 
 5. **Operational simplicity**
    - Let the OpenTelemetry collector batch upstream.
