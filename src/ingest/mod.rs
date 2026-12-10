@@ -53,16 +53,32 @@ where
 impl IngestEngine {
     /// Bind ingest to one workspace over a shared catalog pool, with coalesce
     /// flush workers that load promotion manifests before each write.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn bound(
         config: &Config,
         resolver: DuckLakeScopeResolver,
         binding: WorkspaceBinding,
         pool: Arc<CatalogPool>,
     ) -> Result<Arc<Self>> {
+        Self::bound_with_hooks(config, resolver, binding, pool, &[])
+    }
+
+    pub(crate) fn bound_with_hooks(
+        config: &Config,
+        resolver: DuckLakeScopeResolver,
+        binding: WorkspaceBinding,
+        pool: Arc<CatalogPool>,
+        extra_hooks: &[Arc<dyn SpanCommitHook>],
+    ) -> Result<Arc<Self>> {
         let workspace_id = binding.workspace_id.clone();
         let writer = Arc::new(DuckLakeWriter::new(binding, pool)?);
-        let post_commit =
-            post_commit_hooks_for(config, &resolver, &workspace_id, writer.metadata_schema());
+        let post_commit = post_commit_hooks_for(
+            config,
+            &resolver,
+            &workspace_id,
+            writer.metadata_schema(),
+            extra_hooks,
+        );
         Ok(Arc::new(Self::from_writer(
             writer,
             resolver,
@@ -348,6 +364,51 @@ mod after_commit_tests {
 
         assert_eq!(spans[0].workspace_id.as_deref(), Some(DEFAULT_WORKSPACE_ID));
     }
+
+    #[tokio::test]
+    async fn extra_span_hooks_run_only_after_successful_commit() {
+        let prepared = Arc::new(AtomicUsize::new(0));
+        let applied = Arc::new(AtomicUsize::new(0));
+        struct ExtraHook {
+            prepared: Arc<AtomicUsize>,
+            applied: Arc<AtomicUsize>,
+        }
+        impl SpanCommitHook for ExtraHook {
+            fn prepare(&self, batches: &[Vec<Span>]) -> Option<CommitWrite> {
+                let count: usize = batches.iter().map(|b| b.len()).sum();
+                self.prepared.fetch_add(count, Ordering::SeqCst);
+                let applied = self.applied.clone();
+                Some(Box::pin(async move {
+                    applied.fetch_add(count, Ordering::SeqCst);
+                }))
+            }
+        }
+
+        let extra: Vec<Arc<dyn SpanCommitHook>> = vec![Arc::new(ExtraHook {
+            prepared: prepared.clone(),
+            applied: applied.clone(),
+        })];
+        let mut config = Config::default();
+        let temp = tempfile::tempdir().expect("tempdir");
+        config.ducklake.metadata_path = temp.path().join("meta.sqlite").display().to_string();
+        config.ducklake.data_path = temp.path().join("data").display().to_string();
+        let resolver = DuckLakeScopeResolver::connect(&config)
+            .await
+            .expect("sqlite resolver");
+        let hooks = post_commit_hooks_for(&config, &resolver, DEFAULT_WORKSPACE_ID, "main", &extra);
+        let batch = vec![vec![crate::session_summary::test_span::span_at("s1", 1)]];
+
+        let writes_fail = hooks.prepare(&batch);
+        maybe_after_traces_commit(false, "t", 1, true, std::time::Duration::ZERO, writes_fail)
+            .await;
+        assert_eq!(prepared.load(Ordering::SeqCst), 1);
+        assert_eq!(applied.load(Ordering::SeqCst), 0);
+
+        let writes_ok = hooks.prepare(&batch);
+        maybe_after_traces_commit(true, "t", 1, true, std::time::Duration::ZERO, writes_ok).await;
+        assert_eq!(prepared.load(Ordering::SeqCst), 2);
+        assert_eq!(applied.load(Ordering::SeqCst), 1);
+    }
 }
 
 /// Build the post-commit read-model hooks for one tenant's traces writer.
@@ -356,6 +417,7 @@ pub(crate) fn post_commit_hooks_for(
     resolver: &DuckLakeScopeResolver,
     workspace_id: &str,
     metadata_schema: &str,
+    extra_hooks: &[Arc<dyn SpanCommitHook>],
 ) -> PostCommitHooks {
     let workspace_scoped = config.ducklake.workspace_scope_mode == WorkspaceScopeMode::Shared;
     let dirty = SessionSummaryDirty::with_metadata(
@@ -370,6 +432,7 @@ pub(crate) fn post_commit_hooks_for(
             crate::tag_index::TagIndexWriter::new(pool.clone(), metadata_schema, workspace_id);
         hooks.push(Arc::new(tag_index));
     }
+    hooks.extend(extra_hooks.iter().cloned());
     PostCommitHooks::new(hooks)
 }
 

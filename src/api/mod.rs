@@ -119,10 +119,22 @@ pub async fn create_router_with_roles(
     control_plane: Option<ControlPlaneRuntime>,
     roles: &crate::roles::ThelakeRoleSet,
 ) -> anyhow::Result<(Router, AppState)> {
+    create_router_with_roles_and_hooks(config, control_plane, roles, Vec::new()).await
+}
+
+/// Role-filtered HTTP router + [`AppState`] with extra post-commit span hooks.
+pub async fn create_router_with_roles_and_hooks(
+    config: Arc<Config>,
+    control_plane: Option<ControlPlaneRuntime>,
+    roles: &crate::roles::ThelakeRoleSet,
+    extra_span_hooks: Vec<Arc<dyn crate::ingest::SpanCommitHook>>,
+) -> anyhow::Result<(Router, AppState)> {
     let shared_mode =
         config.ducklake.workspace_scope_mode == crate::workspace_scope::WorkspaceScopeMode::Shared;
-    let workspace_manager =
-        Arc::new(WorkspaceManager::connect(config, control_plane.clone()).await?);
+    let workspace_manager = Arc::new(
+        WorkspaceManager::connect_with_span_hooks(config, control_plane.clone(), extra_span_hooks)
+            .await?,
+    );
     let state = AppState {
         workspaces: workspace_manager,
     };

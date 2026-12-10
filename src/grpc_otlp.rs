@@ -47,6 +47,7 @@ impl TraceService for GrpcLocalTraceService {
     }
 }
 
+#[allow(clippy::result_large_err)]
 async fn export_traces_with_default_workspace(
     state: &AppState,
     default_workspace: Option<&crate::authn::WorkspaceAuth>,

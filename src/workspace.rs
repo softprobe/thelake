@@ -154,6 +154,7 @@ pub struct WorkspaceManager {
     scope_registry: DuckLakeScopeResolver,
     catalog_sessions: CatalogSessions,
     promotion_usage: Arc<crate::promotion_recommendations::AttrUsageTracker>,
+    extra_span_hooks: Vec<Arc<dyn crate::ingest::SpanCommitHook>>,
     #[cfg(test)]
     build_counter: AtomicUsize,
 }
@@ -174,6 +175,7 @@ impl WorkspaceManager {
             scope_initialization_lock: Mutex::new(()),
             control_plane: None,
             scope_registry,
+            extra_span_hooks: Vec::new(),
             build_counter: AtomicUsize::new(0),
         }
     }
@@ -182,6 +184,15 @@ impl WorkspaceManager {
     pub async fn connect(
         config: Arc<Config>,
         control_plane: Option<ControlPlaneRuntime>,
+    ) -> Result<Self> {
+        Self::connect_with_span_hooks(config, control_plane, Vec::new()).await
+    }
+
+    /// Connect the catalog registry and attach extra post-commit span hooks.
+    pub async fn connect_with_span_hooks(
+        config: Arc<Config>,
+        control_plane: Option<ControlPlaneRuntime>,
+        extra_span_hooks: Vec<Arc<dyn crate::ingest::SpanCommitHook>>,
     ) -> Result<Self> {
         let scope_registry = DuckLakeScopeResolver::connect(config.as_ref()).await?;
         Ok(Self {
@@ -194,6 +205,7 @@ impl WorkspaceManager {
             scope_initialization_lock: Mutex::new(()),
             control_plane,
             scope_registry,
+            extra_span_hooks,
             #[cfg(test)]
             build_counter: AtomicUsize::new(0),
         })
@@ -492,11 +504,12 @@ impl WorkspaceManager {
             let counts_toward_liveness = true;
 
             let pool = self.catalog_sessions.pool_for(&physical).await?;
-            let ingest = IngestEngine::bound(
+            let ingest = IngestEngine::bound_with_hooks(
                 self.config.as_ref(),
                 resolver.clone(),
                 binding.clone(),
                 Arc::clone(&pool),
+                &self.extra_span_hooks,
             )?;
             let query = Arc::new(QueryEngine::bind(
                 pool,
