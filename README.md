@@ -34,7 +34,7 @@ PostgreSQL. Small batches may sit inlined in the catalog (default
 
 Flexible attributes are Parquet Variant values, kept in full. Workspace
 column promotion adds typed Parquet columns for hot filter and grouping keys
-— up to **6.12× faster `GROUP BY`** and **2.16× faster point lookups** —
+, up to **6.12x faster `GROUP BY`** and **2.16x faster point lookups**,
 without dropping the original payload. Promoted columns are ordinary typed
 Parquet fields, so external readers prune on them too.
 
