@@ -9,7 +9,7 @@ mod hot_attrs;
 mod job;
 mod list;
 pub mod list_query;
-mod reduce;
+pub(crate) mod reduce;
 
 pub use ddl::{
     ensure_session_summary_tables, ensure_shared_session_summary_tables,
@@ -28,9 +28,9 @@ pub use list_query::{
     SessionOrderBy, SessionSearchRequest, SessionSearchResponse, SessionSummary, SortDirection,
 };
 pub use reduce::validate_rebuild_window;
-pub(crate) use reduce::SummaryRow;
 pub(crate) use reduce::{
-    rebuild_workspace_window, rebuild_workspace_window_cancellable, reduce_workspace,
+    rebuild_workspace_window, rebuild_workspace_window_cancellable, reduce_workspace, DirtyClaim,
+    SummaryRow,
 };
 
 #[cfg(test)]

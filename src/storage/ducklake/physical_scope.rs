@@ -5,12 +5,14 @@
 //! public product API is re-exported from [`crate::workspace_scope`].
 
 use crate::config::{
-    default_ducklake_catalog_alias, default_ducklake_data_path, default_ducklake_metadata_path,
-    default_ducklake_metadata_schema, DuckLakeConfig,
+    canonicalize_local_path, default_ducklake_catalog_alias, default_ducklake_data_path,
+    default_ducklake_metadata_path, default_ducklake_metadata_schema, extract_local_warehouse_path,
+    extract_sqlite_catalog_path, DuckLakeConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::path::Path;
 
 /// Sentinel workspace id for the process-default / unauthenticated lake.
 ///
@@ -25,6 +27,12 @@ pub fn effective_workspace_id(workspace_id: &str) -> &str {
     } else {
         workspace_id
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CatalogAttachTarget<'a> {
+    Sqlite { db_path: &'a str },
+    Postgres { dsn: &'a str, schema: &'a str },
 }
 
 /// Selects whether workspaces receive isolated or shared physical storage.
@@ -142,11 +150,17 @@ impl PhysicalScope {
         catalog_alias: impl Into<String>,
         metadata_schema: impl Into<String>,
     ) -> Self {
+        let metadata_path = metadata_path.into();
+        let metadata_schema = if extract_sqlite_catalog_path(&metadata_path).is_some() {
+            "main".to_string()
+        } else {
+            metadata_schema.into()
+        };
         Self {
-            metadata_path: metadata_path.into(),
+            metadata_path,
             data_path: data_path.into(),
             catalog_alias: catalog_alias.into(),
-            metadata_schema: metadata_schema.into(),
+            metadata_schema,
         }
     }
 
@@ -158,18 +172,20 @@ impl PhysicalScope {
             config.metadata_path.clone(),
             config.data_path.clone(),
             config.catalog_alias.clone(),
-            config.metadata_schema.clone(),
+            config.effective_metadata_schema(),
         )
     }
 
     /// Opaque map/dedupe/registry identity.
     pub(crate) fn id(&self) -> ScopeId {
+        let catalog = canonical_catalog_identity(&self.metadata_path);
+        let warehouse = canonical_warehouse_identity(&self.data_path);
         let mut encoded = String::from("ducklake:");
         for part in [
-            &self.metadata_path,
-            &self.data_path,
-            &self.catalog_alias,
-            &self.metadata_schema,
+            catalog.as_str(),
+            warehouse.as_str(),
+            self.catalog_alias.as_str(),
+            self.metadata_schema.as_str(),
         ] {
             encoded.push_str(&part.len().to_string());
             encoded.push(':');
@@ -219,6 +235,22 @@ impl PhysicalScope {
         &self.metadata_path
     }
 
+    pub(crate) fn is_sqlite_catalog(&self) -> bool {
+        matches!(self.catalog_target(), CatalogAttachTarget::Sqlite { .. })
+    }
+
+    pub(crate) fn catalog_target(&self) -> CatalogAttachTarget<'_> {
+        if let Some(db_path) = extract_sqlite_catalog_path(&self.metadata_path) {
+            return CatalogAttachTarget::Sqlite { db_path };
+        }
+        let raw = self.metadata_path.trim();
+        let dsn = raw.strip_prefix("postgres:").map(str::trim).unwrap_or(raw);
+        CatalogAttachTarget::Postgres {
+            dsn,
+            schema: &self.metadata_schema,
+        }
+    }
+
     pub(crate) fn warehouse_uri(&self) -> &str {
         &self.data_path
     }
@@ -243,19 +275,26 @@ impl PhysicalScope {
     pub(crate) fn attach_serialization_key(&self) -> String {
         format!(
             "{}|{}|{}|{}",
-            self.metadata_path, self.metadata_schema, self.data_path, self.catalog_alias
+            canonical_catalog_identity(&self.metadata_path),
+            self.metadata_schema,
+            canonical_warehouse_identity(&self.data_path),
+            self.catalog_alias
         )
     }
 
     pub(crate) fn writer_pool_key(&self) -> String {
         format!(
             "{}|{}|{}",
-            self.metadata_path, self.metadata_schema, self.data_path
+            canonical_catalog_identity(&self.metadata_path),
+            self.metadata_schema,
+            canonical_warehouse_identity(&self.data_path)
         )
     }
 
     pub(crate) fn same_warehouse_as(&self, other: &Self) -> bool {
-        self.metadata_schema == other.metadata_schema && self.data_path == other.data_path
+        self.metadata_schema == other.metadata_schema
+            && canonical_warehouse_identity(&self.data_path)
+                == canonical_warehouse_identity(&other.data_path)
     }
 
     pub(crate) fn forbidden_sql_identifiers(&self) -> Vec<String> {
@@ -266,6 +305,25 @@ impl PhysicalScope {
             self.metadata_path.clone(),
             self.data_path.clone(),
         ]
+    }
+}
+
+fn canonical_catalog_identity(metadata_path: &str) -> String {
+    match extract_sqlite_catalog_path(metadata_path) {
+        Some(path) => format!(
+            "sqlite:{}",
+            canonicalize_local_path(Path::new(path)).display()
+        ),
+        None => metadata_path.to_string(),
+    }
+}
+
+fn canonical_warehouse_identity(data_path: &str) -> String {
+    match extract_local_warehouse_path(data_path) {
+        Some(local_dir) => canonicalize_local_path(Path::new(local_dir))
+            .to_string_lossy()
+            .into_owned(),
+        None => data_path.trim().trim_end_matches('/').to_string(),
     }
 }
 
@@ -441,6 +499,36 @@ mod tests {
         assert_eq!(scope.attach_alias(), config.catalog_alias.as_str());
         assert_eq!(scope.pg_namespace(), config.metadata_schema.as_str());
         assert!(!scope.id().registry_token().is_empty());
+    }
+
+    #[test]
+    fn physical_scope_canonicalizes_sqlite_and_local_warehouse_identities() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let cat = dir.path().join("catalog.sqlite");
+        let data = dir.path().join("warehouse");
+
+        let a = PhysicalScope::new(
+            format!("sqlite:{}", cat.display()),
+            format!("file://{}/", data.display()),
+            "softprobe",
+            "softprobe",
+        );
+        let b = PhysicalScope::new(
+            format!("sqlite://{}/./catalog.sqlite", dir.path().display()),
+            data.to_string_lossy().into_owned(),
+            "softprobe",
+            "ignored_non_main",
+        );
+        let c = PhysicalScope::from_provision(&a, "softprobe", format!("{}/", data.display()));
+
+        assert_eq!(a.pg_namespace(), "main");
+        assert_eq!(b.pg_namespace(), "main");
+        assert_eq!(c.pg_namespace(), "main");
+        assert_eq!(a.id(), b.id());
+        assert_eq!(a.id(), c.id());
+        assert!(a.same_warehouse_as(&b));
+        assert_eq!(a.attach_serialization_key(), b.attach_serialization_key());
+        assert_eq!(a.writer_pool_key(), b.writer_pool_key());
     }
 
     #[test]

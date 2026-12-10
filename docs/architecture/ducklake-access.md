@@ -72,8 +72,10 @@ regression coverage.
 `WorkspaceManager` owns engine creation and caching by workspace scope.
 Application handlers receive engines through `AppState`; they do not open
 DuckDB connections or construct catalog attachments themselves. Catalog
-metadata uses PostgreSQL in production. See [workspace identity](workspace-identity.md)
-for isolated and shared physical scopes.
+metadata uses `CatalogConfig::Postgres` in hosted deployments and
+`CatalogConfig::Sqlite` (plus `SqliteMetadataStore`) in local deployments.
+See [workspace identity](workspace-identity.md) for isolated and shared physical
+scopes.
 
 Test coverage: `src/storage/ducklake/physical_scope.rs` asserts this inventory
 lists every production connection-owning path.

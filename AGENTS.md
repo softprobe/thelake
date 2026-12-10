@@ -35,6 +35,9 @@ These are hard repository contracts, not review preferences:
 
 # DuckLake catalog
 
-Production uses a **Postgres** DuckLake catalog only. Do not reintroduce
-sqlite/postgres catalog branching in production code. Workspace engines are
-obtained only via `WorkspaceManager::workspace_for` (through `AppState`).
+Production supports typed `CatalogConfig::{Sqlite, Postgres}` and
+`WarehouseConfig::{LocalFs, S3, Gcs}`. Hosted deployments use PostgreSQL; local
+developer mode uses SQLite + local Parquet without external databases. Catalog
+adapter differences stay inside `src/storage/ducklake/` and `src/metadata/`.
+Workspace engines are obtained only via `WorkspaceManager::workspace_for`
+(through `AppState`).

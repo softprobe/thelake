@@ -43,7 +43,7 @@ impl DuckLakeWriter {
         self.access.physical_scope()
     }
 
-    /// Bound Postgres metadata schema — the only codec engines need upward.
+    /// Bound catalog metadata schema — the only codec engines need upward.
     pub(crate) fn metadata_schema(&self) -> &str {
         self.access.physical_scope().pg_namespace()
     }
@@ -577,6 +577,9 @@ impl DuckLakeWriter {
     }
 
     pub(super) fn ensure_schema_for(conn: &Connection, scope: &PhysicalScope) -> Result<()> {
+        if scope.is_sqlite_catalog() {
+            return Ok(());
+        }
         conn.execute_batch(&format!(
             "CREATE SCHEMA IF NOT EXISTS {}.{};",
             scope.attach_alias(),

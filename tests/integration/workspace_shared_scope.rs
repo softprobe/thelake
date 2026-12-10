@@ -7,7 +7,7 @@ use axum::Router;
 use chrono::Utc;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use softprobe_runtime::async_jobs::{LeaseStore, PostgresLeaseStore};
+use softprobe_runtime::async_jobs::LeaseStore;
 use softprobe_runtime::authn::WorkspaceAuth;
 use softprobe_runtime::config::Config;
 use softprobe_runtime::models::{Log, Score, ScoreConfig, ScoreDataType, ScoreSource, Span};
@@ -527,7 +527,7 @@ async fn shared_scope_stamps_writes_filters_queries_and_shares_promotions() {
     assert_eq!(loki_b["data"]["result"].as_array().unwrap().len(), 1);
     assert!(loki_b.to_string().contains(&format!("log-{workspace_b}")));
 
-    let leases = PostgresLeaseStore::from_workspaces(&state.workspaces);
+    let leases = state.workspaces.lease_store();
     let (lease_a, lease_b) = tokio::join!(
         leases.acquire_lease(
             "workspace_session_summary_rebuild",

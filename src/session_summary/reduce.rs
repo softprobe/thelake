@@ -1,11 +1,13 @@
 //! Claim dirty → full session bounds → lake aggregate → UPSERT → ack.
 
 use crate::config::Config;
+use crate::metadata::MetadataStore;
 use crate::storage::ducklake::PhysicalScope;
 use crate::workspace::quote_pg_ident;
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
 use deadpool_postgres::Pool;
+use std::sync::Arc;
 use tracing::warn;
 
 const LOAD_SUMMARY_BOUNDS_SQL: &str =
@@ -13,7 +15,7 @@ const LOAD_SUMMARY_BOUNDS_SQL: &str =
 const LOAD_WORKSPACE_SUMMARY_BOUNDS_SQL: &str =
     include_str!("../sql/session_summary/load_workspace_summary_bounds.sql");
 
-/// One claimed dirty row with its PostgreSQL-maintained acknowledgement generation.
+/// One claimed dirty row with its metadata-store acknowledgement generation.
 #[derive(Debug, Clone)]
 pub struct DirtyClaim {
     pub session_id: String,
@@ -91,7 +93,6 @@ pub fn batch_reduce_window(
     Some((batch_from?, batch_to?))
 }
 
-#[allow(dead_code)]
 pub async fn claim_dirty(
     pool: &Pool,
     metadata_schema: &str,
@@ -179,7 +180,6 @@ async fn claim_dirty_scoped(
     Ok((claims, snapshot))
 }
 
-#[allow(dead_code)]
 pub async fn dirty_depth(pool: &Pool, metadata_schema: &str) -> Result<i64> {
     let client = pool.get().await.context("dirty_depth pool")?;
     let schema = quote_pg_ident(metadata_schema);
@@ -213,7 +213,6 @@ pub async fn dirty_depth_for_workspace(
         .get(0))
 }
 
-#[allow(dead_code)]
 pub async fn load_summary_bounds(
     pool: &Pool,
     metadata_schema: &str,
@@ -269,7 +268,7 @@ pub async fn load_summary_bounds_for_workspace(
     Ok(out)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub async fn ack_dirty(
     pool: &Pool,
     metadata_schema: &str,
@@ -279,6 +278,7 @@ pub async fn ack_dirty(
     ack_dirty_scoped(pool, metadata_schema, None, claims, claim_token).await
 }
 
+#[cfg(test)]
 async fn ack_dirty_scoped(
     pool: &Pool,
     metadata_schema: &str,
@@ -356,7 +356,6 @@ async fn clear_dirty_claims_in_transaction(
     Ok(())
 }
 
-#[allow(dead_code)]
 pub async fn upsert_summary_rows(
     pool: &Pool,
     metadata_schema: &str,
@@ -550,7 +549,7 @@ pub fn validate_rebuild_window(
 /// Window rebuild: lake aggregate (no IN-list) → absolute UPSERT. No dirty claim/ack.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn rebuild_workspace_window(
-    pool: &Pool,
+    metadata: &Arc<dyn MetadataStore>,
     metadata_schema: &str,
     config: &Config,
     scope: &PhysicalScope,
@@ -561,7 +560,7 @@ pub(crate) async fn rebuild_workspace_window(
     max_reduce_span_seconds: u64,
 ) -> Result<usize> {
     rebuild_workspace_window_cancellable(
-        pool,
+        metadata,
         metadata_schema,
         config,
         scope,
@@ -577,7 +576,7 @@ pub(crate) async fn rebuild_workspace_window(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn rebuild_workspace_window_cancellable(
-    pool: &Pool,
+    metadata: &Arc<dyn MetadataStore>,
     metadata_schema: &str,
     config: &Config,
     scope: &PhysicalScope,
@@ -609,18 +608,16 @@ pub(crate) async fn rebuild_workspace_window_cancellable(
     })
     .await
     .map_err(|e| anyhow!("rebuild join: {e}"))??;
-    if workspace_scoped {
-        upsert_summary_rows_for_workspace(pool, metadata_schema, workspace_id, &rows).await?;
-    } else {
-        upsert_summary_rows(pool, metadata_schema, &rows).await?;
-    }
+    metadata
+        .upsert_summary_rows(metadata_schema, workspace_id, workspace_scoped, &rows)
+        .await?;
     Ok(rows.len())
 }
 
 /// Full reduce pipeline for one workspace. Empty dirty → Ok no-op.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn reduce_workspace(
-    pool: &Pool,
+    metadata: &Arc<dyn MetadataStore>,
     metadata_schema: &str,
     workspace_id: &str,
     config: &Config,
@@ -631,11 +628,10 @@ pub(crate) async fn reduce_workspace(
     let reduce_started = std::time::Instant::now();
     let workspace_scoped =
         config.ducklake.workspace_scope_mode == crate::workspace_scope::WorkspaceScopeMode::Shared;
-    let depth = match if workspace_scoped {
-        dirty_depth_for_workspace(pool, metadata_schema, workspace_id).await
-    } else {
-        dirty_depth(pool, metadata_schema).await
-    } {
+    let depth = match metadata
+        .dirty_depth(metadata_schema, workspace_id, workspace_scoped)
+        .await
+    {
         Ok(n) => n,
         Err(err) => {
             warn!(
@@ -651,12 +647,15 @@ pub(crate) async fn reduce_workspace(
     let claim_started = std::time::Instant::now();
     let claim_ttl =
         std::time::Duration::from_secs(config.session_summary.dirty_claim_ttl_seconds.max(1));
-    let (claims, _snapshot) = if workspace_scoped {
-        claim_dirty_for_workspace(pool, metadata_schema, workspace_id, max_sessions, claim_ttl)
-            .await?
-    } else {
-        claim_dirty(pool, metadata_schema, max_sessions, claim_ttl).await?
-    };
+    let (claims, _snapshot) = metadata
+        .claim_dirty(
+            metadata_schema,
+            workspace_id,
+            workspace_scoped,
+            max_sessions,
+            claim_ttl,
+        )
+        .await?;
     crate::self_monitoring::record_session_summary_reduce_step(
         workspace_id,
         crate::self_monitoring::reduce_step::CLAIM,
@@ -672,11 +671,9 @@ pub(crate) async fn reduce_workspace(
     }
 
     let ids: Vec<String> = claims.iter().map(|c| c.session_id.clone()).collect();
-    let bounds: std::collections::HashMap<String, (i64, Option<i64>)> = if workspace_scoped {
-        load_summary_bounds_for_workspace(pool, metadata_schema, workspace_id, &ids).await?
-    } else {
-        load_summary_bounds(pool, metadata_schema, &ids).await?
-    };
+    let bounds: std::collections::HashMap<String, (i64, Option<i64>)> = metadata
+        .load_summary_bounds(metadata_schema, workspace_id, workspace_scoped, &ids)
+        .await?;
     let now = Utc::now();
     let (from, to) =
         batch_reduce_window(&claims, &bounds).ok_or_else(|| anyhow!("empty claims after claim"))?;
@@ -714,15 +711,16 @@ pub(crate) async fn reduce_workspace(
     );
 
     let claim_token = &claims[0].claim_token;
-    let (acked, upsert_elapsed, ack_elapsed) = publish_claimed_summary_rows(
-        pool,
-        metadata_schema,
-        workspace_scoped.then_some(workspace_id),
-        &claims,
-        claim_token,
-        &rows,
-    )
-    .await?;
+    let (acked, upsert_elapsed, ack_elapsed) = metadata
+        .publish_claimed_summary_rows(
+            metadata_schema,
+            workspace_id,
+            workspace_scoped,
+            &claims,
+            claim_token,
+            &rows,
+        )
+        .await?;
     crate::self_monitoring::record_session_summary_reduce_step(
         workspace_id,
         crate::self_monitoring::reduce_step::UPSERT,

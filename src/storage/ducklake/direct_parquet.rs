@@ -222,25 +222,21 @@ pub(super) fn build_warehouse_store(config: &Config, data_path: &str) -> Result<
         });
     }
 
-    std::fs::create_dir_all(data_path)?;
-    let store = LocalFileSystem::new_with_prefix(data_path)?;
+    let local_dir = crate::config::extract_local_warehouse_path(data_path)
+        .unwrap_or(data_path)
+        .trim_end_matches('/');
+    std::fs::create_dir_all(local_dir)?;
+    let store = LocalFileSystem::new_with_prefix(local_dir)?;
     Ok(WarehouseStore {
         store: Arc::new(store),
-        data_path: data_path.to_string(),
+        data_path: local_dir.to_string(),
         key_prefix: String::new(),
         is_remote: false,
     })
 }
 
 fn split_bucket_prefix(rest: &str) -> Result<(&str, &str)> {
-    let trimmed = rest.trim_matches('/');
-    if trimmed.is_empty() {
-        return Err(anyhow!("object store URI is missing bucket name"));
-    }
-    match trimmed.split_once('/') {
-        Some((bucket, prefix)) => Ok((bucket, prefix.trim_matches('/'))),
-        None => Ok((trimmed, "")),
-    }
+    crate::config::split_bucket_prefix_parts(rest)
 }
 
 #[cfg(test)]

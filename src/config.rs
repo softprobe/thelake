@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 
 /// Softprobe runtime configuration.
 ///
@@ -24,7 +25,7 @@ pub struct Config {
     /// Optional soft coalesce for OTLP ingest (ack-on-enqueue when interval > 0).
     #[serde(default)]
     pub ingest: IngestConfig,
-    /// Derived session list summary + dirty queue (Postgres catalog only).
+    /// Derived session list summary + dirty queue.
     #[serde(default)]
     pub session_summary: SessionSummaryConfig,
     /// Self-monitoring ops lake (Design 2). Disabled by default.
@@ -32,8 +33,7 @@ pub struct Config {
     pub self_monitoring: SelfMonitoringConfig,
 }
 
-/// Session list summary knobs. Always active for the Postgres DuckLake
-/// catalog; dirty + reduce + rebuild + hot-attrs share the same runtime.
+/// Session list summary knobs; dirty + reduce + rebuild + hot-attrs share the same runtime.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionSummaryConfig {
@@ -400,9 +400,7 @@ fn default_reader_safety_grace_seconds() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DuckLakeConfig {
-    /// Bare Postgres connection KV string (`host=... port=... dbname=...`).
-    /// Used by the always-on control-plane registry and by DuckLake ATTACH
-    /// (which prefixes `postgres:` in one place in the session factory).
+    /// Catalog location: SQLite path/`sqlite:` URI or Postgres KV/URL connection string.
     #[serde(default = "default_ducklake_metadata_path")]
     pub metadata_path: String,
     #[serde(default = "default_ducklake_data_path")]
@@ -475,11 +473,273 @@ fn default_writer_pool_size() -> usize {
     4
 }
 
+/// Parsed DuckLake catalog backend configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogConfig {
+    Sqlite { path: PathBuf },
+    Postgres { url: String, schema: String },
+}
+
+/// Parsed DuckLake warehouse backend configuration (`LocalFs`, `S3`, or `Gcs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WarehouseConfig {
+    LocalFs {
+        root: PathBuf,
+    },
+    S3 {
+        bucket: String,
+        prefix: String,
+        region: String,
+        endpoint: Option<String>,
+    },
+    Gcs {
+        bucket: String,
+        prefix: String,
+    },
+}
+
 impl DuckLakeConfig {
-    /// Effective writer pool size, clamped to 1..=16.
+    /// Local SQLite catalog + local filesystem warehouse configuration.
+    pub fn sqlite(catalog_path: impl AsRef<Path>, data_path: impl AsRef<Path>) -> Self {
+        Self {
+            metadata_path: format!("sqlite:{}", catalog_path.as_ref().display()),
+            data_path: data_path.as_ref().to_string_lossy().into_owned(),
+            catalog_alias: default_ducklake_catalog_alias(),
+            metadata_schema: "main".to_string(),
+            writer_pool_size: 1,
+            ..Self::default()
+        }
+    }
+
+    /// Effective DuckLake metadata schema: `"main"` for SQLite catalogs, `metadata_schema` otherwise.
+    pub fn effective_metadata_schema(&self) -> &str {
+        if extract_sqlite_catalog_path(&self.metadata_path).is_some() {
+            "main"
+        } else {
+            &self.metadata_schema
+        }
+    }
+
+    /// Parse `metadata_path` and `metadata_schema` into a typed [`CatalogConfig`].
+    pub fn catalog_config(&self) -> anyhow::Result<CatalogConfig> {
+        let raw = self.metadata_path.trim();
+        if raw.is_empty() {
+            anyhow::bail!("ducklake.metadata_path must not be empty");
+        }
+        if raw.starts_with("sqlite://") && raw["sqlite://".len()..].trim().is_empty() {
+            anyhow::bail!("sqlite:// catalog URI must include a path");
+        }
+        if raw.starts_with("sqlite:")
+            && !raw.starts_with("sqlite://")
+            && raw["sqlite:".len()..].trim().is_empty()
+        {
+            anyhow::bail!("sqlite: catalog URI must include a path");
+        }
+        if raw.starts_with("postgres://") || raw.starts_with("postgresql://") {
+            return Ok(CatalogConfig::Postgres {
+                url: raw.to_string(),
+                schema: self.metadata_schema.clone(),
+            });
+        }
+        if let Some(rest) = raw.strip_prefix("postgres:") {
+            let url = rest.trim();
+            if url.is_empty() {
+                anyhow::bail!("postgres: catalog URI must include connection parameters");
+            }
+            return Ok(CatalogConfig::Postgres {
+                url: url.to_string(),
+                schema: self.metadata_schema.clone(),
+            });
+        }
+        if looks_like_postgres_kv(raw) {
+            return Ok(CatalogConfig::Postgres {
+                url: raw.to_string(),
+                schema: self.metadata_schema.clone(),
+            });
+        }
+        if let Some(path) = extract_sqlite_catalog_path(raw) {
+            return Ok(CatalogConfig::Sqlite {
+                path: PathBuf::from(path),
+            });
+        }
+        anyhow::bail!(
+            "unsupported ducklake.metadata_path `{raw}`; expected sqlite:<path>, a .sqlite/.db path, or a postgres connection string"
+        );
+    }
+
+    /// Parse `data_path` + object store settings into a typed [`WarehouseConfig`].
+    pub fn warehouse_config(
+        &self,
+        object_store: &ObjectStoreConfig,
+    ) -> anyhow::Result<WarehouseConfig> {
+        let raw = self.data_path.trim();
+        if raw.is_empty() {
+            anyhow::bail!("ducklake.data_path must not be empty");
+        }
+        let trimmed = raw.trim_end_matches('/');
+        if let Some(rest) = trimmed.strip_prefix("s3://") {
+            let (bucket, prefix) = split_bucket_prefix_parts(rest)?;
+            return Ok(WarehouseConfig::S3 {
+                bucket: bucket.to_string(),
+                prefix: prefix.to_string(),
+                region: object_store.region.clone(),
+                endpoint: object_store.endpoint.clone(),
+            });
+        }
+        if let Some(rest) = trimmed.strip_prefix("gs://") {
+            let (bucket, prefix) = split_bucket_prefix_parts(rest)?;
+            return Ok(WarehouseConfig::Gcs {
+                bucket: bucket.to_string(),
+                prefix: prefix.to_string(),
+            });
+        }
+        let local_root = extract_local_warehouse_path(raw).unwrap_or(raw);
+        Ok(WarehouseConfig::LocalFs {
+            root: PathBuf::from(local_root),
+        })
+    }
+
+    /// Effective writer pool size, serialized to `1` for SQLite or clamped to `1..=16` for Postgres.
     pub fn effective_writer_pool_size(&self) -> usize {
+        if extract_sqlite_catalog_path(&self.metadata_path).is_some() {
+            return 1;
+        }
         self.writer_pool_size.clamp(1, 16)
     }
+}
+
+pub(crate) fn split_bucket_prefix_parts(rest: &str) -> anyhow::Result<(&str, &str)> {
+    let trimmed = rest.trim_matches('/');
+    if trimmed.is_empty() {
+        anyhow::bail!("object store URI is missing bucket name");
+    }
+    match trimmed.split_once('/') {
+        Some((bucket, prefix)) => Ok((bucket, prefix.trim_matches('/'))),
+        None => Ok((trimmed, "")),
+    }
+}
+
+fn looks_like_postgres_kv(raw: &str) -> bool {
+    raw.split_whitespace().any(|part| {
+        let Some((key, _)) = part.split_once('=') else {
+            return false;
+        };
+        matches!(
+            key,
+            "host"
+                | "hostaddr"
+                | "port"
+                | "dbname"
+                | "database"
+                | "user"
+                | "username"
+                | "password"
+                | "sslmode"
+                | "options"
+                | "service"
+        )
+    })
+}
+
+fn looks_like_sqlite_path(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.ends_with(".sqlite")
+        || lower.ends_with(".sqlite3")
+        || lower.ends_with(".db")
+        || raw.starts_with('/')
+        || raw.starts_with("./")
+        || raw.starts_with("../")
+}
+
+pub(crate) fn extract_sqlite_catalog_path(raw: &str) -> Option<&str> {
+    let raw = raw.trim();
+    if let Some(rest) = raw.strip_prefix("sqlite://") {
+        let path = rest.trim();
+        return (!path.is_empty()).then_some(path);
+    }
+    if let Some(rest) = raw.strip_prefix("sqlite:") {
+        let path = rest.trim();
+        return (!path.is_empty()).then_some(path);
+    }
+    if !raw.starts_with("postgres") && !looks_like_postgres_kv(raw) && looks_like_sqlite_path(raw) {
+        return Some(raw);
+    }
+    None
+}
+
+pub(crate) fn extract_local_warehouse_path(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("s3://") || trimmed.starts_with("gs://") {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("file://localhost") {
+        let rest = rest.trim();
+        if !rest.is_empty() {
+            return Some(rest);
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let rest = rest.trim();
+        if !rest.is_empty() {
+            return Some(rest);
+        }
+    }
+    Some(trimmed)
+}
+
+pub(crate) fn canonicalize_local_path(raw: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(raw) {
+        return canon;
+    }
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(raw)
+    } else {
+        raw.to_path_buf()
+    };
+    let normalized = lexically_normalize_path(&abs);
+    if let Ok(canon) = std::fs::canonicalize(&normalized) {
+        return canon;
+    }
+    let mut existing = normalized.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return normalized;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return normalized;
+        };
+        existing = parent;
+    }
+    let mut resolved = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    for component in tail.into_iter().rev() {
+        resolved.push(component);
+    }
+    resolved
+}
+
+fn lexically_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
 }
 
 /// Resolved object-store credentials (never loaded from YAML).
@@ -505,6 +765,19 @@ impl ObjectStoreCredentials {
 }
 
 impl Config {
+    /// Zero-Docker local SQLite catalog + local filesystem warehouse configuration.
+    pub fn local_sqlite(catalog_path: impl AsRef<Path>, data_path: impl AsRef<Path>) -> Self {
+        Self {
+            ducklake: DuckLakeConfig::sqlite(catalog_path, data_path),
+            // Local warehouse reads from disk without requiring remote cache_httpfs.
+            query: QueryConfig {
+                cache_dir: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
     /// Single query worker + single writer connection for in-process / local tests.
     /// Keeps production defaults (`max_connections=10`, `writer_pool_size=4`) elsewhere.
     pub fn shrink_pools_for_tests(&mut self) {
@@ -651,7 +924,7 @@ fn fetch_instance_metadata_credentials() -> anyhow::Result<ObjectStoreCredential
 #[cfg(test)]
 mod tests {
     use super::{
-        resolve_write_timeout_seconds, Config, ABSOLUTE_MAX_WRITE_TIMEOUT_SECONDS,
+        resolve_write_timeout_seconds, Config, DuckLakeConfig, ABSOLUTE_MAX_WRITE_TIMEOUT_SECONDS,
         AWS_EC2_IMDS_IAM_CREDENTIALS_URL,
     };
     use std::sync::Mutex;
@@ -918,7 +1191,6 @@ ducklake:
 
     #[test]
     fn shared_workspace_scope_is_allowed_with_postgres_catalog() {
-        // The normal runtime path is always the Postgres DuckLake catalog.
         let mut c = Config::default();
         c.ducklake.metadata_path = "postgres:host=localhost dbname=ducklake".to_string();
         c.ducklake.workspace_scope_mode = crate::workspace_scope::WorkspaceScopeMode::Shared;
@@ -1055,5 +1327,140 @@ object_store:
         assert_eq!(creds.access_key_id.as_deref(), Some("gcs-key"));
         assert_eq!(creds.secret_access_key.as_deref(), Some("gcs-secret"));
         assert!(creds.is_complete());
+    }
+
+    #[test]
+    fn catalog_config_parses_sqlite_uris_and_paths() {
+        let mut dl = DuckLakeConfig {
+            metadata_path: "sqlite:/tmp/blackbox/catalog.sqlite".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            dl.catalog_config().expect("sqlite: parses"),
+            super::CatalogConfig::Sqlite {
+                path: std::path::PathBuf::from("/tmp/blackbox/catalog.sqlite"),
+            }
+        );
+
+        dl.metadata_path = "sqlite:///var/lib/blackbox/cat.db".to_string();
+        assert_eq!(
+            dl.catalog_config().expect("sqlite:// parses"),
+            super::CatalogConfig::Sqlite {
+                path: std::path::PathBuf::from("/var/lib/blackbox/cat.db"),
+            }
+        );
+
+        dl.metadata_path = "/tmp/meta.sqlite".to_string();
+        assert_eq!(
+            dl.catalog_config().expect("bare sqlite path parses"),
+            super::CatalogConfig::Sqlite {
+                path: std::path::PathBuf::from("/tmp/meta.sqlite"),
+            }
+        );
+    }
+
+    #[test]
+    fn catalog_config_parses_postgres_kv_and_urls() {
+        let mut dl = DuckLakeConfig::default();
+        assert_eq!(
+            dl.catalog_config().expect("default pg kv"),
+            super::CatalogConfig::Postgres {
+                url: dl.metadata_path.clone(),
+                schema: "softprobe".to_string(),
+            }
+        );
+
+        dl.metadata_path = "postgres:host=localhost dbname=ducklake".to_string();
+        assert_eq!(
+            dl.catalog_config().expect("postgres: prefix stripped"),
+            super::CatalogConfig::Postgres {
+                url: "host=localhost dbname=ducklake".to_string(),
+                schema: "softprobe".to_string(),
+            }
+        );
+
+        dl.metadata_path = "postgresql://ducklake:pw@localhost:5432/ducklake".to_string();
+        assert_eq!(
+            dl.catalog_config().expect("postgresql:// url"),
+            super::CatalogConfig::Postgres {
+                url: "postgresql://ducklake:pw@localhost:5432/ducklake".to_string(),
+                schema: "softprobe".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn catalog_config_rejects_empty_and_unknown_values() {
+        let mut dl = DuckLakeConfig {
+            metadata_path: "   ".to_string(),
+            ..Default::default()
+        };
+        assert!(dl.catalog_config().is_err());
+
+        dl.metadata_path = "mysql://localhost/db".to_string();
+        assert!(dl.catalog_config().is_err());
+    }
+
+    #[test]
+    fn warehouse_config_parses_local_s3_and_gcs() {
+        let mut cfg = Config::default();
+        assert_eq!(
+            cfg.ducklake
+                .warehouse_config(&cfg.object_store)
+                .expect("local warehouse"),
+            super::WarehouseConfig::LocalFs {
+                root: std::path::PathBuf::from("./warehouse/ducklake/data/"),
+            }
+        );
+
+        cfg.object_store.endpoint = Some("http://localhost:9000".to_string());
+        cfg.object_store.region = "eu-central-1".to_string();
+        cfg.ducklake.data_path = "s3://telemetry-bucket/prod/v1/".to_string();
+        assert_eq!(
+            cfg.ducklake
+                .warehouse_config(&cfg.object_store)
+                .expect("s3 warehouse"),
+            super::WarehouseConfig::S3 {
+                bucket: "telemetry-bucket".to_string(),
+                prefix: "prod/v1".to_string(),
+                region: "eu-central-1".to_string(),
+                endpoint: Some("http://localhost:9000".to_string()),
+            }
+        );
+
+        cfg.ducklake.data_path = "file:///var/lib/softprobe/warehouse/".to_string();
+        assert_eq!(
+            cfg.ducklake
+                .warehouse_config(&cfg.object_store)
+                .expect("file:// local warehouse"),
+            super::WarehouseConfig::LocalFs {
+                root: std::path::PathBuf::from("/var/lib/softprobe/warehouse/"),
+            }
+        );
+
+        cfg.ducklake.data_path = "gs://gcs-bucket/warehouse".to_string();
+        assert_eq!(
+            cfg.ducklake
+                .warehouse_config(&cfg.object_store)
+                .expect("gcs warehouse"),
+            super::WarehouseConfig::Gcs {
+                bucket: "gcs-bucket".to_string(),
+                prefix: "warehouse".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn local_sqlite_constructor_sets_single_writer_and_main_schema() {
+        let mut cfg = Config::local_sqlite("/tmp/bb/catalog.sqlite", "/tmp/bb/data");
+        assert_eq!(cfg.ducklake.effective_writer_pool_size(), 1);
+        assert_eq!(cfg.ducklake.metadata_schema, "main");
+        assert!(cfg.query.cache_dir.is_none());
+        cfg.ducklake.writer_pool_size = 8;
+        assert_eq!(
+            cfg.ducklake.effective_writer_pool_size(),
+            1,
+            "SQLite must stay single-writer even if writer_pool_size is raised"
+        );
     }
 }

@@ -132,7 +132,7 @@ pub async fn create_router_with_roles(
         .workspaces
         .provision_scope(crate::workspace::ScopeProvisioningRequest {
             scope_id: crate::workspace_scope::DEFAULT_WORKSPACE_ID.to_string(),
-            metadata_schema: ducklake.metadata_schema.clone(),
+            metadata_schema: ducklake.effective_metadata_schema().to_string(),
             data_path: ducklake.data_path.clone(),
         })
         .await

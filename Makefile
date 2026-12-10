@@ -368,7 +368,7 @@ ducklake-extension:
 test: ensure-cache ducklake-extension explorer-assets
 	bash tests/scripts/ducklake_extension_download_test.sh
 	@echo "unit + lightweight tests (no e2e infra)..."
-	cargo test $(CARGO_PROFILE_FLAG) --lib --test tests --test compatibility -- --test-threads=1
+	cargo test $(CARGO_PROFILE_FLAG) --lib --test tests --test compatibility --test sqlite_catalog_e2e -- --test-threads=1
 	npm --prefix "$(EXPLORER_DIR)" test
 
 # Postgres lease contract (ignored in `make test`; needs ducklake-postgres).

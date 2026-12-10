@@ -1,8 +1,7 @@
 //! Read the session list from catalog PostgreSQL `session_summary`.
 
 use crate::session_summary::list_query::{
-    next_cursor_from_sessions, SessionOrderBy, SessionSearchRequest, SessionSearchResponse,
-    SessionSummary, SortDirection,
+    build_session_search_response, SessionSearchRequest, SessionSearchResponse, SessionSummary,
 };
 use crate::workspace::quote_pg_ident;
 use anyhow::Context;
@@ -61,27 +60,13 @@ pub async fn search_session_summary_for_workspace(
         .context("session_summary list SELECT")
         .map_err(SessionSummaryListError::Storage)?;
 
-    let cursor_supported =
-        request.order_by == SessionOrderBy::StartTime && request.order == SortDirection::Desc;
-
     let mut items = Vec::with_capacity(rows.len());
     for row in &rows {
         items
             .push(map_pg_summary_row(row).map_err(|e| SessionSummaryListError::Storage(e.into()))?);
     }
 
-    let next_cursor = if cursor_supported {
-        next_cursor_from_sessions(&mut items, limit)
-    } else {
-        items.truncate(limit);
-        None
-    };
-
-    Ok(SessionSearchResponse {
-        items,
-        next_cursor,
-        cursor_supported,
-    })
+    Ok(build_session_search_response(items, request, limit))
 }
 
 /// Load exact nanosecond bounds for one session from Postgres `session_summary`.

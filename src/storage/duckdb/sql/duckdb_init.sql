@@ -15,8 +15,14 @@ LOAD '{{ducklake_extension_path}}';
 INSTALL ducklake;
 LOAD ducklake;
 {{/repository_ducklake}}
+{{#postgres_catalog}}
 INSTALL postgres;
 LOAD postgres;
+{{/postgres_catalog}}
+{{#sqlite_catalog}}
+INSTALL sqlite;
+LOAD sqlite;
+{{/sqlite_catalog}}
 
 -- DuckLake extension conflict-retry defaults (official concurrent-write mechanism).
 SET ducklake_max_retry_count = 10;

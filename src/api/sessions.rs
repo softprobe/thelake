@@ -4,7 +4,6 @@ use crate::api::mapping::{
 };
 use crate::api::traces::map_span_detail;
 use crate::api::{map_execute_result, AppState};
-use crate::async_jobs::LeaseStore;
 use crate::authn::WorkspaceAuth;
 use crate::models::Score;
 use crate::sql::llm::{clamp_limit, session_detail, session_recording, DEFAULT_SESSION_LIMIT};
@@ -54,7 +53,7 @@ pub struct SessionRecording {
     pub events: Vec<Value>,
 }
 
-/// Resolve the lake window from the Postgres session summary. Missing row → 404.
+/// Resolve the lake window from the metadata store session summary. Missing row -> 404.
 async fn resolve_session_lake_window(
     state: &AppState,
     tenant_ref: Option<&WorkspaceAuth>,
@@ -414,7 +413,7 @@ pub async fn rebuild_session_summary(
         .map(|extension| extension.0.workspace_id.as_str())
         .unwrap_or("");
     let scope_key = crate::workspace_scope::effective_workspace_id(workspace_id);
-    let leases = crate::async_jobs::PostgresLeaseStore::from_workspaces(&state.workspaces);
+    let leases = state.workspaces.lease_store();
     let holder = session_summary_rebuild_holder_id(
         &state.workspaces.config().async_jobs.resolved_instance_id(),
     );

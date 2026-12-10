@@ -1,6 +1,7 @@
+use super::physical_scope::CatalogAttachTarget;
 use super::{DuckLakeAccess, PhysicalScope};
 use crate::config::Config;
-use crate::storage::duckdb::init::{apply_duckdb_init, DuckDbInitParams};
+use crate::storage::duckdb::init::{apply_duckdb_init, CatalogDriver, DuckDbInitParams};
 use anyhow::{Context, Result};
 use duckdb::Connection;
 use std::collections::HashMap;
@@ -9,6 +10,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use super::object_store::configure_object_store;
 use super::util::escape_sql_literal;
+
+const ATTACH_CATALOG_SQL: &str = include_str!("sql/attach_catalog.sql");
 
 static ATTACH_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
 
@@ -158,6 +161,7 @@ impl<'a> DuckLakeSessionFactory<'a> {
             }
         };
         params.ducklake_extension_path = Some(Path::new(&self.config.ducklake.extension_path));
+        params.catalog_driver = catalog_driver_for_scope(scope);
         apply_duckdb_init(&conn, &params).context("DuckDB init")?;
         configure_object_store(&conn, self.config, scope.warehouse_uri())
             .context("configure object store")?;
@@ -176,8 +180,11 @@ impl<'a> DuckLakeSessionFactory<'a> {
         // connections attach read/write catalogs without reinitializing them.
         let lock = attach_lock(scope);
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Normal runtime path: always the Postgres DuckLake catalog.
-        let _postgres_lock = PostgresAttachLock::acquire(conn, scope)?;
+        let _postgres_lock = if scope.is_sqlite_catalog() {
+            None
+        } else {
+            Some(PostgresAttachLock::acquire(conn, scope)?)
+        };
         // DuckLake's default ATTACH mode initializes a catalog when it is
         // missing. That initialization is not idempotent across independent
         // DuckDB connections: a second connection can race or re-enter the
@@ -205,12 +212,7 @@ impl<'a> DuckLakeSessionFactory<'a> {
             create_if_not_exists,
             self.config.ducklake.data_inlining_row_limit,
         );
-        let sql = format!(
-            "ATTACH 'ducklake:postgres:{target}' AS {alias} ({opts});",
-            target = escape_sql_literal(scope.catalog_dsn()),
-            alias = scope.attach_alias(),
-            opts = options.join(", ")
-        );
+        let sql = render_attach_catalog_sql(scope, &options);
         match conn.execute_batch(&sql) {
             Ok(()) => {}
             Err(err) => {
@@ -246,12 +248,7 @@ impl<'a> DuckLakeSessionFactory<'a> {
                         false,
                         self.config.ducklake.data_inlining_row_limit,
                     );
-                    let fallback_sql = format!(
-                        "ATTACH 'ducklake:postgres:{target}' AS {alias} ({opts});",
-                        target = escape_sql_literal(scope.catalog_dsn()),
-                        alias = scope.attach_alias(),
-                        opts = fallback_options.join(", ")
-                    );
+                    let fallback_sql = render_attach_catalog_sql(scope, &fallback_options);
                     conn.execute_batch(&fallback_sql).map_err(|fallback_err| {
                         anyhow::anyhow!("DuckDB ATTACH failed: {fallback_err}")
                     })?;
@@ -282,16 +279,40 @@ pub(crate) fn open_in_memory_capped(threads: i64, memory_limit: &str) -> Result<
         .map_err(|e| anyhow::anyhow!("DuckDB open failed: {e}"))
 }
 
+fn catalog_driver_for_scope(scope: &PhysicalScope) -> CatalogDriver {
+    if scope.is_sqlite_catalog() {
+        CatalogDriver::Sqlite
+    } else {
+        CatalogDriver::Postgres
+    }
+}
+
+fn ducklake_attach_target(scope: &PhysicalScope) -> String {
+    match scope.catalog_target() {
+        CatalogAttachTarget::Sqlite { db_path } => format!("ducklake:sqlite:{db_path}"),
+        CatalogAttachTarget::Postgres { dsn, .. } => format!("ducklake:postgres:{dsn}"),
+    }
+}
+
+fn render_attach_catalog_sql(scope: &PhysicalScope, options: &[String]) -> String {
+    ATTACH_CATALOG_SQL
+        .replace(
+            "{{attach_target}}",
+            &escape_sql_literal(&ducklake_attach_target(scope)),
+        )
+        .replace("{{alias}}", scope.attach_alias())
+        .replace("{{options}}", &options.join(", "))
+}
+
 /// ATTACH options from an opaque scope + inlining policy.
 pub(crate) fn ducklake_attach_options_for_scope(
     scope: &PhysicalScope,
     create_if_not_exists: bool,
     data_inlining_row_limit: Option<u64>,
 ) -> Vec<String> {
-    let mut options = vec![format!(
-        "DATA_PATH '{}'",
-        escape_sql_literal(scope.warehouse_uri())
-    )];
+    let warehouse_uri = crate::config::extract_local_warehouse_path(scope.warehouse_uri())
+        .unwrap_or(scope.warehouse_uri());
+    let mut options = vec![format!("DATA_PATH '{}'", escape_sql_literal(warehouse_uri))];
     options.push(format!(
         "CREATE_IF_NOT_EXISTS {}",
         if create_if_not_exists {
@@ -300,9 +321,17 @@ pub(crate) fn ducklake_attach_options_for_scope(
             "false"
         }
     ));
-    let schema = escape_sql_literal(scope.pg_namespace());
-    options.push(format!("METADATA_SCHEMA '{}'", schema));
-    options.push(format!("META_SCHEMA '{}'", schema));
+    match scope.catalog_target() {
+        CatalogAttachTarget::Postgres { schema, .. } => {
+            let schema = escape_sql_literal(schema);
+            options.push(format!("METADATA_SCHEMA '{}'", schema));
+            options.push(format!("META_SCHEMA '{}'", schema));
+        }
+        CatalogAttachTarget::Sqlite { .. } => {
+            options.push("META_JOURNAL_MODE 'WAL'".to_string());
+            options.push("META_BUSY_TIMEOUT 5000".to_string());
+        }
+    }
     if let Some(limit) = data_inlining_row_limit {
         options.push(format!("DATA_INLINING_ROW_LIMIT {}", limit));
     }
@@ -311,11 +340,19 @@ pub(crate) fn ducklake_attach_options_for_scope(
 
 /// Ensure local filesystem paths exist before ATTACH.
 ///
-/// Local (non-URI) warehouse paths must exist so DuckLake can create files under them.
+/// Local warehouse paths (`file://` or plain paths) and SQLite catalog parent directories
+/// must exist before ATTACH.
 pub(crate) fn prepare_local_ducklake_paths(scope: &PhysicalScope) -> Result<()> {
-    let data_path = scope.warehouse_uri();
-    if !data_path.contains("://") {
-        std::fs::create_dir_all(data_path)?;
+    if let CatalogAttachTarget::Sqlite { db_path } = scope.catalog_target() {
+        if let Some(parent) = Path::new(db_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    if let Some(local_dir) = crate::config::extract_local_warehouse_path(scope.warehouse_uri()) {
+        std::fs::create_dir_all(local_dir)?;
     }
     Ok(())
 }
@@ -384,9 +421,11 @@ pub(crate) fn open_attached_connection(
     automatic_migration: bool,
 ) -> AttachedSession {
     let connection = open_in_memory_capped(QUERY_DUCKDB_THREADS, "512MB").expect("duckdb");
-    let mut init_params = DuckDbInitParams::session(QUERY_DUCKDB_THREADS, "512MB");
+    let mut init_params = DuckDbInitParams::session(QUERY_DUCKDB_THREADS, "512MB")
+        .with_catalog_driver(catalog_driver_for_scope(scope));
     init_params.ducklake_extension_path = extension_path.map(Path::new);
     apply_duckdb_init(&connection, &init_params).expect("DuckDB init");
+    prepare_local_ducklake_paths(scope).expect("prepare local paths");
     let warehouse = scope.warehouse_uri();
     if warehouse.contains("://") {
         let mut config = crate::config::Config::default();
@@ -406,19 +445,29 @@ pub(crate) fn open_attached_connection(
     if automatic_migration {
         opts.push("AUTOMATIC_MIGRATION true".to_string());
     }
-    connection
-        .execute_batch(&format!(
-            "ATTACH 'ducklake:postgres:{}' AS {} ({});",
-            escape_sql_literal(scope.catalog_dsn()),
-            scope.attach_alias(),
-            opts.join(", "),
-        ))
-        .expect("attach");
+    if scope.is_sqlite_catalog() {
+        let create_opts: Vec<String> = opts
+            .iter()
+            .cloned()
+            .chain(std::iter::once("CREATE_IF_NOT_EXISTS true".to_string()))
+            .collect();
+        if let Err(_err) = connection.execute_batch(&render_attach_catalog_sql(scope, &opts)) {
+            connection
+                .execute_batch(&render_attach_catalog_sql(scope, &create_opts))
+                .expect("sqlite ducklake session");
+        }
+    } else {
+        connection
+            .execute_batch(&render_attach_catalog_sql(scope, &opts))
+            .expect("attach");
+    }
     let alias = scope.attach_alias();
     let schema = scope.pg_namespace();
-    connection
-        .execute_batch(&format!("CREATE SCHEMA IF NOT EXISTS {alias}.{schema};"))
-        .expect("create schema");
+    if !scope.is_sqlite_catalog() {
+        connection
+            .execute_batch(&format!("CREATE SCHEMA IF NOT EXISTS {alias}.{schema};"))
+            .expect("create schema");
+    }
     connection
         .execute_batch(&format!("USE {alias}.{schema};"))
         .expect("use schema");
@@ -634,5 +683,49 @@ mod tests {
             .attach(&conn, &access)
             .expect_err("invalid catalog alias must fail attach");
         assert!(error.to_string().contains("ATTACH"));
+    }
+
+    #[test]
+    fn sqlite_catalog_attaches_writes_and_persists_without_postgres() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("nested").join("catalog.sqlite");
+        let data_path = dir.path().join("data");
+        let config = Config::local_sqlite(&db_path, &data_path);
+
+        let scope = PhysicalScope::from_ducklake(&config.ducklake);
+        assert!(scope.is_sqlite_catalog());
+        let access = DuckLakeAccess::Physical(scope.clone());
+        let factory = DuckLakeSessionFactory::new(&config);
+
+        let writer = factory
+            .open(&access, DuckLakeSessionKind::Writer)
+            .expect("open sqlite writer");
+        factory
+            .attach(&writer, &access)
+            .expect("attach sqlite writer");
+        assert!(catalog_is_attached(&writer, "softprobe"));
+        writer
+            .execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS {} (id INTEGER, label VARCHAR); \
+                 INSERT INTO {} VALUES (1, 'hello');",
+                scope.qualified_table("items"),
+                scope.qualified_table("items")
+            ))
+            .expect("write sqlite ducklake table");
+
+        let reader = factory
+            .open(&access, DuckLakeSessionKind::Query)
+            .expect("open sqlite reader");
+        factory
+            .attach(&reader, &access)
+            .expect("attach sqlite reader");
+        let label: String = reader
+            .query_row(
+                &format!("SELECT label FROM {}", scope.qualified_table("items")),
+                [],
+                |row| row.get(0),
+            )
+            .expect("read sqlite ducklake table");
+        assert_eq!(label, "hello");
     }
 }

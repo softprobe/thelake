@@ -898,7 +898,12 @@ async fn postgres_ensure_product_hot_attrs_activates_when_missing() {
     );
 
     // Connect already ensures when enabled; deactivate to prove ensure re-activates.
-    let client = resolver.pool().get().await.expect("client");
+    let client = resolver
+        .pg_pool()
+        .expect("pg pool")
+        .get()
+        .await
+        .expect("client");
     let q = crate::workspace::quote_pg_ident(&schema);
     client
         .execute(
@@ -919,7 +924,12 @@ async fn postgres_ensure_product_hot_attrs_activates_when_missing() {
     ensure_product_hot_attrs_for_scope(&resolver, &scope)
         .await
         .expect("ensure");
-    let client = resolver.pool().get().await.expect("client");
+    let client = resolver
+        .pg_pool()
+        .expect("pg pool")
+        .get()
+        .await
+        .expect("client");
     let after = load_active_telemetry_columns_manifests(&client, &schema)
         .await
         .expect("load after");

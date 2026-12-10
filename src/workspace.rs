@@ -8,27 +8,26 @@
 
 use crate::authn::WorkspaceAuth;
 use crate::catalog_sessions::CatalogSessions;
-use crate::config::{Config, DuckLakeConfig};
+use crate::config::Config;
+#[cfg(test)]
+use crate::config::DuckLakeConfig;
 use crate::control_plane::{AdminEngine, ControlPlaneRuntime};
 use crate::ingest::IngestEngine;
-use crate::promotion::{
-    business_manifest_from_row, business_spec_activation, ensure_promotion_metadata_tables,
-    load_active_telemetry_columns_manifests, run_business_apply, run_telemetry_apply,
-    telemetry_spec_activation, BusinessApplyError, BusinessTableManifest, PromotionSpecActivation,
-    PromotionSpecLoadError, TelemetryColumnsManifest,
-};
+#[cfg(test)]
+use crate::metadata::build_metadata_store_without_connect;
+use crate::metadata::{connect_metadata_store, ApplyDdlFn, MetadataStore};
+use crate::promotion::{BusinessApplyError, BusinessTableManifest, TelemetryColumnsManifest};
 use crate::query::QueryEngine;
 use crate::storage::ducklake::{DuckLakeAccess, PhysicalScope};
 use crate::workspace_scope::{effective_workspace_id, WorkspaceBinding, WorkspaceScopeMode};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use dashmap::DashMap;
-use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
+use deadpool_postgres::Pool;
 use std::future::Future;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tokio_postgres::NoTls;
 
 pub type WorkspaceId = String;
 
@@ -50,7 +49,7 @@ pub struct WorkspaceContext {
     binding: WorkspaceBinding,
     /// Stashed at build — never re-derived via a binding getter.
     physical: PhysicalScope,
-    catalog_pool: Pool,
+    metadata: Arc<dyn MetadataStore>,
     ingest: Arc<IngestEngine>,
     admin: Arc<AdminEngine>,
     query: Arc<QueryEngine>,
@@ -58,9 +57,10 @@ pub struct WorkspaceContext {
 
 /// Private catalog binding for session-summary SQL.
 struct WorkspaceSummaryScope {
-    pool: Pool,
+    metadata: Arc<dyn MetadataStore>,
     physical: PhysicalScope,
-    workspace_id: Option<String>,
+    workspace_id: String,
+    workspace_scoped: bool,
 }
 
 impl WorkspaceContext {
@@ -81,24 +81,26 @@ impl WorkspaceContext {
         &self.admin
     }
 
-    pub(crate) fn tag_index_reader(&self) -> crate::tag_index::TagIndexReader {
-        crate::tag_index::TagIndexReader::new(
-            self.catalog_pool.clone(),
-            self.physical.pg_namespace(),
-            &self.workspace_id,
-        )
+    pub(crate) fn tag_index_reader(&self) -> Option<crate::tag_index::TagIndexReader> {
+        self.metadata.pg_pool().map(|pool| {
+            crate::tag_index::TagIndexReader::new(
+                pool.clone(),
+                self.physical.pg_namespace(),
+                &self.workspace_id,
+            )
+        })
     }
 
     fn session_summary_scope(&self) -> WorkspaceSummaryScope {
         WorkspaceSummaryScope {
-            pool: self.catalog_pool.clone(),
+            metadata: Arc::clone(&self.metadata),
             physical: self.physical.clone(),
-            workspace_id: (self.binding.mode == WorkspaceScopeMode::Shared)
-                .then(|| self.binding.workspace_id.clone()),
+            workspace_id: self.binding.workspace_id.clone(),
+            workspace_scoped: self.binding.mode == WorkspaceScopeMode::Shared,
         }
     }
 
-    /// Lookup `[start_time, end_time]` for a session from Postgres `session_summary`.
+    /// Lookup `[start_time, end_time]` for a session from `session_summary`.
     pub(crate) async fn lookup_session_summary_window(
         &self,
         session_id: &str,
@@ -107,16 +109,18 @@ impl WorkspaceContext {
         crate::session_summary::SessionSummaryListError,
     > {
         let scope = self.session_summary_scope();
-        crate::session_summary::lookup_session_summary_window_for_workspace(
-            &scope.pool,
-            scope.physical.pg_namespace(),
-            scope.workspace_id.as_deref(),
-            session_id,
-        )
-        .await
+        scope
+            .metadata
+            .lookup_session_summary_window(
+                scope.physical.pg_namespace(),
+                &scope.workspace_id,
+                scope.workspace_scoped,
+                session_id,
+            )
+            .await
     }
 
-    /// List sessions from Postgres `session_summary` for this workspace binding.
+    /// List sessions from `session_summary` for this workspace binding.
     pub(crate) async fn search_session_summary(
         &self,
         request: &crate::session_summary::list_query::SessionSearchRequest,
@@ -126,14 +130,16 @@ impl WorkspaceContext {
         crate::session_summary::SessionSummaryListError,
     > {
         let scope = self.session_summary_scope();
-        crate::session_summary::search_session_summary_for_workspace(
-            &scope.pool,
-            scope.physical.pg_namespace(),
-            scope.workspace_id.as_deref(),
-            request,
-            limit,
-        )
-        .await
+        scope
+            .metadata
+            .search_session_summary(
+                scope.physical.pg_namespace(),
+                &scope.workspace_id,
+                scope.workspace_scoped,
+                request,
+                limit,
+            )
+            .await
     }
 }
 
@@ -212,9 +218,9 @@ impl WorkspaceManager {
             .await
     }
 
-    /// Postgres lease store for the process catalog registry.
-    pub fn lease_store(&self) -> crate::async_jobs::PostgresLeaseStore {
-        crate::async_jobs::PostgresLeaseStore::from_resolver(&self.scope_registry)
+    /// Durable lease store for the process catalog registry.
+    pub fn lease_store(&self) -> Arc<dyn crate::async_jobs::LeaseStore> {
+        self.scope_registry.metadata().lease_store()
     }
 
     /// Construct the process maintenance façade (owns a registry clone).
@@ -289,10 +295,10 @@ impl WorkspaceManager {
             .await
     }
 
-    async fn with_scope_initialization_lock<T>(
+    async fn with_scope_initialization_lock<T: Send>(
         &self,
         scope: &PhysicalScope,
-        action: impl Future<Output = Result<T>>,
+        action: impl Future<Output = Result<T>> + Send,
     ) -> Result<T> {
         let _manager_initialization = self.scope_initialization_lock.lock().await;
         self.scope_registry
@@ -314,6 +320,11 @@ impl WorkspaceManager {
         &self,
         auth: &WorkspaceAuth,
     ) -> Result<DuckLakeConnectionMaterial, String> {
+        if self.scope_registry.is_sqlite() {
+            return Err(
+                "direct DuckLake connection material is unavailable for SQLite catalogs".into(),
+            );
+        }
         if self.config.ducklake.workspace_scope_mode == WorkspaceScopeMode::Shared {
             return Err(
                 "direct DuckLake connection material is unavailable in shared scope mode".into(),
@@ -357,22 +368,10 @@ impl WorkspaceManager {
 
         // Transition the binding to a durable tombstone first. This makes
         // retries safe even if a prior purge stopped halfway through.
-        {
-            let mut client = self.scope_registry.pool.get().await?;
-            let transaction = client.transaction().await?;
-            let physical_scope_id = self
-                .scope_registry
-                .insert_physical_scope(&transaction, &scope)
-                .await?;
-            let tombstone_sql =
-                crate::sql::maintenance::workspace_purge::workspace_binding_tombstone_sql(
-                    self.scope_registry.registry_schema(),
-                );
-            transaction
-                .execute(&tombstone_sql, &[&workspace_id, &physical_scope_id])
-                .await?;
-            transaction.commit().await?;
-        }
+        self.scope_registry
+            .metadata()
+            .request_workspace_deletion(workspace_id, &scope)
+            .await?;
         self.invalidate(workspace_id);
 
         self.shared_workspace_deletion_status(workspace_id)
@@ -388,13 +387,10 @@ impl WorkspaceManager {
         if self.config.ducklake.workspace_scope_mode != WorkspaceScopeMode::Shared {
             bail!("workspace deletion status requires shared workspace scope mode");
         }
-        let client = self.scope_registry.pool.get().await?;
-        let status_sql =
-            crate::sql::maintenance::workspace_purge::workspace_binding_deletion_status_sql(
-                self.scope_registry.registry_schema(),
-            );
-        let row = client.query_opt(&status_sql, &[&workspace_id]).await?;
-        Ok(row.map(|row| row.get::<_, String>(0)))
+        self.scope_registry
+            .metadata()
+            .workspace_deletion_status(workspace_id)
+            .await
     }
 
     /// Workspaces whose tombstones still need background physical cleanup.
@@ -402,17 +398,10 @@ impl WorkspaceManager {
         if self.config.ducklake.workspace_scope_mode != WorkspaceScopeMode::Shared {
             return Ok(Vec::new());
         }
-        let client = self.scope_registry.pool.get().await?;
-        let pending_sql =
-            crate::sql::maintenance::workspace_purge::workspace_binding_pending_deletions_sql(
-                self.scope_registry.registry_schema(),
-            );
-        Ok(client
-            .query(&pending_sql, &[])
-            .await?
-            .into_iter()
-            .map(|row| row.get::<_, String>(0))
-            .collect())
+        self.scope_registry
+            .metadata()
+            .pending_workspace_deletions()
+            .await
     }
 
     /// Finish the physical and summary-index cleanup for a durable tombstone.
@@ -437,25 +426,10 @@ impl WorkspaceManager {
         let maintenance = self.maintenance_engine().await?;
         maintenance.purge_shared_workspace(workspace_id).await?;
 
-        // Session search has a Postgres summary index alongside DuckLake.
-        // Keep its cleanup in the same operation and make retries harmless.
-        let mut client = self.scope_registry.pool.get().await?;
-        let transaction = client.transaction().await?;
-        for table in ["session_summary", "session_summary_dirty", "tag_index"] {
-            let delete_sql = crate::sql::maintenance::workspace_purge::workspace_summary_delete_sql(
-                scope.pg_namespace(),
-                table,
-            );
-            transaction.execute(&delete_sql, &[&workspace_id]).await?;
-        }
-        let mark_deleted_sql =
-            crate::sql::maintenance::workspace_purge::workspace_binding_mark_deleted_sql(
-                self.scope_registry.registry_schema(),
-            );
-        transaction
-            .execute(&mark_deleted_sql, &[&workspace_id])
+        self.scope_registry
+            .metadata()
+            .complete_workspace_deletion(scope.pg_namespace(), workspace_id)
             .await?;
-        transaction.commit().await?;
 
         Ok(())
     }
@@ -537,7 +511,7 @@ impl WorkspaceManager {
                 workspace_id: bound_workspace_id.to_string(),
                 binding,
                 physical: physical.clone(),
-                catalog_pool: resolver.pool().clone(),
+                metadata: Arc::clone(resolver.metadata()),
                 ingest,
                 admin,
                 query,
@@ -654,14 +628,14 @@ fn path_requires_object_store_creds(data_path: &str) -> bool {
     p.starts_with("gs://") || p.starts_with("s3://")
 }
 
-/// Process-wide Postgres registry for workspace → physical-scope bindings.
+/// Process-wide metadata registry for workspace → physical-scope bindings.
 ///
 /// Owned only by [`WorkspaceManager`]. Not part of the public crate API —
 /// request handlers use [`WorkspaceManager::workspace_for`]; admin/ops use the
 /// manager facades (`provision_scope`, `catalog_pool`, …).
 #[derive(Clone)]
 pub(crate) struct DuckLakeScopeResolver {
-    pool: Pool,
+    metadata: Arc<dyn MetadataStore>,
     default_physical_scope: PhysicalScope,
     workspace_scope_mode: WorkspaceScopeMode,
 }
@@ -671,39 +645,59 @@ impl DuckLakeScopeResolver {
         &self.default_physical_scope
     }
 
-    pub(crate) fn pool(&self) -> &Pool {
-        &self.pool
+    pub(crate) fn metadata(&self) -> &Arc<dyn MetadataStore> {
+        &self.metadata
+    }
+
+    pub(crate) fn pg_pool(&self) -> Option<&Pool> {
+        self.metadata.pg_pool()
     }
 
     pub(crate) fn registry_schema(&self) -> &str {
-        self.default_physical_scope.pg_namespace()
+        self.metadata.registry_schema()
     }
 
-    /// Always connects on the normal runtime path: `metadata_path` is the
-    /// Postgres connection string for both the control-plane registry and the
-    /// DuckLake catalog. There is no config flag to opt out.
+    pub(crate) fn is_sqlite(&self) -> bool {
+        self.metadata.is_sqlite()
+    }
+
     pub(crate) async fn connect(config: &Config) -> Result<Self> {
         let dl = &config.ducklake;
-        let resolver = Self::build_pool(dl)?;
-        resolver.ensure_registry().await?;
-        let default_scope = resolver.default_physical_scope.clone();
+        let catalog = dl.catalog_config()?;
+        if dl.workspace_scope_mode == WorkspaceScopeMode::Shared
+            && matches!(catalog, crate::config::CatalogConfig::Sqlite { .. })
+        {
+            return Err(anyhow!(crate::workspace_scope::SharedScopeError::new(
+                crate::workspace_scope::SharedScopeErrorCode::UnsupportedBackend,
+                "shared workspace_scope_mode is only supported with PostgreSQL catalogs",
+            )));
+        }
+        let default_physical_scope = PhysicalScope::from_ducklake(dl);
+        let metadata =
+            connect_metadata_store(catalog, default_physical_scope.pg_namespace()).await?;
+        let resolver = Self {
+            metadata,
+            default_physical_scope: default_physical_scope.clone(),
+            workspace_scope_mode: dl.workspace_scope_mode,
+        };
         resolver
-            .with_scope_initialization_lock(&default_scope, async { resolver.ensure_scope().await })
+            .with_scope_initialization_lock(&default_physical_scope, async {
+                resolver.ensure_scope().await
+            })
             .await?;
         Ok(resolver)
     }
 
+    #[cfg(test)]
     fn build_pool(dl: &DuckLakeConfig) -> Result<Self> {
-        let mut pg = tokio_postgres::Config::new();
-        parse_postgres_kv_config(&mut pg, &dl.metadata_path)?;
-        let mgr_config = ManagerConfig {
-            recycling_method: RecyclingMethod::Fast,
-        };
-        let mgr = Manager::from_config(pg.clone(), NoTls, mgr_config.clone());
-        let pool = Pool::builder(mgr).max_size(8).build()?;
+        let default_physical_scope = PhysicalScope::from_ducklake(dl);
+        let metadata = build_metadata_store_without_connect(
+            dl.catalog_config()?,
+            default_physical_scope.pg_namespace(),
+        )?;
         Ok(Self {
-            pool,
-            default_physical_scope: PhysicalScope::from_ducklake(dl),
+            metadata,
+            default_physical_scope,
             workspace_scope_mode: dl.workspace_scope_mode,
         })
     }
@@ -712,123 +706,35 @@ impl DuckLakeScopeResolver {
         self.ensure_scope_tables(&self.default_physical_scope).await
     }
 
-    async fn with_scope_initialization_lock<T>(
+    async fn with_scope_initialization_lock<T: Send>(
         &self,
         scope: &PhysicalScope,
-        action: impl Future<Output = Result<T>>,
+        action: impl Future<Output = Result<T>> + Send,
     ) -> Result<T> {
-        let mut client = self.pool.get().await?;
-        let transaction = client.transaction().await?;
-        let scope_token = scope.id().registry_token().to_string();
-        transaction
-            .query_one(
-                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0));",
-                &[&scope_token],
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        let slot_write = Arc::clone(&slot);
+        self.metadata
+            .run_with_scope_init_lock(
+                scope,
+                Box::pin(async move {
+                    let value = action.await?;
+                    *slot_write.lock().expect("scope init slot") = Some(value);
+                    Ok(())
+                }),
             )
             .await?;
-        let result = action.await;
-        transaction.commit().await?;
-        result
-    }
-
-    async fn ensure_registry(&self) -> Result<()> {
-        let client = self.pool.get().await?;
-        let registry_ddl = include_str!("sql/schema/runtime_control.sql")
-            .replace("{{schema}}", &quote_pg_ident(self.registry_schema()));
-        client.batch_execute(&registry_ddl).await.map_err(|error| {
-            anyhow!(
-                "failed to initialize registry schema {}: {error}",
-                self.registry_schema()
-            )
-        })?;
-        Ok(())
-    }
-
-    async fn insert_physical_scope(
-        &self,
-        client: &impl deadpool_postgres::GenericClient,
-        physical: &PhysicalScope,
-    ) -> Result<String> {
-        let physical_scope_id = physical.id().registry_token().to_string();
-        let inserted = client
-            .query_opt(
-                &format!(
-                    r#"INSERT INTO {}.physical_scope
-  (physical_scope_id, metadata_path, ducklake_metadata_schema, data_path, catalog_alias)
-VALUES ($1, $2, $3, $4, $5)
-ON CONFLICT DO NOTHING
-RETURNING physical_scope_id;"#,
-                    quote_pg_ident(self.registry_schema())
-                ),
-                &[
-                    &physical_scope_id,
-                    &physical.catalog_dsn(),
-                    &physical.pg_namespace(),
-                    &physical.warehouse_uri(),
-                    &physical.attach_alias(),
-                ],
-            )
-            .await?;
-        if let Some(row) = inserted {
-            return Ok(row.get(0));
-        }
-        let existing = client
-            .query_opt(
-                &format!(
-                    "SELECT physical_scope_id FROM {}.physical_scope \
-                     WHERE metadata_path = $1 AND catalog_alias = $2 \
-                       AND ducklake_metadata_schema = $3 AND data_path = $4;",
-                    quote_pg_ident(self.registry_schema())
-                ),
-                &[
-                    &physical.catalog_dsn(),
-                    &physical.attach_alias(),
-                    &physical.pg_namespace(),
-                    &physical.warehouse_uri(),
-                ],
-            )
-            .await?;
-        let Some(row) = existing else {
-            bail!("physical-scope identity token conflicts with other scope data");
-        };
-        let existing_id: String = row.get(0);
-        client
-            .execute(
-                &format!(
-                    "UPDATE {}.physical_scope SET updated_at = NOW() WHERE physical_scope_id = $1;",
-                    quote_pg_ident(self.registry_schema())
-                ),
-                &[&existing_id],
-            )
-            .await?;
-        Ok(existing_id)
+        let value = slot
+            .lock()
+            .expect("scope init slot")
+            .take()
+            .expect("scope init value");
+        Ok(value)
     }
 
     async fn ensure_scope_tables(&self, scope: &PhysicalScope) -> Result<()> {
-        let client = self.pool.get().await?;
-        ensure_promotion_metadata_tables(&client, scope.pg_namespace())
-            .await
-            .context("failed to initialize promotion metadata tables")?;
-        if self.workspace_scope_mode == WorkspaceScopeMode::Shared {
-            crate::session_summary::ensure_shared_session_summary_tables(
-                &client,
-                scope.pg_namespace(),
-            )
+        self.metadata
+            .ensure_scope_tables(scope, self.workspace_scope_mode)
             .await?;
-            crate::session_summary::validate_shared_session_summary_tables(
-                &client,
-                scope.pg_namespace(),
-            )
-            .await?;
-        } else {
-            crate::session_summary::ensure_session_summary_tables(&client, scope.pg_namespace())
-                .await
-                .context("failed to initialize session summary tables")?;
-        }
-        crate::tag_index::ensure_tag_index_table(&client, scope.pg_namespace())
-            .await
-            .context("failed to initialize tag_index table")?;
-        drop(client);
         // Product-hot activation belongs to scope initialization so summary
         // jobs remain correct even when periodic maintenance is disabled.
         crate::session_summary::ensure_product_hot_attrs_for_scope(self, scope).await?;
@@ -841,17 +747,9 @@ RETURNING physical_scope_id;"#,
     }
 
     async fn resolve_binding(&self, workspace_id: &str) -> Result<WorkspaceBinding> {
-        let client = self.pool.get().await?;
-        let sql = crate::sql::maintenance::workspace_purge::workspace_binding_resolve_sql(
-            self.registry_schema(),
-        );
-        let row = client.query_opt(&sql, &[&workspace_id]).await?;
-        let Some(row) = row else {
-            bail!("unknown scope: {workspace_id}");
-        };
-        let physical =
-            PhysicalScope::from_registry_row(row.get(0), row.get(1), row.get(2), row.get(3));
-        WorkspaceBinding::new(workspace_id, physical, self.workspace_scope_mode).map_err(Into::into)
+        self.metadata
+            .resolve_binding(workspace_id, self.workspace_scope_mode)
+            .await
     }
 
     async fn resolve_scope_legacy(&self, scope_id: &str) -> Result<PhysicalScope> {
@@ -897,49 +795,15 @@ RETURNING physical_scope_id;"#,
         request: ScopeProvisioningRequest,
         scope: PhysicalScope,
     ) -> Result<PhysicalScope> {
-        // Records workspace_scope_binding. Shared mode points the row at the
-        // configured physical scope. Request resolution reads this row.
-        let mut client = self.pool.get().await?;
-        let physical = scope.clone();
-        let transaction = client.transaction().await?;
-        let physical_scope_id = self.insert_physical_scope(&transaction, &physical).await?;
-        let provision_sql =
-            crate::sql::maintenance::workspace_purge::workspace_binding_provision_sql(
-                self.registry_schema(),
-            );
-        let row = transaction
-            .query_opt(&provision_sql, &[&request.scope_id, &physical_scope_id])
-            .await?;
-        if row.is_none() {
-            bail!("scope conflict for scope {}", request.scope_id);
-        }
-        transaction.commit().await?;
-
-        Ok(scope)
+        self.metadata
+            .provision_scope(&request.scope_id, &scope)
+            .await
     }
 
     /// List all provisioned DuckLake scopes from the registry (for maintenance).
     /// Returns `(scope_id, scope)` — `scope_id` is the tenant id used for ops labels.
     pub async fn list_scopes(&self) -> Result<Vec<(String, PhysicalScope)>> {
-        let client = self.pool.get().await?;
-        let list_sql = crate::sql::maintenance::workspace_purge::workspace_binding_list_sql(
-            self.registry_schema(),
-        );
-        let rows = client.query(&list_sql, &[]).await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| {
-                (
-                    row.get::<_, String>(0),
-                    PhysicalScope::from_registry_row(
-                        row.get(1),
-                        row.get(2),
-                        row.get(3),
-                        row.get(4),
-                    ),
-                )
-            })
-            .collect())
+        self.metadata.list_scopes().await
     }
 
     /// Load active telemetry promotion manifests for a bound metadata schema.
@@ -947,11 +811,9 @@ RETURNING physical_scope_id;"#,
         &self,
         metadata_schema: &str,
     ) -> Result<Vec<TelemetryColumnsManifest>> {
-        let client = self.pool.get().await?;
-        let manifests = load_active_telemetry_columns_manifests(&client, metadata_schema)
+        self.metadata
+            .load_active_telemetry_columns_manifests(metadata_schema)
             .await
-            .map_err(map_spec_load_error)?;
-        Ok(manifests)
     }
 
     /// Load every active business-table promotion for a bound metadata schema.
@@ -959,106 +821,9 @@ RETURNING physical_scope_id;"#,
         &self,
         metadata_schema: &str,
     ) -> Result<Vec<BusinessTableManifest>> {
-        let client = self.pool.get().await?;
-        let schema = quote_pg_ident(metadata_schema);
-        let rows = client
-            .query(
-                &format!(
-                    r#"SELECT spec_id, manifest_json FROM {schema}.promotion_specs
-WHERE status = 'active' AND target_kind = 'business_table';"#
-                ),
-                &[],
-            )
-            .await?;
-        let manifests = rows
-            .into_iter()
-            .map(|row| {
-                let spec_id: String = row.get(0);
-                let manifest_json: String = row.get(1);
-                business_manifest_from_row(&spec_id, &manifest_json).map_err(map_spec_load_error)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(manifests.into_iter().flatten().collect())
-    }
-
-    async fn activate_spec_tx(
-        tx: &deadpool_postgres::Transaction<'_>,
-        metadata_schema: &str,
-        manifest_yaml: &str,
-        activation: &PromotionSpecActivation,
-    ) -> Result<String> {
-        let schema = metadata_schema.replace('"', "\"\"");
-        tx.execute(
-            &include_str!("sql/schema/promotion_specs_deactivate.sql")
-                .replace("{{schema}}", &schema),
-            &[
-                &activation.target_kind,
-                &activation.target_tables,
-                &activation.spec_id,
-            ],
-        )
-        .await?;
-        tx.execute(
-            &format!(
-                r#"INSERT INTO "{schema}".promotion_specs
-  (spec_id, spec_version, target_kind, target_tables, manifest_json, manifest_hash, status)
-VALUES ($1, 'softprobe.promotion.v1', $2, $3, $4, $5, 'active')
-ON CONFLICT (spec_id) DO UPDATE SET
-  target_kind = EXCLUDED.target_kind,
-  target_tables = EXCLUDED.target_tables,
-  manifest_json = EXCLUDED.manifest_json,
-  manifest_hash = EXCLUDED.manifest_hash,
-  status = 'active',
-  applied_at = NOW();"#
-            ),
-            &[
-                &activation.spec_id,
-                &activation.target_kind,
-                &activation.target_tables,
-                &manifest_yaml,
-                &activation.manifest_hash,
-            ],
-        )
-        .await?;
-        Ok(activation.spec_id.clone())
-    }
-
-    async fn load_business_manifest_tx(
-        tx: &deadpool_postgres::Transaction<'_>,
-        metadata_schema: &str,
-        table_name: &str,
-    ) -> Result<Option<BusinessTableManifest>> {
-        let schema = metadata_schema.replace('"', "\"\"");
-        let rows = tx
-            .query(
-                &format!(
-                    r#"SELECT spec_id, manifest_json FROM "{schema}".promotion_specs
-WHERE status = 'active' AND target_kind = 'business_table' AND target_tables = $1
-ORDER BY applied_at DESC
-LIMIT 1;"#
-                ),
-                &[&table_name],
-            )
-            .await?;
-        let Some(row) = rows.first() else {
-            return Ok(None);
-        };
-        let spec_id: String = row.get(0);
-        let manifest_json: String = row.get(1);
-        business_manifest_from_row(&spec_id, &manifest_json).map_err(map_spec_load_error)
-    }
-
-    async fn lock_promotion_tx(
-        tx: &deadpool_postgres::Transaction<'_>,
-        metadata_schema: &str,
-        lock_suffix: &str,
-    ) -> Result<()> {
-        tx.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0));",
-            &[&format!("{metadata_schema}:{lock_suffix}")],
-        )
-        .await?;
-        Ok(())
+        self.metadata
+            .load_active_business_table_manifests(metadata_schema)
+            .await
     }
 
     /// Low-level metadata operation used by resolver-isolation tests and maintenance tooling.
@@ -1069,120 +834,41 @@ LIMIT 1;"#
         manifest_yaml: &str,
         target_tables: &[String],
     ) -> Result<String> {
-        let mut client = self.pool.get().await?;
-        let tx = client.transaction().await?;
-        Self::lock_promotion_tx(&tx, metadata_schema, "telemetry_columns").await?;
-        let activation = telemetry_spec_activation(manifest_yaml, target_tables);
-        let spec_id =
-            Self::activate_spec_tx(&tx, metadata_schema, manifest_yaml, &activation).await?;
-        tx.commit().await?;
-        Ok(spec_id)
+        self.metadata
+            .record_active_telemetry_promotion_spec(metadata_schema, manifest_yaml, target_tables)
+            .await
     }
 
-    /// Apply telemetry DDL and activation through the shared lifecycle under a Postgres lock.
-    pub(crate) async fn apply_telemetry_promotion_guarded<F, Fut>(
+    /// Apply telemetry DDL and activation through the shared lifecycle.
+    pub(crate) async fn apply_telemetry_promotion_guarded(
         &self,
         metadata_schema: &str,
         manifest_yaml: &str,
         target_tables: &[String],
-        apply_ddl: F,
-    ) -> Result<String>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<()>>,
-    {
-        let mut client = self.pool.get().await?;
-        let tx = client.transaction().await?;
-        Self::lock_promotion_tx(&tx, metadata_schema, "telemetry_columns").await?;
-        let activation = telemetry_spec_activation(manifest_yaml, target_tables);
-        let spec_id = run_telemetry_apply(apply_ddl, || async {
-            Self::activate_spec_tx(&tx, metadata_schema, manifest_yaml, &activation).await
-        })
-        .await?;
-        tx.commit().await?;
-        Ok(spec_id)
+        apply_ddl: ApplyDdlFn,
+    ) -> Result<String> {
+        self.metadata
+            .apply_telemetry_promotion_guarded(
+                metadata_schema,
+                manifest_yaml,
+                target_tables,
+                apply_ddl,
+            )
+            .await
     }
 
-    /// Apply business load/validate/DDL/activation through the Postgres lifecycle.
-    pub(crate) async fn apply_business_promotion_guarded<F, Fut>(
+    /// Apply business load/validate/DDL/activation through the shared lifecycle.
+    pub(crate) async fn apply_business_promotion_guarded(
         &self,
         metadata_schema: &str,
         manifest_yaml: &str,
         spec: &BusinessTableManifest,
-        apply_ddl: F,
-    ) -> std::result::Result<String, BusinessApplyError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<()>>,
-    {
-        let table_name = spec.target.table.as_str();
-        let mut client = self.pool.get().await.map_err(anyhow_other)?;
-        let tx = client.transaction().await.map_err(anyhow_other)?;
-        Self::lock_promotion_tx(
-            &tx,
-            metadata_schema,
-            &format!("business_table:{table_name}"),
-        )
-        .await
-        .map_err(BusinessApplyError::Other)?;
-        let activation = business_spec_activation(table_name, manifest_yaml);
-        let spec_id = run_business_apply(
-            spec,
-            || async { Self::load_business_manifest_tx(&tx, metadata_schema, table_name).await },
-            apply_ddl,
-            || async {
-                Self::activate_spec_tx(&tx, metadata_schema, manifest_yaml, &activation).await
-            },
-        )
-        .await?;
-        tx.commit().await.map_err(anyhow_other)?;
-        Ok(spec_id)
+        apply_ddl: ApplyDdlFn,
+    ) -> std::result::Result<String, BusinessApplyError> {
+        self.metadata
+            .apply_business_promotion_guarded(metadata_schema, manifest_yaml, spec, apply_ddl)
+            .await
     }
-}
-
-fn anyhow_other<E: std::error::Error + Send + Sync + 'static>(err: E) -> BusinessApplyError {
-    BusinessApplyError::Other(anyhow!(err))
-}
-
-fn map_spec_load_error(err: PromotionSpecLoadError) -> anyhow::Error {
-    match err {
-        PromotionSpecLoadError::Postgres(e) => anyhow!(e),
-        PromotionSpecLoadError::Backend(e) => anyhow!(e),
-        PromotionSpecLoadError::InvalidRowManifest { spec_id, source } => {
-            anyhow!("promotion spec {spec_id} is invalid: {source}")
-        }
-    }
-}
-
-fn parse_postgres_kv_config(pg: &mut tokio_postgres::Config, metadata_path: &str) -> Result<()> {
-    // Bare Postgres KV string only (`host=... port=...`). DuckLake attach adds
-    // the `postgres:` scheme in one place; do not sniff schemes here.
-    let conn_str = metadata_path.trim();
-    for part in conn_str.split_whitespace() {
-        let (k, v) = part
-            .split_once('=')
-            .ok_or_else(|| anyhow!("invalid postgres kv segment in metadata_path: {}", part))?;
-        let v = v.trim_matches('\'');
-        match k {
-            "host" => {
-                pg.host(v);
-            }
-            "port" => {
-                pg.port(v.parse().context("metadata_path port")?);
-            }
-            "dbname" | "database" => {
-                pg.dbname(v);
-            }
-            "user" | "username" => {
-                pg.user(v);
-            }
-            "password" => {
-                pg.password(v);
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 /// Config → [`PhysicalScope`] ingress only. Does not open a registry pool.

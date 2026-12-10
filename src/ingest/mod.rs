@@ -357,21 +357,20 @@ pub(crate) fn post_commit_hooks_for(
     workspace_id: &str,
     metadata_schema: &str,
 ) -> PostCommitHooks {
-    let dirty = if config.ducklake.workspace_scope_mode == WorkspaceScopeMode::Shared {
-        SessionSummaryDirty::new_for_workspace(
-            resolver.pool().clone(),
-            metadata_schema,
-            workspace_id,
-        )
-    } else {
-        SessionSummaryDirty::new(resolver.pool().clone(), metadata_schema, workspace_id)
-    };
-    let tag_index = crate::tag_index::TagIndexWriter::new(
-        resolver.pool().clone(),
+    let workspace_scoped = config.ducklake.workspace_scope_mode == WorkspaceScopeMode::Shared;
+    let dirty = SessionSummaryDirty::with_metadata(
+        Arc::clone(resolver.metadata()),
         metadata_schema,
         workspace_id,
+        workspace_scoped,
     );
-    PostCommitHooks::new(vec![Arc::new(dirty), Arc::new(tag_index)])
+    let mut hooks: Vec<Arc<dyn SpanCommitHook>> = vec![Arc::new(dirty)];
+    if let Some(pool) = resolver.pg_pool() {
+        let tag_index =
+            crate::tag_index::TagIndexWriter::new(pool.clone(), metadata_schema, workspace_id);
+        hooks.push(Arc::new(tag_index));
+    }
+    PostCommitHooks::new(hooks)
 }
 
 #[cfg(test)]

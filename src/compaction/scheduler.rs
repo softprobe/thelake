@@ -60,7 +60,7 @@ pub async fn start_maintenance_scheduler_for_roles(
         return Ok(None);
     }
 
-    let leases = Arc::new(workspaces.lease_store());
+    let leases = workspaces.lease_store();
     Ok(async_jobs::spawn_runner(&config.async_jobs, leases, jobs))
 }
 

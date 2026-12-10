@@ -196,12 +196,10 @@ impl PostgresLeaseStore {
         Self { pool, table }
     }
 
-    pub(crate) fn from_resolver(resolver: &crate::workspace::DuckLakeScopeResolver) -> Self {
-        Self::new(resolver.pool().clone(), resolver.registry_schema())
-    }
-
     /// Lease store backed by the process catalog registry.
-    pub fn from_workspaces(workspaces: &crate::workspace::WorkspaceManager) -> Self {
+    pub fn from_workspaces(
+        workspaces: &crate::workspace::WorkspaceManager,
+    ) -> std::sync::Arc<dyn LeaseStore> {
         workspaces.lease_store()
     }
 }

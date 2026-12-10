@@ -10,6 +10,7 @@ pub mod literal;
 pub mod llm;
 pub mod logs;
 pub mod maintenance;
+pub(crate) mod metadata_postgres;
 pub(crate) mod paging;
 pub mod promotion;
 pub(crate) mod promotion_stats;

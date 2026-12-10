@@ -89,9 +89,10 @@ regex = "1"
 # HTTP client (auth service)
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
 
-# Postgres (DuckLake metadata / scope registry / job leases)
+# Postgres (DuckLake metadata / scope registry / job leases) & SQLite (local MetadataStore)
 deadpool-postgres = "0.14"
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 
 # Axum middleware / extractors
 http = "1"
