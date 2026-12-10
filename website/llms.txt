@@ -2,7 +2,9 @@
 
 > The first open-source storage engine built for private enterprise AI datasets. Keep 100% of full-payload production sessions in open Zstd Parquet on your own cloud storage without the 50x observability indexing tax.
 
-thelake is an Apache-2.0 Rust runtime. Durable data is standard Apache Parquet (Zstd) on GCS, S3, or disk. DuckLake catalogs those files in PostgreSQL. DuckDB is the embedded SQL engine for ingest and the HTTP API. Spark, Trino, Polars, DataFusion, pyarrow, DuckDB, and other Parquet or Apache Iceberg-capable engines read the committed files from the DuckLake file list. Verified sequential GKE + GCS benchmarks sustain 3.65 GB/s HTTP ingest and 3.54 GB/s committed Parquet flushes across 32 writers (114.1 MB/s per writer, 5-12 ms catalog commits, 5.7% PostgreSQL CPU), reconstruct full 160-span (2.50 MiB) sessions out of 196 GB in 396 ms warm p50, and accelerate GROUP BY SQL up to 6.12x with workspace column promotion. Object storage plus about 2.7x Zstd compression is roughly 50x lower cost than indexed APM. Softprobe Blackbox is built on thelake.
+thelake is an Apache-2.0 Rust runtime. Full-payload sessions are stored as Zstd Apache Parquet on GCS, S3, or disk. DuckLake catalogs the files in PostgreSQL. DuckDB is the embedded SQL engine. Any Parquet engine can read the committed files.
+
+Verified on GKE + GCS: 3.65 GB/s ingest across 32 writers, 396 ms to read a 2.50 MiB session out of 196 GB, and up to 6.12x faster GROUP BY with workspace column promotion. About 50x lower storage cost than indexed APM. Softprobe Blackbox is built on thelake.
 
 ## Site
 

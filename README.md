@@ -13,50 +13,25 @@
 </p>
 
 > **Open Parquet storage for full-payload AI and application sessions.**
-> thelake keeps every trace, span, prompt, tool call, and HTTP body as
-> standard Zstd Parquet on your disk, S3, or GCS. About 2.7x compression
-> puts retention on object-storage prices, roughly 50x lower than indexed
-> APM, so teams can keep 100% of production sessions.
+> Indexed observability samples and truncates large payloads, then prices
+> retention like a search index. thelake keeps every trace, span, prompt,
+> tool call, and HTTP body as Zstd Parquet on your disk, S3, or GCS.
 
-Durable rows live in **Apache Parquet** files. **DuckLake** catalogs them in
-PostgreSQL: metadata, snapshots, and the current file list
-(`ducklake_data_file`). **DuckDB** is the SQL engine embedded in the thelake
-process for ingest and the HTTP API. Writers already scale out across that
-Parquet lake — 32 writers sustain 3.65 GB/s into one workspace — because each
-writer commits files to object storage and registers them in Postgres.
+**3.65 GB/s** across 32 writers. A full 2.5 MiB session reads in **396 ms**.
+About **2.7x** compression, roughly **50x** lower storage cost than indexed
+APM. Column promotion makes hot keys up to **6.12x** faster to group.
 
-Spark, Trino, Polars, DataFusion, pyarrow, DuckDB, and the other query
-engines teams use with Apache Iceberg open those committed Parquet files
-directly. Give the engine the current file list from the DuckLake catalog.
-Iceberg-capable engines read the Parquet bytes; snapshot membership stays in
-PostgreSQL. Small batches may sit inlined in the catalog (default
-`data_inlining_row_limit: 500`) until maintenance flushes them to Parquet.
+Apache-2.0. Softprobe builds hosted products on thelake; this repository is
+the open-source engine.
 
-Flexible attributes are Parquet Variant values, kept in full. Workspace
-column promotion adds typed Parquet columns for hot filter and grouping keys
-, up to **6.12x faster `GROUP BY`** and **2.16x faster point lookups**,
-without dropping the original payload. Promoted columns are ordinary typed
-Parquet fields, so external readers prune on them too.
-
-Apache-2.0 Rust runtime for authenticated OTLP ingestion, the DuckLake
-catalog, and telemetry search. Softprobe builds hosted products on thelake;
-this repository is the open-source engine.
-
-Traditional observability platforms optimize for sampled real-time monitoring
-over short incident windows, which forces teams to drop or truncate large
-payloads. thelake is built for **end-to-end session tracing with full
-payloads**: traces are stored in Zstd-compressed Parquet sorted by
-`session_id, timestamp, trace_id` so complete multi-turn AI and web sessions
-stay durable, fast to reconstruct, and economical to retain for evaluation,
-regression testing, and audit.
+[Performance](#performance) · [Open Parquet](#open-parquet) · [Architecture](#architecture)
 
 Product goals: [`docs/architecture/goals.md`](docs/architecture/goals.md).
-Architecture: [`docs/architecture/overview.md`](docs/architecture/overview.md).
 Full index: [`docs/README.md`](docs/README.md).
 
 ## Performance
 
-Sustained single-workspace full-payload ingestion and session reconstruction on GKE Autopilot + GCS. Each writer flushes Zstd Parquet to object storage and registers the file in PostgreSQL. Realistic LLM/API JSON, `16 KiB` full payload per span, `160` spans / `2.50 MiB` per session, `2.6x-2.9x` Zstd Parquet compression, `100.0%` committed rows, sequential `1W`-`32W` sweep with identical `30s` sustained measurement:
+Sustained single-workspace full-payload ingestion and session reconstruction on GKE Autopilot + GCS (realistic LLM/API JSON, `16 KiB` full payload per span, `160` spans / `2.50 MiB` per session, `2.6x-2.9x` Zstd Parquet compression, `100.0%` committed rows, sequential `1W`-`32W` sweep with identical `30s` sustained measurement):
 
 ![TheLake Cluster Performance](docs/benchmarks/assets/writer-linear-scaling.png)
 
@@ -70,7 +45,7 @@ Sustained single-workspace full-payload ingestion and session reconstruction on 
 
 ### Workspace Column Promotion (`Promoted` vs. `VARIANT` SQL)
 
-thelake ingests arbitrary span attributes into Parquet Variant columns with zero upfront schema changes, then lets each workspace promote hot attributes into typed Parquet columns. Those columns are normal Parquet fields: DuckDB and any other Parquet reader can vectorize scans and prune row groups on them. Promotion delivers up to **`6.12x` faster `GROUP BY` aggregations** and **`2.16x` faster point lookups** without discarding original payloads:
+Arbitrary span attributes land in Parquet Variant columns. Promote hot keys to typed Parquet columns when you need faster filters and grouping, up to **`6.12x` faster `GROUP BY`** and **`2.16x` faster point lookups**, with the original payload kept:
 
 ![S/M/L Read Scaling and Promoted vs VARIANT SQL](docs/benchmarks/assets/sml-read-scaling.png)
 
@@ -82,13 +57,18 @@ thelake ingests arbitrary span attributes into Parquet Variant columns with zero
 
 Full methodology, `1W`-`32W` tables, S/M/L read scaling, promoted-column microbenchmarks, and reproduction scripts: [`docs/benchmarks/report.md`](docs/benchmarks/report.md).
 
+## Open Parquet
+
+Committed files are Apache Parquet (Zstd), sorted by `session_id, timestamp, trace_id`. DuckLake catalogs them in PostgreSQL. `ducklake_data_file` is the current file list. DuckDB is the SQL engine inside the thelake process.
+
+Spark, Trino, Polars, DataFusion, pyarrow, DuckDB, and other engines used with Apache Iceberg read those files. Point the engine at the catalog's current file list. Batches at or below `data_inlining_row_limit` (default 500) stay in PostgreSQL until maintenance flushes them to Parquet.
+
+Attributes start as Parquet Variant values. Promotion adds typed Parquet columns for hot keys and keeps the original values.
+
 ## Architecture
 
 DuckLake is the only durable telemetry backend. The catalog is PostgreSQL in
-every environment. Committed data files under `data_path` are Apache Parquet;
-temporary ingest files are deleted after the DuckLake transaction. External
-Parquet readers, including Apache Iceberg engines, use the current objects
-listed in `ducklake_data_file`:
+every environment:
 
 ```text
 OTLP HTTP/gRPC

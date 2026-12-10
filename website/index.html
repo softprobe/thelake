@@ -28,7 +28,7 @@
     "license": "https://www.apache.org/licenses/LICENSE-2.0",
     "url": "https://thelake.softprobe.ai/",
     "codeRepository": "https://github.com/softprobe/thelake",
-    "description": "Open-source Rust storage engine that keeps full-payload AI and application sessions as Zstd Apache Parquet on your object storage. DuckLake catalogs the files in PostgreSQL. DuckDB is the embedded SQL engine. 3.65 GB/s multi-writer ingest, workspace column promotion, and about 50x lower storage cost than indexed APM.",
+    "description": "Open-source storage for full-payload AI sessions as Zstd Apache Parquet. 3.65 GB/s ingest, column promotion, about 50x lower storage cost than indexed APM.",
     "offers": {
       "@type": "Offer",
       "price": "0",
@@ -95,7 +95,7 @@
           <h1 id="brand-hero">thelake</h1>
         </div>
         <p class="slogan">The first storage engine built for your private enterprise AI dataset.</p>
-        <p class="lede">Production traces with full payloads carry the highest-fidelity knowledge of your business. Keep every user session, API body, and agent turn as open Zstd Parquet on your own cloud storage. Spark, Trino, DuckDB, and any other Parquet engine read the files. Column promotion speeds hot keys. Object storage skips the 50x observability indexing tax.</p>
+        <p class="lede">Keep every user session, API body, and agent turn as Zstd Parquet on your own cloud storage, without the 50x observability indexing tax.</p>
         <div class="cta">
           <a class="btn btn-primary" href="https://github.com/softprobe/thelake">Star on GitHub</a>
           <a class="btn btn-ghost" href="#performance">See 3.65 GB/s benchmark</a>
@@ -341,7 +341,7 @@
           <li>
             <span class="step-num">02</span>
             <h3>Own your Parquet lake</h3>
-            <p>Flushed data is session-sorted Zstd Parquet in your own S3 or GCS bucket. Spark, Trino, DuckDB, Polars, DataFusion, pyarrow, and other Parquet or Apache Iceberg-capable engines read the current files listed by the DuckLake catalog. DuckDB is the SQL engine inside thelake. DuckLake is the PostgreSQL catalog over those Parquet files.</p>
+            <p>Session-sorted Zstd Parquet in your own S3 or GCS bucket. Any Parquet engine reads the current files, including engines you already use with Apache Iceberg.</p>
           </li>
           <li>
             <span class="step-num">03</span>
@@ -356,7 +356,7 @@
       <div class="rail">
         <p class="eyebrow">How it works</p>
         <h2 id="flow-title">One durable write path</h2>
-        <p class="section-lede">OpenTelemetry in. Open Parquet out, queried by DuckDB or any other Parquet engine, plus Grafana-compatible query APIs.</p>
+        <p class="section-lede">OpenTelemetry in. Open Parquet, DuckDB SQL, and Grafana-compatible query APIs out.</p>
         <ol class="flow-strip">
           <li>
             <span class="flow-icon" aria-hidden="true">
