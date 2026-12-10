@@ -13,9 +13,8 @@
 </p>
 
 > **Open Parquet storage for full-payload AI and application sessions.**
-> Indexed observability samples and truncates large payloads, then prices
-> retention like a search index. thelake keeps every trace, span, prompt,
-> tool call, and HTTP body as Zstd Parquet on your disk, S3, or GCS.
+> thelake stores every trace, span, prompt, tool call, and HTTP body as
+> Zstd Parquet on your disk, S3, or GCS.
 
 **3.65 GB/s** across 32 writers. A full 2.5 MiB session reads in **396 ms**.
 About **2.7x** compression, roughly **50x** lower storage cost than indexed
