@@ -15,10 +15,6 @@
 
 ![TheLake Cluster Performance: 3.65 GB/s Full-Payload Ingest & Sub-400ms Session Reads](assets/writer-linear-scaling.png)
 
-### Correction to the December 7 benchmark
-
-The earlier 16-writer, two-driver run that reported 93.1% committed rows exhausted the benchmark pod's default `64 MiB` shared-memory mount. After increasing the mount to `1 GiB` and the flush batch size to `128 MiB`, the same-image rerun committed **all `2,349,440` submitted rows** at **`1,133.51 MB/s`** of durable ingest with zero dropped flushes. The December 8 sweep below uses pipelined catalog registration and shows PostgreSQL headroom through 32 writers. [Setup fix and rerun](https://github.com/softprobe/thelake/pull/206) · [Pipelined catalog verification](https://github.com/softprobe/thelake/pull/211)
-
 ---
 
 ## 1. Sustained Full-Payload Ingestion & Single-Session Read (`1W` to `32W`)
@@ -75,6 +71,8 @@ Executed on GKE + GCS via `scripts/perf/run_cluster_bench.sh` (`SKIP_VARIANT_ING
 ---
 
 ## 3. Reproduce
+
+Mount `1 GiB` of memory-backed storage at `/dev/shm` in the PostgreSQL catalog pod. The default `64 MiB` container mount is undersized for concurrent catalog commits in this benchmark. The benchmark Helm chart sets `postgres.shmSize` to `1Gi`. Use the same size when provisioning the catalog separately.
 
 ```bash
 # Single-workspace horizontal scaling sweep (1W to 32W) on GKE + GCS

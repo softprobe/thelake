@@ -318,6 +318,7 @@
         </figure>
 
         <p class="fine">51,255,200 committed spans across 7,192 Zstd Parquet files verified directly in <code>ducklake_data_file</code> with 0 dropped flushes and 0 read errors. <a href="https://github.com/softprobe/thelake/blob/main/docs/benchmarks/report.md">Read the full benchmark report and reproduction scripts</a>.</p>
+        <p class="fine">To reproduce the benchmark, mount 1 GiB at <code>/dev/shm</code> in the PostgreSQL catalog pod. The 64 MiB container default is too small for this workload.</p>
       </div>
     </section>
 
