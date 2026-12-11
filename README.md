@@ -37,6 +37,10 @@ Full index: [`docs/README.md`](docs/README.md).
 
 ## Performance
 
+### Perfect linear horizontal scaling
+
+Doubling writers from `16W` to `32W` doubled sustained full-payload HTTP ingest from **1.83 GB/s** to **3.65 GB/s**.
+
 Sustained single-workspace full-payload ingestion and session reconstruction on GKE Autopilot + GCS (realistic LLM/API JSON, `16 KiB` full payload per span, `160` spans / `2.50 MiB` per session, `2.6x-2.9x` Zstd Parquet compression, `100.0%` committed rows, sequential `1W`-`32W` sweep with identical `30s` sustained measurement):
 
 ![TheLake Cluster Performance](docs/benchmarks/assets/writer-linear-scaling.png)
