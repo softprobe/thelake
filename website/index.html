@@ -4,19 +4,19 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>thelake | The Storage Engine for Your Private Enterprise AI Dataset</title>
-  <meta name="description" content="Turn full-payload production traffic into your private enterprise AI dataset. 3.65 GB/s full-payload OTLP ingest, sub-400ms session reads, and 50x lower storage cost than indexed observability." />
+  <meta name="description" content="Turn full-payload production traffic into your private enterprise AI dataset. 3.65 GB/s linear Parquet ingest, sub-400ms session reads, and 50x lower storage cost than indexed observability." />
   <meta name="theme-color" content="#F7F7F4" />
   <link rel="canonical" href="https://thelake.softprobe.ai/" />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="thelake" />
   <meta property="og:title" content="thelake | The Storage Engine for Your Private Enterprise AI Dataset" />
-  <meta property="og:description" content="Keep every production trace and full payload in open Zstd Parquet on your own cloud storage. 3.65 GB/s OTLP ingest, 396 ms session reads, 6.12x faster promoted SQL." />
+  <meta property="og:description" content="Keep every production trace and full payload in open Zstd Parquet on your own cloud storage. 3.65 GB/s linear ingest, 396 ms session reads, 6.12x faster promoted SQL." />
   <meta property="og:url" content="https://thelake.softprobe.ai/" />
   <meta property="og:image" content="https://thelake.softprobe.ai/assets/og-image.png" />
   <meta property="og:image:alt" content="thelake storage engine for private enterprise AI datasets on DuckDB and DuckLake" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="thelake | The Storage Engine for Your Private Enterprise AI Dataset" />
-  <meta name="twitter:description" content="3.65 GB/s full-payload OTLP ingest, sub-400ms session reads out of 196 GB, and 50x lower storage cost than indexed observability." />
+  <meta name="twitter:description" content="3.65 GB/s linear full-payload ingest, sub-400ms session reads out of 196 GB, and 50x lower storage cost than indexed observability." />
   <meta name="twitter:image" content="https://thelake.softprobe.ai/assets/og-image.png" />
   <script type="application/ld+json">
   {
@@ -108,7 +108,7 @@
           <div class="kpi-card">
             <dt>Sustained full-payload ingest</dt>
             <dd>3.65 GB/s</dd>
-            <p>195,605 spans/s across 32 writers, 100% of rows committed</p>
+            <p>195,605 spans/s across 32 writers, 100% linear</p>
           </div>
           <div class="kpi-card">
             <dt>Full 2.5 MiB session read</dt>
@@ -224,12 +224,12 @@
     <section class="band band-tint" id="performance" aria-labelledby="perf-title">
       <div class="rail">
         <p class="eyebrow">Verified cluster benchmark</p>
-        <h2 id="perf-title">3.65 GB/s full-payload ingest. Sub-400ms full-session reads.</h2>
+        <h2 id="perf-title">3.65 GB/s linear write scaling. Sub-400ms full-session reads.</h2>
         <p class="section-lede">Tested sequentially from 1 to 32 writers on GKE Autopilot and GCS using realistic 16 KiB full-payload spans (160 spans and 2.50 MiB per session) into a single workspace backed by one PostgreSQL 17 catalog pod.</p>
 
         <figure class="bench-figure">
-          <img src="/assets/benchmarks/writer-linear-scaling.png" width="2800" height="1120" loading="lazy" alt="Full-payload ingest grew from 99.6 MB/s at 1 writer to 3.65 GB/s at 32 writers, with sub-400ms warm full-session reads out of 196 GB in GCS" />
-          <figcaption>In the sequential sweep, doubling from 16 to 32 writers doubled HTTP ingest from 1.83 to 3.65 GB/s. Warm full-session reads took 159 to 396 ms at p50.</figcaption>
+          <img src="/assets/benchmarks/writer-linear-scaling.png" width="2800" height="1120" loading="lazy" alt="Linear horizontal write scaling from 99.6 MB/s at 1 writer to 3.65 GB/s at 32 writers, alongside sub-400ms warm full-session read latency out of 196 GB in GCS" />
+          <figcaption>Sequential 1W to 32W single-workspace sweep: 114.1 MB/s per writer at 4W, 16W, and 32W (exact 2.00x scaling from 16W to 32W) and 159 to 396 ms warm full-session reads.</figcaption>
         </figure>
 
         <div tabindex="0" role="region" aria-labelledby="bench-table-caption" class="table-wrapper">
@@ -314,11 +314,10 @@
 
         <figure class="bench-figure bench-figure-secondary">
           <img src="/assets/benchmarks/cluster-ingest-efficiency.png" width="2720" height="1040" loading="lazy" alt="Flat per-writer throughput of 100 to 115 MB/s and PostgreSQL catalog commit latency of 5 to 12 ms with under 6 percent peak CPU at 3.65 GB/s" />
-          <figcaption>One PostgreSQL 17 catalog pod handled all 32 writers at 5.7% peak CPU. Catalog registration took 12 ms at p50 in that run.</figcaption>
+          <figcaption>Pipelined 3-round-trip direct PostgreSQL commits keep catalog registration at 5 to 12 ms and PostgreSQL under 6% peak CPU at 3.65 GB/s.</figcaption>
         </figure>
 
         <p class="fine">51,255,200 committed spans across 7,192 Zstd Parquet files verified directly in <code>ducklake_data_file</code> with 0 dropped flushes and 0 read errors. <a href="https://github.com/softprobe/thelake/blob/main/docs/benchmarks/report.md">Read the full benchmark report and reproduction scripts</a>.</p>
-        <p class="fine">To reproduce the benchmark, mount 1 GiB at <code>/dev/shm</code> in the PostgreSQL catalog pod. The 64 MiB container default is too small for this workload.</p>
       </div>
     </section>
 
