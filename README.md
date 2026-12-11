@@ -49,6 +49,8 @@ Sustained single-workspace full-payload ingestion and session reconstruction on 
 | **16 writers** | **1.83 GB/s** (`114.1 MB/s/W`) | **1.77 GB/s** | 97,760 | 611.0 | 85.59 GB (`2.77x`) | **312 ms** | 8 ms / 2.8% |
 | **32 writers** | **3.65 GB/s** (`114.1 MB/s/W`) | **3.54 GB/s** (`110.5 MB/s/W`) | **195,605** | **1,222.5** | **196.37 GB** (`2.71x`) | **396 ms** | **12 ms / 5.7%** |
 
+Ingest throughput doubled from 16 to 32 writers with the same PostgreSQL catalog configuration.
+
 ### Workspace Column Promotion (`Promoted` vs. `VARIANT` SQL)
 
 thelake ingests arbitrary span attributes into DuckLake `VARIANT` / `MAP` columns with zero upfront schema changes, then lets each workspace promote hot attributes into typed Parquet columns for vectorized scans and zone-map pruning — delivering up to **`6.12x` faster `GROUP BY` aggregations** and **`2.16x` faster point lookups** without discarding original payloads:
@@ -61,7 +63,7 @@ thelake ingests arbitrary span attributes into DuckLake `VARIANT` / `MAP` column
 | **Medium** | 4W / 2R (4 vCPU) | 15.82 MB/s (`3.11x`) | 290.6 ms vs. 318.8 ms (**1.10x faster**) | 90.8 ms vs. 268.2 ms (**2.95x faster**) |
 | **Large** | 8W / 4R (4 vCPU) | **32.87 MB/s** (`6.45x`) | 1,824.6 ms vs. 3,935.8 ms (**2.16x faster**) | **97.7 ms vs. 597.6 ms (6.12x faster)** |
 
-Full methodology, `1W`-`32W` tables, S/M/L read scaling, promoted-column microbenchmarks, and reproduction scripts: [`docs/benchmarks/report.md`](docs/benchmarks/report.md).
+See the [benchmark report](docs/benchmarks/report.md) for the full methodology, the corrected 16-writer rerun, the `1W`–`32W` sweep, and reproduction commands.
 
 ## Architecture
 

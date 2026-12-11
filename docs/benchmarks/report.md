@@ -9,11 +9,15 @@
 ## Headline Results
 
 - **`3.65 GB/s` sustained full-payload ingestion into a single workspace (`195,605` spans/sec, `1,223` full AI sessions/sec):** `32` writer pods (`4 vCPU / 8 GiB` each, `1` pod/node) sustain **`3,652.2 MB/s`** HTTP ingest and **`3,535.9 MB/s`** committed Parquet flush to GCS, writing **`196.37 GB`** of Zstd-compressed Parquet (`29,175,360` spans across `4,256` files, **`2.71x` compression** vs. raw JSON) with **`100.0%` committed rows** verified in PostgreSQL `ducklake_data_file`.
-- **Perfect linear horizontal scaling from `1W` through `32W` (`114.1 MB/s` per writer at `4W`, `16W`, and `32W`):** sequential single-workspace runs scale cleanly from `99.6 MB/s` (`1W`) to `216.1 MB/s` (`2W`), `459.1 MB/s` (`4W`), `863.7 MB/s` (`8W`), `1,825.3 MB/s` (`16W`), and `3,652.2 MB/s` (`32W`, exact `2.00x` of `16W`) against a single PostgreSQL 17 catalog pod (`8 vCPU / 32 GiB`), with `register_ms` p50 flat at **`5-12 ms`** and PostgreSQL peak CPU at **`5.7%`**.
+- **Doubling writers from `16W` to `32W` doubled sustained HTTP ingest from `1.83 GB/s` to `3.65 GB/s`.** Both runs delivered `114.1 MB/s` per writer to a single PostgreSQL 17 catalog pod (`8 vCPU / 32 GiB`). Across the full `1W` to `32W` sweep, catalog registration p50 ranged from **`5` to `12 ms`** and PostgreSQL peak CPU reached **`5.7%`** at `32W`.
 - **Sub-400ms full-session reconstruction out of `196.4 GB` in GCS (`159-396 ms` warm p50):** reading a complete `160`-span, `2.50 MiB` full-payload session via `GET /v1/sessions/{session_id}` takes `283.0 ms` p50 at `38 GB` (`8W`), `312.0 ms` p50 at `86 GB` (`16W`), and `396.0 ms` p50 at `196.4 GB` (`32W`, `29.18M` spans, `4,256` Parquet files) on a single `2 vCPU / 4 GiB` reader pod with `0` read errors.
 - **Workspace column promotion and S/M/L read scaling:** warm multi-session read throughput scales `6.45x` from Small (`1R`, `5.09 MB/s`) to Medium (`2R`, `15.82 MB/s`) and Large (`4R`, `32.87 MB/s`), with promoted typed columns **`1.10x-2.16x` faster** than `VARIANT` on point lookups and **`2.92x-6.12x` faster** on `GROUP BY` aggregations.
 
 ![TheLake Cluster Performance: 3.65 GB/s Full-Payload Ingest & Sub-400ms Session Reads](assets/writer-linear-scaling.png)
+
+### Correction to the December 7 benchmark
+
+The earlier 16-writer, two-driver run that reported 93.1% committed rows exhausted the benchmark pod's default `64 MiB` shared-memory mount. After increasing the mount to `1 GiB` and the flush batch size to `128 MiB`, the same-image rerun committed **all `2,349,440` submitted rows** at **`1,133.51 MB/s`** of durable ingest with zero dropped flushes. The December 8 sweep below uses pipelined catalog registration and shows PostgreSQL headroom through 32 writers. [Setup fix and rerun](https://github.com/softprobe/thelake/pull/206) · [Pipelined catalog verification](https://github.com/softprobe/thelake/pull/211)
 
 ---
 
@@ -25,7 +29,7 @@
 - **Writers:** `1` to `32` `thelake-writer` pods (`4 vCPU / 8 GiB` each, `podAntiAffinity` placing `1` writer per GKE Autopilot node across all arms, `bufferSizeMb=128`, `flushIntervalSeconds=1`, `dataInliningRowLimit=0`, Zstd Parquet sorted by `session_id, timestamp, trace_id`, 3-RTT pipelined direct PostgreSQL DuckLake `1.1` registration).
 - **Reader:** `1` `thelake-reader` pod (`2 vCPU / 4 GiB`) serving `GET /v1/sessions/{session_id}?from=...&to=...` for a unique `160`-span full-payload probe session ingested into the same workspace.
 - **Catalog:** `1` PostgreSQL 17 pod (`8 vCPU / 32 GiB`, `1 GiB` memory-backed `/dev/shm`, `shared_buffers=8GB`, `max_connections=800`).
-- **Identical sequential measurement across all 6 arms:** each scaling point runs sequentially in its own ephemeral GKE namespace, PostgreSQL StatefulSet, and GCS prefix (`DURATION=75s`, proportional load at `32` concurrent clients per writer). Every arm is measured with the exact same rolling `30s` sustained window for both HTTP ingest (`per_second` request buckets) and committed Parquet flushes (`direct_parquet_ingest` timestamps), verified directly against `ducklake_data_file` row counts, followed by cold + `10` warm single-session reads and full resource teardown.
+- **Identical sequential measurement across all 6 arms:** each scaling point runs in its own ephemeral GKE namespace, PostgreSQL StatefulSet, and GCS prefix (`DURATION=75s`, `32` concurrent clients per writer). Both sustained HTTP ingest (`per_second` request buckets) and committed Parquet flush throughput (`direct_parquet_ingest` timestamps) use rolling `30s` windows and raw JSON-equivalent bytes. Parquet written reports the compressed GCS volume. Each arm verifies `ducklake_data_file` row counts, runs one cold and `10` warm single-session reads, and tears down all resources.
 
 ### Results (`1W` to `32W`, Single Workspace, Sequential)
 
@@ -43,7 +47,7 @@
 ### Key Observations
 
 - **100.0% catalog durability across all 6 sequential runs:** `51,255,200` committed spans across `7,192` Parquet files (`339.1 GB` Zstd Parquet on GCS) verified directly in `ducklake_data_file` (`cat_rows >= sent_spans` in every arm, `0` dropped flushes, `0` read errors).
-- **3-RTT pipelined direct commits keep PostgreSQL under 6% CPU at `3.65 GB/s`:** catalog registration stays flat at **`5-12 ms`** p50 from `1W` through `32W` (`<0.8%` of flush wall time), keeping the single `8 vCPU` PostgreSQL catalog at `5.7%` peak CPU (`456m`).
+- **PostgreSQL has headroom through `32W`:** pipelined direct registration took **`5-12 ms`** p50 across the sweep and represented less than `0.8%` of flush wall time. At **`3.65 GB/s`** of HTTP ingest, the single `8 vCPU` catalog reached **`5.7%`** peak CPU (`456m`).
 - **Session-sorted Zstd Parquet keeps reads under 400ms at 196 GB (`4,256` files):** sorting each Parquet file by `session_id, timestamp, trace_id` lets DuckLake zone-map pruning skip >99% of files in GCS so reconstructing a complete `2.50 MiB` (`160`-span) session stays at `159-396 ms` warm p50 (`603 ms` cold at `196.4 GB`).
 
 ---
