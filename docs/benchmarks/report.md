@@ -72,6 +72,9 @@ Executed on GKE + GCS via `scripts/perf/run_cluster_bench.sh` (`SKIP_VARIANT_ING
 
 ## 3. Reproduce
 
+> [!WARNING]
+> Use the large, production-sized settings for scale benchmarks. Match the catalog, writer, reader, and load-generator resources to the workload you are reproducing. The writer sweep uses `values-large.yaml`. For a standalone production-scale run with `run_cluster_bench.sh`, set `SIZE=large` explicitly. Match the catalog configuration shown above, including `postgres.shmSize=1Gi`.
+
 ```bash
 # Single-workspace horizontal scaling sweep (1W to 32W) on GKE + GCS
 # Default profile: agent_16k (160 spans/session, 4 KiB req + 12 KiB resp = 16 KiB/span)
