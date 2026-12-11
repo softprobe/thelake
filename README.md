@@ -53,6 +53,19 @@ Sustained single-workspace full-payload ingestion and session reconstruction on 
 | **16 writers** | **1.83 GB/s** (`114.1 MB/s/W`) | **1.77 GB/s** | 97,760 | 611.0 | 85.59 GB (`2.77x`) | **312 ms** | 8 ms / 2.8% |
 | **32 writers** | **3.65 GB/s** (`114.1 MB/s/W`) | **3.54 GB/s** (`110.5 MB/s/W`) | **195,605** | **1,222.5** | **196.37 GB** (`2.71x`) | **396 ms** | **12 ms / 5.7%** |
 
+### Writer sizing and delivery
+
+At 128 concurrent clients and the same 16 writer vCPU / 32 GiB budget, eight
+2 vCPU / 4 GiB writers committed **740.08 MiB/s** versus **456.87 MiB/s** for four
+4 vCPU / 8 GiB writers. At larger scale, a 32-writer layout with 2 vCPU / 8 GiB
+per writer and a separate summary worker committed **3,445.20 MiB/s** at
+768 clients, with 12.25 s ingest p95. Its final catalog count matched all
+acknowledged rows, with zero timed ingest errors. It used 68 vCPU for ingest
+and summaries. The fresh 128-vCPU reference recorded 4,620.42 MiB/s at
+1,024 clients.
+
+[Writer-sizing charts, delivery checks, and PostgreSQL results](docs/benchmarks/report.md#4-writer-sizing-and-catalog-tuning)
+
 ### Workspace Column Promotion (`Promoted` vs. `VARIANT` SQL)
 
 thelake ingests arbitrary span attributes into DuckLake `VARIANT` / `MAP` columns with zero upfront schema changes, then lets each workspace promote hot attributes into typed Parquet columns for vectorized scans and zone-map pruning — delivering up to **`6.12x` faster `GROUP BY` aggregations** and **`2.16x` faster point lookups** without discarding original payloads:
