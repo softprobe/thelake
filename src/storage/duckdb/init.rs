@@ -9,7 +9,7 @@
 
 use anyhow::{Context, Result};
 use duckdb::Connection;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const DUCKDB_INIT_SQL: &str = include_str!("sql/duckdb_init.sql");
 
@@ -63,11 +63,22 @@ impl<'a> DuckDbInitParams<'a> {
         self.catalog_driver = driver;
         self
     }
+
+    pub(crate) fn bundled_sqlite_extension_dir(&self) -> Option<PathBuf> {
+        if self.catalog_driver != CatalogDriver::Sqlite {
+            return None;
+        }
+        let dir = self.ducklake_extension_path?.parent()?.join("duckdb-core");
+        dir.is_dir().then_some(dir)
+    }
 }
 
 /// Render [`DUCKDB_INIT_SQL`] with `params` (no DuckDB I/O).
 pub fn render_duckdb_init(params: &DuckDbInitParams<'_>) -> String {
     let cache_dir_sql = params.cache_directory.map(escape_sql_path);
+    let core_extension_dir = params.bundled_sqlite_extension_dir();
+    let bundled_sqlite = core_extension_dir.is_some();
+    let sqlite = params.catalog_driver == CatalogDriver::Sqlite;
     let mut sql = DUCKDB_INIT_SQL.to_string();
     sql = render_section(&sql, "enable_query_tuning", params.enable_query_tuning);
     sql = render_section(&sql, "cache_directory", cache_dir_sql.is_some());
@@ -86,15 +97,16 @@ pub fn render_duckdb_init(params: &DuckDbInitParams<'_>) -> String {
         "postgres_catalog",
         matches!(params.catalog_driver, CatalogDriver::Postgres),
     );
-    sql = render_section(
-        &sql,
-        "sqlite_catalog",
-        matches!(params.catalog_driver, CatalogDriver::Sqlite),
-    );
+    sql = render_section(&sql, "bundled_sqlite", bundled_sqlite);
+    sql = render_section(&sql, "repository_httpfs", !bundled_sqlite);
+    sql = render_section(&sql, "repository_sqlite", sqlite && !bundled_sqlite);
     sql = sql.replace("{{threads}}", &params.threads.to_string());
     sql = sql.replace("{{memory_limit}}", params.memory_limit);
     if let Some(dir) = &cache_dir_sql {
         sql = sql.replace("{{cache_directory}}", dir);
+    }
+    if let Some(dir) = core_extension_dir.as_deref() {
+        sql = sql.replace("{{core_extension_directory}}", &escape_sql_path(dir));
     }
     if let Some(path) = params.ducklake_extension_path {
         sql = sql.replace("{{ducklake_extension_path}}", &escape_sql_path(path));
@@ -153,7 +165,7 @@ mod tests {
         }
         assert!(sql.contains("SET threads = 1;"));
         assert!(sql.contains("SET memory_limit = '512MB';"));
-        assert!(sql.contains("SET unsafe_enable_version_guessing = false;"));
+        assert!(!sql.contains("unsafe_enable_version_guessing"));
         assert!(!sql.contains("INSTALL cache_httpfs"));
         assert!(!sql.contains("SET enable_object_cache"));
         assert!(!sql.contains("{{threads}}"));
@@ -210,14 +222,6 @@ mod tests {
             .query_row("SELECT current_setting('threads')", [], |row| row.get(0))
             .expect("threads");
         assert_eq!(threads, 1);
-        let guessing: bool = conn
-            .query_row(
-                "SELECT current_setting('unsafe_enable_version_guessing')",
-                [],
-                |row| row.get(0),
-            )
-            .expect("version guessing");
-        assert!(!guessing);
     }
 
     #[test]
@@ -230,6 +234,28 @@ mod tests {
             })
             .expect("object cache");
         assert!(object_cache);
+    }
+
+    #[test]
+    fn native_sqlite_archive_loads_only_its_bundled_extensions() {
+        let archive = tempfile::tempdir().expect("archive directory");
+        let core = archive.path().join("duckdb-core");
+        std::fs::create_dir(&core).expect("core extension directory");
+        let ducklake = archive.path().join("ducklake.duckdb_extension");
+        let mut params =
+            DuckDbInitParams::session(1, "512MB").with_catalog_driver(CatalogDriver::Sqlite);
+        params.ducklake_extension_path = Some(&ducklake);
+
+        let sql = render_duckdb_init(&params);
+        for extension in ["httpfs", "sqlite_scanner"] {
+            assert!(sql.contains(&format!(
+                "LOAD '{}/{}.duckdb_extension';",
+                escape_sql_path(&core),
+                extension
+            )));
+        }
+        assert!(!sql.contains("INSTALL "));
+        assert!(!sql.contains("unsafe_enable_version_guessing"));
     }
 
     #[test]

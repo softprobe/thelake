@@ -6,8 +6,13 @@
 --   enable_query_tuning section (optional query-path SETs)
 --   cache_directory section (optional cache_httpfs; also substitutes the path var)
 
+{{#bundled_sqlite}}
+LOAD '{{core_extension_directory}}/httpfs.duckdb_extension';
+{{/bundled_sqlite}}
+{{#repository_httpfs}}
 INSTALL httpfs;
 LOAD httpfs;
+{{/repository_httpfs}}
 {{#custom_ducklake}}
 LOAD '{{ducklake_extension_path}}';
 {{/custom_ducklake}}
@@ -19,10 +24,13 @@ LOAD ducklake;
 INSTALL postgres;
 LOAD postgres;
 {{/postgres_catalog}}
-{{#sqlite_catalog}}
+{{#bundled_sqlite}}
+LOAD '{{core_extension_directory}}/sqlite_scanner.duckdb_extension';
+{{/bundled_sqlite}}
+{{#repository_sqlite}}
 INSTALL sqlite;
 LOAD sqlite;
-{{/sqlite_catalog}}
+{{/repository_sqlite}}
 
 -- DuckLake extension conflict-retry defaults (official concurrent-write mechanism).
 SET ducklake_max_retry_count = 10;
@@ -32,9 +40,6 @@ SET ducklake_retry_wait_ms = 100;
 -- Resource caps (also applied at Connection::open when possible).
 SET threads = {{threads}};
 SET memory_limit = '{{memory_limit}}';
-
--- Read-after-write visibility: never serve a guessed/stale DuckLake snapshot.
-SET unsafe_enable_version_guessing = false;
 
 {{#enable_query_tuning}}
 -- Query-path caches (required when the query section is enabled).

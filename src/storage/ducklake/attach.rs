@@ -151,7 +151,6 @@ impl<'a> DuckLakeSessionFactory<'a> {
         memory_limit: &str,
         cache_directory: Option<&Path>,
     ) -> Result<Connection> {
-        let conn = open_in_memory_capped(threads, memory_limit).context("DuckDB open failed")?;
         let mut params = match kind {
             DuckLakeSessionKind::Query => {
                 DuckDbInitParams::query(threads, memory_limit, cache_directory)
@@ -162,6 +161,7 @@ impl<'a> DuckLakeSessionFactory<'a> {
         };
         params.ducklake_extension_path = Some(Path::new(&self.config.ducklake.extension_path));
         params.catalog_driver = catalog_driver_for_scope(scope);
+        let conn = open_in_memory_capped(&params).context("DuckDB open failed")?;
         apply_duckdb_init(&conn, &params).context("DuckDB init")?;
         configure_object_store(&conn, self.config, scope.warehouse_uri())
             .context("configure object store")?;
@@ -270,11 +270,15 @@ fn ducklake_catalog_is_missing(message: &str) -> bool {
 /// Open in-memory DuckDB with thread/memory caps applied at database create
 /// time. `SET threads` after INSTALL/LOAD does not fully shrink an nproc-wide
 /// TaskScheduler (self-mon inventory spiked to ~40 Running threads / ~5 cores).
-pub(crate) fn open_in_memory_capped(threads: i64, memory_limit: &str) -> Result<Connection> {
+fn open_in_memory_capped(params: &DuckDbInitParams<'_>) -> Result<Connection> {
     let config = duckdb::Config::default()
-        .threads(threads)?
-        .max_memory(memory_limit)?
-        .allow_unsigned_extensions()?;
+        .threads(params.threads)?
+        .max_memory(params.memory_limit)?;
+    let config = if params.bundled_sqlite_extension_dir().is_some() {
+        config.with("autoinstall_known_extensions", "false")?
+    } else {
+        config.allow_unsigned_extensions()?
+    };
     Connection::open_in_memory_with_flags(config)
         .map_err(|e| anyhow::anyhow!("DuckDB open failed: {e}"))
 }
@@ -420,10 +424,10 @@ pub(crate) fn open_attached_connection(
     extension_path: Option<&str>,
     automatic_migration: bool,
 ) -> AttachedSession {
-    let connection = open_in_memory_capped(QUERY_DUCKDB_THREADS, "512MB").expect("duckdb");
     let mut init_params = DuckDbInitParams::session(QUERY_DUCKDB_THREADS, "512MB")
         .with_catalog_driver(catalog_driver_for_scope(scope));
     init_params.ducklake_extension_path = extension_path.map(Path::new);
+    let connection = open_in_memory_capped(&init_params).expect("duckdb");
     apply_duckdb_init(&connection, &init_params).expect("DuckDB init");
     prepare_local_ducklake_paths(scope).expect("prepare local paths");
     let warehouse = scope.warehouse_uri();
