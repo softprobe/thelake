@@ -883,6 +883,15 @@ mod tests {
                 panic!("scope validation failed ({e}) for SQL: {}", q.as_str())
             });
         }
+        let telemetry_scope = crate::storage::ducklake::PhysicalScope::from_ducklake(
+            &crate::config::DuckLakeConfig {
+                metadata_schema: "telemetry".into(),
+                ..Default::default()
+            },
+        );
+        trusted
+            .validate_for_scope(&telemetry_scope)
+            .expect("span search accepts the telemetry metadata schema");
         assert_eq!(trusted.as_str(), compiled);
         assert!(trusted.as_str().contains("timestamp >="));
         assert!(trusted.as_str().contains("timestamp <="));

@@ -35,7 +35,7 @@ catalog password.
 | `metadata_path` | PostgreSQL connection string (DuckLake catalog; always Postgres) |
 | `data_path` | Local, `s3://`, or `gs://` warehouse path |
 | `catalog_alias` | ATTACH alias (example: `softprobe`) |
-| `metadata_schema` | Catalog schema name |
+| `metadata_schema` | PostgreSQL schema for DuckLake catalog metadata, such as `telemetry`. Select the same schema when attaching a read-only DuckDB connection. |
 | `extension_path` | DuckLake extension file |
 | `data_inlining_row_limit` | Default `500`; `0` only for Parquet-per-batch fixtures |
 | `writer_pool_size` | Default `4`, clamped to `1..=16` |
