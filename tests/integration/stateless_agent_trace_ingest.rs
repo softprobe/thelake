@@ -241,7 +241,14 @@ async fn stored_rows_for_trace(
     state: &AppState,
     workspace_id: &str,
     trace_hex: &str,
-) -> Vec<(String, String, Option<String>, Option<String>)> {
+) -> Vec<(
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+)> {
     let hints = state
         .workspaces
         .scope_storage_hints(workspace_id)
@@ -261,6 +268,8 @@ async fn stored_rows_for_trace(
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<String>>(2)?,
                 row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
             ))
         })
         .expect("query stored rows")
@@ -287,7 +296,9 @@ async fn resent_browser_otlp_packet_commits_one_span_per_workspace() {
     let trace_id = [0x55; 16];
     let trace_hex = hex::encode(trace_id);
     let root_id = [0x5a; 8];
-    let child_id = [0x5b; 8];
+    let body_id = [0x5b; 8];
+    let child_id = [0x5c; 8];
+    let button_id = [0x5d; 8];
     let browser = Span {
         trace_id: trace_id.to_vec(),
         span_id: root_id.to_vec(),
@@ -301,7 +312,28 @@ async fn resent_browser_otlp_packet_commits_one_span_per_workspace() {
         ],
         ..Default::default()
     };
-    let packet = make_request("travel-ota-web", vec![browser.clone()]);
+    let body = Span {
+        name: "softprobe.http.body".into(),
+        span_id: body_id.to_vec(),
+        parent_span_id: root_id.to_vec(),
+        attributes: vec![
+            string_kv("session.id", "demo-ota-resend"),
+            string_kv("http.request.body.content", r#"{"origin":"SFO"}"#),
+            string_kv("http.response.body.content", r#"{"flights":["SP1"]}"#),
+        ],
+        ..browser.clone()
+    };
+    let mut packet = make_request("travel-ota-web", vec![browser.clone()]);
+    let scopes = &mut packet.resource_spans[0].scope_spans;
+    scopes[0].scope.as_mut().unwrap().name = "@opentelemetry/browser-instrumentation/fetch".into();
+    scopes.push(ScopeSpans {
+        scope: Some(InstrumentationScope {
+            name: "softprobe.web.record".into(),
+            ..Default::default()
+        }),
+        spans: vec![body.clone()],
+        ..Default::default()
+    });
 
     assert_eq!(
         post_otlp(&router, &token_a, packet.clone()).await,
@@ -312,14 +344,21 @@ async fn resent_browser_otlp_packet_commits_one_span_per_workspace() {
         stored_rows_for_trace(&state, &workspace_a, &trace_hex)
             .await
             .len(),
-        1,
+        2,
         "the first attempt must reach committed storage before the retry"
     );
     let replay = post_otlp(&router, &token_a, packet.clone());
-    let independent_workspace = post_otlp(&router, &token_b, packet);
-    let (replay_status, independent_status) = tokio::join!(replay, independent_workspace);
-    assert_eq!(replay_status, StatusCode::OK);
-    assert_eq!(independent_status, StatusCode::OK);
+    let independent_workspace = post_otlp(&router, &token_b, packet.clone());
+    let button = Span {
+        name: "search".into(),
+        span_id: button_id.to_vec(),
+        ..browser.clone()
+    };
+    let mut rebatched = packet;
+    rebatched.resource_spans[0].scope_spans[1].spans = vec![body, button.clone(), button];
+    let replay_with_new_span = post_otlp(&router, &token_a, rebatched);
+    let statuses = tokio::join!(replay, independent_workspace, replay_with_new_span);
+    assert_eq!(statuses, (StatusCode::OK, StatusCode::OK, StatusCode::OK));
 
     let child = Span {
         span_id: child_id.to_vec(),
@@ -335,11 +374,8 @@ async fn resent_browser_otlp_packet_commits_one_span_per_workspace() {
     flush_workspace(&state, &workspace_b).await;
 
     for (workspace, expected) in [
-        (
-            &workspace_a,
-            vec![hex::encode(root_id), hex::encode(child_id)],
-        ),
-        (&workspace_b, vec![hex::encode(root_id)]),
+        (&workspace_a, vec![root_id, body_id, child_id, button_id]),
+        (&workspace_b, vec![root_id, body_id]),
     ] {
         let from = (now - ChronoDuration::minutes(1)).to_rfc3339();
         let to = (now + ChronoDuration::minutes(1)).to_rfc3339();
@@ -373,11 +409,13 @@ async fn resent_browser_otlp_packet_commits_one_span_per_workspace() {
             .map(|span| span["span_id"].as_str().expect("span ID").to_owned())
             .collect::<Vec<_>>();
         visible.sort();
-        let stored = stored_rows_for_trace(&state, workspace, &trace_hex)
-            .await
-            .into_iter()
-            .map(|row| row.0)
-            .collect::<Vec<_>>();
+        let rows = stored_rows_for_trace(&state, workspace, &trace_hex).await;
+        let body_hex = hex::encode(body_id);
+        let body = rows.iter().find(|row| row.0 == body_hex).unwrap();
+        assert_eq!(body.4.as_deref(), Some(r#"{"origin":"SFO"}"#));
+        assert_eq!(body.5.as_deref(), Some(r#"{"flights":["SP1"]}"#));
+        let stored = rows.into_iter().map(|row| row.0).collect::<Vec<_>>();
+        let expected = expected.into_iter().map(hex::encode).collect::<Vec<_>>();
         assert_eq!(stored, expected, "direct DuckLake retained the retry");
         assert_eq!(
             visible, expected,

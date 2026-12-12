@@ -347,6 +347,76 @@ impl DuckLakeWriter {
         crate::storage::ducklake::validate_shared_workspace_schema(conn, scope)
     }
 
+    async fn ensure_write_table(
+        &self,
+        scope: &PhysicalScope,
+        table_name: &str,
+        schema: Arc<Schema>,
+    ) -> Result<()> {
+        let pool = &self.pool;
+        if !pool.is_table_ready(table_name) {
+            let lock = pool.table_lock(table_name);
+            let _guard = lock.lock().await;
+            if !pool.is_table_ready(table_name) {
+                let scope = scope.clone();
+                let table_name_owned = table_name.to_string();
+                pool.with_writer(move |conn| {
+                    Self::ensure_table_with_conn(conn, &scope, &table_name_owned, Some(&schema))
+                })
+                .await?;
+                pool.mark_table_ready(table_name);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn write_browser_span_batches(
+        &self,
+        daily_batches: Vec<(crate::sql::QueryWindow, RecordBatch)>,
+    ) -> Result<()> {
+        let Some((_, first)) = daily_batches.first() else {
+            return Ok(());
+        };
+        let scope = self.physical_scope();
+        self.ensure_write_table(scope, "traces", first.schema())
+            .await?;
+        let staged = tokio::task::spawn_blocking(move || {
+            daily_batches
+                .into_iter()
+                .map(|(window, batch)| {
+                    Self::write_temp_parquet("traces", &[batch])
+                        .map(|path| (window, TempParquetGuard(path)))
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .await??;
+
+        let scope = scope.clone();
+        self.pool
+            .with_writer(move |conn| {
+                super::layout::apply_otlp_writer_session(conn, "traces")?;
+                let table = ducklake_qualified_table_name(&scope, "traces");
+                let select = parquet_select_for_table("traces");
+                super::attach::with_browser_span_write_lock(conn, &scope, || {
+                    let transaction = conn.unchecked_transaction()?;
+                    for (window, file) in &staged {
+                        let path = escape_sql_literal(&file.0.to_string_lossy());
+                        let sql = crate::sql::writer::insert_new_browser_spans_sql(
+                            &table,
+                            &select,
+                            &path,
+                            window,
+                            insert_order_by("traces"),
+                        );
+                        crate::sql::execute_batch_for_parquet_ingest(&transaction, &sql)?;
+                    }
+                    transaction.commit()?;
+                    Ok(())
+                })
+            })
+            .await
+    }
+
     pub(super) async fn write_record_batches_internal_with_ducklake(
         &self,
         scope: &PhysicalScope,
@@ -358,23 +428,10 @@ impl DuckLakeWriter {
             return Ok(());
         }
 
+        self.ensure_write_table(scope, table_name, record_batches[0].schema())
+            .await?;
         let pool = Arc::clone(&self.pool);
         let qualified_table = ducklake_qualified_table_name(scope, table_name);
-
-        if !pool.is_table_ready(table_name) {
-            let lock = pool.table_lock(table_name);
-            let _guard = lock.lock().await;
-            if !pool.is_table_ready(table_name) {
-                let scope = scope.clone();
-                let table_name_owned = table_name.to_string();
-                let schema_ref = record_batches[0].schema();
-                pool.with_writer(move |conn| {
-                    Self::ensure_table_with_conn(conn, &scope, &table_name_owned, Some(&schema_ref))
-                })
-                .await?;
-                pool.mark_table_ready(table_name);
-            }
-        }
 
         let deduplicate_scores =
             table_name == ScoreTable::table_name() || table_name == ScoreConfigTable::table_name();
