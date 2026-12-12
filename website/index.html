@@ -229,7 +229,7 @@
 
         <figure class="bench-figure">
           <img src="/assets/benchmarks/writer-linear-scaling.png" width="2800" height="1120" loading="lazy" alt="Linear horizontal write scaling from 99.6 MB/s at 1 writer to 3.65 GB/s at 32 writers, alongside sub-400ms warm full-session read latency out of 196 GB in GCS" />
-          <figcaption>Sequential 1W to 32W single-workspace sweep: 114.1 MB/s per writer at 4W, 16W, and 32W (exact 2.00x scaling from 16W to 32W) and 159 to 396 ms warm full-session reads.</figcaption>
+          <figcaption>Sequential 1W to 32W single-workspace sweep: 114.1 MB/s per writer at 16W and 32W (exact 2.00x scaling from 16W to 32W) and 159 to 396 ms warm full-session reads.</figcaption>
         </figure>
 
         <div tabindex="0" role="region" aria-labelledby="bench-table-caption" class="table-wrapper">
@@ -318,6 +318,14 @@
         </figure>
 
         <p class="fine">51,255,200 committed spans across 7,192 Zstd Parquet files verified directly in <code>ducklake_data_file</code> with 0 dropped flushes and 0 read errors. <a href="https://github.com/softprobe/thelake/blob/main/docs/benchmarks/report.md">Read the full benchmark report and reproduction scripts</a>.</p>
+
+        <h3 id="writer-sizing">Writer sizing at a matched resource budget</h3>
+        <figure class="bench-figure bench-figure-secondary">
+          <a href="/assets/benchmarks/writer-sizing-resource-comparison.png" aria-label="Open the full-size writer-sizing chart">
+            <img src="/assets/benchmarks/writer-sizing-resource-comparison.png" width="1620" height="648" loading="lazy" alt="At 128 clients, four writers committed 456.87 MiB/s and eight smaller writers committed 740.08 MiB/s at the same 16 vCPU and 32 GiB. Ingest p95 fell from 9.31 to 5.76 seconds." />
+          </a>
+          <figcaption>The December 11 follow-up measured 62% higher committed throughput at the same writer CPU and memory budget. <a href="https://github.com/softprobe/thelake/blob/main/docs/benchmarks/report.md#4-writer-sizing-and-catalog-tuning">See writer memory limits, delivery checks, and catalog results</a>.</figcaption>
+        </figure>
       </div>
     </section>
 
