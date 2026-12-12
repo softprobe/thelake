@@ -415,6 +415,7 @@ impl DuckLakeWriter {
         let scope = scope.clone();
         let write_scope = scope.clone();
         let pool = Arc::clone(&self.pool);
+        let catalog = pool.config().ducklake.clone();
         let write = async move {
             tokio::task::spawn_blocking(move || {
                 pool.with_writer(|conn| {
@@ -446,7 +447,12 @@ impl DuckLakeWriter {
         // The PostgreSQL lock transaction outlives the blocking DuckLake write,
         // including when the caller stops waiting for its result.
         tokio::spawn(async move {
-            super::attach::with_postgres_browser_span_write_lock(&scope, write).await
+            super::attach::with_postgres_browser_span_write_lock(
+                &catalog,
+                scope.pg_namespace(),
+                write,
+            )
+            .await
         })
         .await?
     }

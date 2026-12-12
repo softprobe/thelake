@@ -1,6 +1,6 @@
 use super::physical_scope::CatalogAttachTarget;
 use super::{DuckLakeAccess, PhysicalScope};
-use crate::config::Config;
+use crate::config::{CatalogConfig, Config, DuckLakeConfig};
 use crate::storage::duckdb::init::{apply_duckdb_init, CatalogDriver, DuckDbInitParams};
 use anyhow::{Context, Result};
 use duckdb::Connection;
@@ -79,18 +79,19 @@ pub(super) fn lock_sqlite_browser_span_writes(
 }
 
 pub(super) async fn with_postgres_browser_span_write_lock<T>(
-    scope: &PhysicalScope,
+    config: &DuckLakeConfig,
+    schema: &str,
     write: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    let options: tokio_postgres::Config = scope.catalog_dsn().parse()?;
+    let CatalogConfig::Postgres { url, .. } = config.catalog_config()? else {
+        anyhow::bail!("browser span advisory lock requires a PostgreSQL catalog");
+    };
+    let options: tokio_postgres::Config = url.parse()?;
     let (mut client, connection) = options.connect(tokio_postgres::NoTls).await?;
     tokio::spawn(connection);
     let lock = client.transaction().await?;
-    lock.query_one(
-        include_str!("sql/browser_span_write_lock.sql"),
-        &[&scope.pg_namespace()],
-    )
-    .await?;
+    lock.query_one(include_str!("sql/browser_span_write_lock.sql"), &[&schema])
+        .await?;
     let result = write.await;
     lock.commit().await?;
     result
