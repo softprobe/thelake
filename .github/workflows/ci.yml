@@ -427,6 +427,7 @@ jobs:
     needs: publish-ci-image
     if: github.repository == 'softprobe/thelake' && github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 125
     permissions:
       contents: read
     steps:
@@ -442,65 +443,65 @@ jobs:
             echo "GH_PAT secret is not configured; skipping cross-repo dispatch to private softprobe/dev."
             exit 0
           fi
-          git_github() {
-            local hdr
-            hdr="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\r\n')"
-            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${hdr}" "$@"
+          branch_sha() {
+            local repo="$1" branch="$2" encoded refs
+            encoded="$(jq -rn --arg branch "${branch}" '$branch | @uri')"
+            refs="$(gh api "repos/${repo}/git/matching-refs/heads/${encoded}")" || return
+            jq -r --arg ref "refs/heads/${branch}" '.[] | select(.ref == $ref) | .object.sha' <<< "${refs}"
           }
+
           explorer_sha=""
           if [ -n "${EXPLORER_BRANCH}" ]; then
-            explorer_sha="$(git_github ls-remote --heads \
-              https://github.com/softprobe/explorer.git \
-              "refs/heads/${EXPLORER_BRANCH}" | awk 'NR == 1 { print $1 }')"
-          fi
-          dev_ref=""
-          if [ -n "${DEV_BRANCH}" ]; then
-            dev_refs="$(git_github ls-remote --heads \
-              https://github.com/softprobe/dev.git \
-              "refs/heads/${DEV_BRANCH}")"
-            if [ -n "${dev_refs}" ]; then
-              dev_ref="${DEV_BRANCH}"
+            if ! explorer_sha="$(branch_sha softprobe/explorer "${EXPLORER_BRANCH}")"; then
+              echo "::warning::Could not read the optional Explorer override. Using the dev workflow's default Explorer."
+            elif [ -z "${explorer_sha}" ]; then
+              echo "No matching Explorer branch ${EXPLORER_BRANCH}. Using the dev workflow's default Explorer."
             fi
           fi
-          dispatch_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          dispatch_args=(--repo softprobe/dev -f override_repo=thelake -f "override_ref=sha-${TARGET_SHA}")
-          if [ -n "${dev_ref}" ]; then
-            echo "Dispatching system-e2e from matching dev branch ${dev_ref}"
-            dispatch_args+=(--ref "${dev_ref}")
-          else
-            echo "No matching dev branch ${DEV_BRANCH}; dispatching from the default branch"
-          fi
-          if [ -n "${explorer_sha}" ]; then
-            dispatch_args+=(-f "extra_overrides=explorer=${explorer_sha}")
-          fi
-          set +e
-          dispatch_err="$(gh workflow run system-e2e.yml "${dispatch_args[@]}" 2>&1)"
-          rc=$?
-          set -e
-          if [ "${rc}" -ne 0 ]; then
-            if echo "${dispatch_err}" | grep -q "not in the list of allowed values"; then
-              echo "softprobe/dev system-e2e.yml does not accept override_repo=thelake yet (tracked in softprobe/dev#258); skipping."
-              exit 0
+
+          dev_ref="${DEV_BRANCH}"
+          if [ "${dev_ref}" != "feat/rc" ]; then
+            dev_sha=""
+            if [ -n "${dev_ref}" ]; then
+              dev_sha="$(branch_sha softprobe/dev "${dev_ref}")"
             fi
-            echo "${dispatch_err}" >&2
-            exit "${rc}"
-          fi
-          run_id=""
-          for _ in $(seq 1 24); do
-            sleep 5
-            run_id="$(gh run list \
-              --repo softprobe/dev \
-              --workflow system-e2e.yml \
-              --event workflow_dispatch \
-              --limit 10 \
-              --json databaseId,createdAt,displayTitle \
-              --jq "[.[] | select(.createdAt >= \"${dispatch_ts}\")][0].databaseId // empty")"
-            if [ -n "${run_id}" ]; then
-              break
+            if [ -z "${dev_sha}" ]; then
+              dev_ref="$(gh api repos/softprobe/dev --jq .default_branch)"
             fi
-          done
-          if [ -z "${run_id}" ]; then
-            echo "Failed to locate dispatched system-e2e run on softprobe/dev." >&2
+          fi
+
+          echo "Dispatching system-e2e from dev ref ${dev_ref} for TheLake sha-${TARGET_SHA}"
+          run_id="$(
+            jq -n --arg ref "${dev_ref}" --arg thelake "sha-${TARGET_SHA}" --arg explorer "${explorer_sha}" '
+              {
+                ref: $ref,
+                inputs: ({override_repo: "thelake", override_ref: $thelake}
+                  + if $explorer == "" then {} else {extra_overrides: ("explorer=" + $explorer)} end)
+              }
+            ' | gh api --method POST repos/softprobe/dev/actions/workflows/system-e2e.yml/dispatches \
+              --header 'X-GitHub-Api-Version: 2026-03-10' --input - --jq .workflow_run_id
+          )"
+          if ! [[ "${run_id}" =~ ^[0-9]+$ ]]; then
+            echo "GitHub did not return a System E2E run ID for the requested candidate." >&2
             exit 1
           fi
-          gh run watch "${run_id}" --repo softprobe/dev --exit-status
+          run_url="https://github.com/softprobe/dev/actions/runs/${run_id}"
+          echo "Waiting for ${run_url}"
+          deadline=$((SECONDS + 120 * 60))
+          while (( SECONDS < deadline )); do
+            state="$(gh api "repos/softprobe/dev/actions/runs/${run_id}" \
+              --header 'X-GitHub-Api-Version: 2026-03-10' --jq '.status + "/" + (.conclusion // "")')"
+            case "${state}" in
+              completed/success)
+                echo "System E2E passed. ${run_url}"
+                exit 0
+                ;;
+              completed/*)
+                echo "::error::System E2E concluded ${state#completed/}. ${run_url}"
+                exit 1
+                ;;
+            esac
+            sleep 10
+          done
+          echo "::error::System E2E did not complete within 120 minutes. ${run_url}"
+          exit 1
