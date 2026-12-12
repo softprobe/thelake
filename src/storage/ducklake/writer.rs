@@ -28,7 +28,7 @@ static RESET_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock:
 use super::attach::ducklake_qualified_table_name;
 use super::util::escape_sql_literal;
 
-struct TempParquetGuard(PathBuf);
+pub(super) struct TempParquetGuard(pub(super) PathBuf);
 
 impl Drop for TempParquetGuard {
     fn drop(&mut self) {
@@ -405,8 +405,7 @@ impl DuckLakeWriter {
             daily_batches
                 .into_iter()
                 .map(|(window, batch)| {
-                    Self::write_temp_parquet("traces", &[batch])
-                        .map(|path| (window, TempParquetGuard(path)))
+                    Self::write_temp_parquet("traces", &[batch]).map(|file| (window, file))
                 })
                 .collect::<Result<Vec<_>>>()
         })
@@ -550,8 +549,8 @@ impl DuckLakeWriter {
             return res;
         }
 
-        let temp_path = Self::write_temp_parquet(table_name, &record_batches)?;
-        let escaped_path = escape_sql_literal(temp_path.to_string_lossy().as_ref());
+        let temp_file = Self::write_temp_parquet(table_name, &record_batches)?;
+        let escaped_path = escape_sql_literal(&temp_file.0.to_string_lossy());
         let order_clause = self.insert_order_clause(table_name);
         let select_prefix = parquet_select_for_table(table_name);
         let dedupe_id_column: Option<&'static str> = if !deduplicate_scores {
@@ -568,7 +567,8 @@ impl DuckLakeWriter {
         let select_prefix_owned = select_prefix.clone();
         let order_clause_owned = order_clause.to_string();
 
-        let write_result = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
+            let _temp_file = temp_file;
             pool.with_writer(|conn| {
                 super::layout::apply_otlp_writer_session(conn, &table_name_owned)?;
                 crate::sql::execute_batch_checked(conn, "BEGIN TRANSACTION;")?;
@@ -621,13 +621,13 @@ impl DuckLakeWriter {
             })
         })
         .await
-        .map_err(|e| anyhow!("DuckLake writer blocking task join failed: {e}"))?;
-
-        let _ = std::fs::remove_file(&temp_path);
-        write_result
+        .map_err(|e| anyhow!("DuckLake writer blocking task join failed: {e}"))?
     }
 
-    pub(super) fn write_temp_parquet(table_name: &str, batches: &[RecordBatch]) -> Result<PathBuf> {
+    pub(super) fn write_temp_parquet(
+        table_name: &str,
+        batches: &[RecordBatch],
+    ) -> Result<TempParquetGuard> {
         let base_dir = std::env::temp_dir().join("splake-ducklake");
         std::fs::create_dir_all(&base_dir)?;
         // The staging dir is shared by every engine in the process (and other
@@ -644,7 +644,15 @@ impl DuckLakeWriter {
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
             seq
         ));
-        let file = std::fs::File::create(&temp_path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&temp_path)?;
+        let staged = TempParquetGuard(temp_path);
         let mut writer = ArrowWriter::try_new(
             file,
             batches[0].schema(),
@@ -654,7 +662,7 @@ impl DuckLakeWriter {
             writer.write(batch)?;
         }
         writer.close()?;
-        Ok(temp_path)
+        Ok(staged)
     }
 
     pub(super) fn ensure_schema_for(conn: &Connection, scope: &PhysicalScope) -> Result<()> {
@@ -698,6 +706,62 @@ mod tests {
     use crate::storage::schema::arrow;
     use crate::storage::schema::OtlpLogsTable;
     use std::collections::HashMap;
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_http_payloads_are_private_and_cleaned_up() {
+        use ::arrow::array::{ArrayRef, StringArray};
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use std::os::unix::fs::PermissionsExt;
+
+        let table = format!("staged-payload-{}", uuid::Uuid::new_v4());
+        let batch = RecordBatch::try_from_iter([
+            (
+                "http_request_body",
+                Arc::new(StringArray::from(vec![r#"{"origin":"SFO"}"#])) as ArrayRef,
+            ),
+            (
+                "http_response_body",
+                Arc::new(StringArray::from(vec![r#"{"flights":["SP1"]}"#])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let staged =
+            DuckLakeWriter::write_temp_parquet(&table, std::slice::from_ref(&batch)).unwrap();
+        let path = staged.0.clone();
+        let file = std::fs::File::open(&path).unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        let read_back = ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(read_back, batch);
+        drop(staged);
+        assert!(!path.exists());
+
+        // Null bodies cannot be encoded under the first batch's non-null schema.
+        let invalid = RecordBatch::try_from_iter([
+            (
+                "http_request_body",
+                Arc::new(StringArray::from(vec![None::<&str>])) as ArrayRef,
+            ),
+            (
+                "http_response_body",
+                Arc::new(StringArray::from(vec![None::<&str>])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        assert!(DuckLakeWriter::write_temp_parquet(&table, &[batch, invalid]).is_err());
+        let staging = path.parent().unwrap();
+        assert!(!std::fs::read_dir(staging).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(&table)));
+    }
 
     #[test]
     fn arrow_field_to_duck_add_type_maps_bags_and_dates() {
