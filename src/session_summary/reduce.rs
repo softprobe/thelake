@@ -491,6 +491,9 @@ pub(crate) async fn publish_claimed_summary_rows(
     let acked =
         ack_dirty_in_transaction(&tx, &schema, workspace_id, &still_owned_claims, claim_token)
             .await?;
+    if still_owned_claims.len() < claims.len() {
+        clear_dirty_claims_in_transaction(&tx, &schema, workspace_id, &ids, claim_token).await?;
+    }
     let ack_elapsed = ack_started.elapsed();
     tx.commit()
         .await
