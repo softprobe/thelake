@@ -1,4 +1,4 @@
-SELECT span_id, session_id, session_attr_id, http_request_path
+SELECT span_id, session_id, session_attr_id, http_request_path, http_request_body, http_response_body
 FROM softprobe.traces
 WHERE workspace_id = ?
   AND trace_id = ?
