@@ -46,7 +46,9 @@ impl<'a> PostgresAttachLock<'a> {
             escape_sql_literal(&remote_lock),
         );
         if let Err(error) = conn.execute_batch(&sql) {
-            let _ = conn.execute_batch(&format!("DETACH IF EXISTS {POSTGRES_ATTACH_LOCK_ALIAS};"));
+            let detach = include_str!("sql/detach_attach_lock.sql")
+                .replace("{{alias}}", POSTGRES_ATTACH_LOCK_ALIAS);
+            let _ = conn.execute_batch(&detach);
             return Err(error.into());
         }
         Ok(Self { conn })
