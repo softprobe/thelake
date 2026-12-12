@@ -1,1 +1,0 @@
-DETACH IF EXISTS {{alias}};

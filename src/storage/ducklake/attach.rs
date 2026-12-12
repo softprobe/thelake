@@ -5,6 +5,7 @@ use crate::storage::duckdb::init::{apply_duckdb_init, CatalogDriver, DuckDbInitP
 use anyhow::{Context, Result};
 use duckdb::Connection;
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -34,23 +35,18 @@ struct PostgresAttachLock<'a> {
 }
 
 impl<'a> PostgresAttachLock<'a> {
-    fn acquire(conn: &'a Connection, scope: &PhysicalScope, key: &str) -> Result<Self> {
+    fn acquire(conn: &'a Connection, scope: &PhysicalScope) -> Result<Self> {
         let target = scope.catalog_dsn();
+        let scope_key = scope.attach_serialization_key();
         let remote_lock = format!(
             "SELECT pg_advisory_lock(hashtextextended('{}', 0));",
-            escape_sql_literal(key)
+            escape_sql_literal(&scope_key)
         );
-        let sql = format!(
+        conn.execute_batch(&format!(
             "ATTACH '{}' AS {POSTGRES_ATTACH_LOCK_ALIAS} (TYPE postgres);\nSELECT * FROM postgres_execute('{POSTGRES_ATTACH_LOCK_ALIAS}', '{}');",
             escape_sql_literal(target),
             escape_sql_literal(&remote_lock),
-        );
-        if let Err(error) = conn.execute_batch(&sql) {
-            let detach = include_str!("sql/detach_attach_lock.sql")
-                .replace("{{alias}}", POSTGRES_ATTACH_LOCK_ALIAS);
-            let _ = conn.execute_batch(&detach);
-            return Err(error.into());
-        }
+        ))?;
         Ok(Self { conn })
     }
 }
@@ -65,29 +61,39 @@ impl Drop for PostgresAttachLock<'_> {
     }
 }
 
-pub(super) fn with_browser_span_write_lock<T>(
-    conn: &Connection,
+pub(super) fn lock_sqlite_browser_span_writes(
     scope: &PhysicalScope,
-    write: impl FnOnce() -> Result<T>,
+) -> Result<Option<std::fs::File>> {
+    let CatalogAttachTarget::Sqlite { db_path } = scope.catalog_target() else {
+        return Ok(None);
+    };
+    let mut lock_path = Path::new(db_path).canonicalize()?.into_os_string();
+    lock_path.push(".span-writes.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock_path)?;
+    lock_file.lock()?;
+    Ok(Some(lock_file))
+}
+
+pub(super) async fn with_postgres_browser_span_write_lock<T>(
+    scope: &PhysicalScope,
+    write: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    match scope.catalog_target() {
-        CatalogAttachTarget::Postgres { schema, .. } => {
-            let key = format!("thelake:browser_spans:{schema}");
-            let _lock = PostgresAttachLock::acquire(conn, scope, &key)?;
-            write()
-        }
-        CatalogAttachTarget::Sqlite { db_path } => {
-            let mut lock_path = Path::new(db_path).canonicalize()?.into_os_string();
-            lock_path.push(".span-writes.lock");
-            let lock_file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(lock_path)?;
-            lock_file.lock()?;
-            write()
-        }
-    }
+    let options: tokio_postgres::Config = scope.catalog_dsn().parse()?;
+    let (mut client, connection) = options.connect(tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    let lock = client.transaction().await?;
+    lock.query_one(
+        include_str!("sql/browser_span_write_lock.sql"),
+        &[&scope.pg_namespace()],
+    )
+    .await?;
+    let result = write.await;
+    lock.commit().await?;
+    result
 }
 
 pub(super) fn catalog_is_attached(conn: &Connection, alias: &str) -> bool {
@@ -213,11 +219,7 @@ impl<'a> DuckLakeSessionFactory<'a> {
         let _postgres_lock = if scope.is_sqlite_catalog() {
             None
         } else {
-            Some(PostgresAttachLock::acquire(
-                conn,
-                scope,
-                &scope.attach_serialization_key(),
-            )?)
+            Some(PostgresAttachLock::acquire(conn, scope)?)
         };
         // DuckLake's default ATTACH mode initializes a catalog when it is
         // missing. That initialization is not idempotent across independent

@@ -401,21 +401,27 @@ impl DuckLakeWriter {
         self.ensure_write_table(scope, "traces", first.schema())
             .await?;
 
-        let scope = scope.clone();
-        let pool = Arc::clone(&self.pool);
-        tokio::task::spawn_blocking(move || {
-            let staged = daily_batches
+        let staged = tokio::task::spawn_blocking(move || {
+            daily_batches
                 .into_iter()
                 .map(|(window, batch)| {
                     Self::write_temp_parquet("traces", &[batch])
                         .map(|path| (window, TempParquetGuard(path)))
                 })
-                .collect::<Result<Vec<_>>>()?;
-            pool.with_writer(|conn| {
-                super::layout::apply_otlp_writer_session(conn, "traces")?;
-                let table = ducklake_qualified_table_name(&scope, "traces");
-                let select = parquet_select_for_table("traces");
-                super::attach::with_browser_span_write_lock(conn, &scope, || {
+                .collect::<Result<Vec<_>>>()
+        })
+        .await??;
+
+        let scope = scope.clone();
+        let write_scope = scope.clone();
+        let pool = Arc::clone(&self.pool);
+        let write = async move {
+            tokio::task::spawn_blocking(move || {
+                pool.with_writer(|conn| {
+                    let _file_lock = super::attach::lock_sqlite_browser_span_writes(&write_scope)?;
+                    super::layout::apply_otlp_writer_session(conn, "traces")?;
+                    let table = ducklake_qualified_table_name(&write_scope, "traces");
+                    let select = parquet_select_for_table("traces");
                     let transaction = conn.unchecked_transaction()?;
                     for (window, file) in &staged {
                         let path = escape_sql_literal(&file.0.to_string_lossy());
@@ -432,6 +438,15 @@ impl DuckLakeWriter {
                     Ok(())
                 })
             })
+            .await?
+        };
+        if scope.is_sqlite_catalog() {
+            return write.await;
+        }
+        // The PostgreSQL lock transaction outlives the blocking DuckLake write,
+        // including when the caller stops waiting for its result.
+        tokio::spawn(async move {
+            super::attach::with_postgres_browser_span_write_lock(&scope, write).await
         })
         .await?
     }
