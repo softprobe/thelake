@@ -727,6 +727,64 @@ async fn postgres_dirty_generation_fences_stale_publication() {
 
 #[tokio::test]
 #[ignore = "requires ducklake-postgres; make test-lease-pg / make test-e2e"]
+async fn postgres_partial_summary_publication_releases_changed_claims() {
+    let schema = "thelake_ss_partial_publish";
+    let pool = try_pg_pool(schema)
+        .await
+        .expect("ducklake-postgres required (make setup)");
+    let dirty = SessionSummaryDirty::new(pool.clone(), schema, "t1");
+    dirty
+        .upsert_dirty(&fold_dirty_hints(&[
+            span_at("search", 1),
+            span_at("book", 1),
+        ]))
+        .await
+        .expect("seed two dirty sessions");
+    let ttl = Duration::from_secs(300);
+    let (claims, _) = claim_dirty(&pool, schema, 2, ttl)
+        .await
+        .expect("claim batch");
+    assert_eq!(claims.len(), 2);
+    dirty
+        .upsert_dirty(&fold_dirty_hints(&[span_at("search", 2)]))
+        .await
+        .expect("commit another span for one claimed session");
+    let rows: Vec<_> = claims
+        .iter()
+        .map(|claim| SummaryRow {
+            session_id: claim.session_id.clone(),
+            start_time_ns: claim.min_ts_ns,
+            end_time_ns: Some(claim.max_ts_ns),
+            observation_count: 1,
+            error_count: 0,
+            input_tokens: None,
+            output_tokens: None,
+            total_tokens: None,
+            total_cost: None,
+            agent_name: None,
+            user_id: None,
+            model_name: None,
+        })
+        .collect();
+    let (published, _, _) =
+        publish_claimed_summary_rows(&pool, schema, None, &claims, &claims[0].claim_token, &rows)
+            .await
+            .expect("publish current summary");
+    assert_eq!(published, 1);
+    let (next, _) = claim_dirty(&pool, schema, 2, ttl)
+        .await
+        .expect("claim again");
+    assert_eq!(
+        next.len(),
+        1,
+        "the changed claim should be available immediately"
+    );
+    assert_eq!(next[0].session_id, "search");
+    assert_ne!(next[0].claim_token, claims[0].claim_token);
+}
+
+#[tokio::test]
+#[ignore = "requires ducklake-postgres; make test-lease-pg / make test-e2e"]
 async fn postgres_legacy_dirty_update_without_generation_advances_fence() {
     let schema = "thelake_ss_legacy_generation";
     let pool = try_pg_pool(schema)

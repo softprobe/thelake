@@ -54,6 +54,8 @@ not scan the full lake.
   does not scan `traces` or fall back to a lake aggregation.
 - Session detail reads full span data and aggregates from DuckLake `traces`.
 - Session recording uses its separate recording endpoint.
+- When new spans change the generation of a claimed session, the reducer releases
+  the claim after the batch so the next pass can incorporate the new spans.
 - Explorer reads summaries and never writes the summary tables.
 
 ## Configuration
