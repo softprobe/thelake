@@ -30,7 +30,7 @@ fn generation_request(session_id: &str) -> ExportTraceServiceRequest {
         resource_spans: vec![ResourceSpans {
             resource: Some(Resource {
                 attributes: vec![string_kv("service.name", "llm-gateway")],
-                dropped_attributes_count: 0,
+                ..Default::default()
             }),
             scope_spans: vec![ScopeSpans {
                 scope: Some(InstrumentationScope {
@@ -77,7 +77,7 @@ fn log_request(session_id: &str) -> ExportLogsServiceRequest {
                     string_kv("service.name", "checkout"),
                     string_kv("deployment.environment", "staging"),
                 ],
-                dropped_attributes_count: 0,
+                ..Default::default()
             }),
             scope_logs: vec![ScopeLogs {
                 scope: None,

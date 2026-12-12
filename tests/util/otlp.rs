@@ -84,7 +84,7 @@ pub fn create_test_otlp_request() -> ExportTraceServiceRequest {
                 )),
             }),
         }],
-        dropped_attributes_count: 0,
+        ..Default::default()
     };
 
     let resource_spans = ResourceSpans {
