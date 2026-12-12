@@ -13,6 +13,7 @@ use opentelemetry_proto::tonic::collector::trace::v1::{
     ExportTraceServiceRequest, ExportTraceServiceResponse,
 };
 use prost::Message;
+use tonic::codec::CompressionEncoding;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
 
@@ -153,6 +154,10 @@ fn verify_grpc_assertion_auth(raw: &str) -> Result<crate::authn::WorkspaceAuth, 
     })
 }
 
+fn grpc_trace_service<T: TraceService>(service: T) -> TraceServiceServer<T> {
+    TraceServiceServer::new(service).accept_compressed(CompressionEncoding::Gzip)
+}
+
 pub async fn run_trace_grpc_server(
     addr: std::net::SocketAddr,
     state: AppState,
@@ -173,7 +178,7 @@ where
     }
     let svc = GrpcTraceService { state };
     Server::builder()
-        .add_service(TraceServiceServer::new(svc))
+        .add_service(grpc_trace_service(svc))
         .serve_with_shutdown(addr, shutdown)
         .await?;
     Ok(())
@@ -298,9 +303,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grpc_export_forwards_baggage_metadata_and_rejects_invalid_recording() {
+    async fn grpc_server_accepts_gzip_and_forwards_baggage_metadata_and_rejects_invalid_recording()
+    {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
         use hmac::{Hmac, Mac};
+        use opentelemetry_proto::tonic::collector::trace::v1::trace_service_client::TraceServiceClient;
         use opentelemetry_proto::tonic::common::v1::{any_value, AnyValue, KeyValue};
         use opentelemetry_proto::tonic::resource::v1::Resource;
         use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span as OtlpSpan};
@@ -347,9 +354,21 @@ mod tests {
             })
             .await
             .expect("provision scope");
-        let svc = GrpcTraceService {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tonic::transport::server::TcpIncoming::from(listener);
+        let service = grpc_trace_service(GrpcTraceService {
             state: state.clone(),
-        };
+        });
+        let server = tokio::spawn(
+            Server::builder()
+                .add_service(service)
+                .serve_with_incoming(incoming),
+        );
+        let mut client = TraceServiceClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap()
+            .send_compressed(CompressionEncoding::Gzip);
 
         let trace_id = vec![0x91u8; 16];
         let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap() as u64;
@@ -387,9 +406,24 @@ mod tests {
             "other=1,sp.session.id=sess-grpc-hdr".parse().unwrap(),
         );
 
-        TraceService::export(&svc, req)
+        let mut oversized = req.get_ref().clone();
+        oversized.resource_spans[0].scope_spans[0].spans[0]
+            .attributes
+            .push(KeyValue {
+                key: "http.response.body".into(),
+                value: Some(AnyValue {
+                    value: Some(any_value::Value::StringValue("a".repeat(4 * 1024 * 1024))),
+                }),
+            });
+        let mut oversized_req = Request::new(oversized);
+        *oversized_req.metadata_mut() = req.metadata().clone();
+        let err = client
+            .export(oversized_req)
             .await
-            .expect("gRPC export with baggage");
+            .expect_err("oversized decoded export should fail");
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+
+        client.export(req).await.expect("gRPC export with baggage");
 
         let ws = state.workspace_for_id(ws_id).await.expect("workspace");
         ws.ingest().force_flush_spans().await.expect("flush");
@@ -459,11 +493,13 @@ mod tests {
         bad_rec_req
             .metadata_mut()
             .insert("baggage", "sp.session.id=sess-ignored".parse().unwrap());
-        let err = TraceService::export(&svc, bad_rec_req)
+        let err = client
+            .export(bad_rec_req)
             .await
             .expect_err("recording without span session.id must fail");
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
 
+        server.abort();
         match prev_secret {
             Some(v) => std::env::set_var("ASSERTION_HMAC_SECRET", v),
             None => std::env::remove_var("ASSERTION_HMAC_SECRET"),
