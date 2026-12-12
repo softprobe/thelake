@@ -272,6 +272,121 @@ async fn stored_rows_for_trace(
 }
 
 #[tokio::test]
+async fn resent_browser_otlp_packet_commits_one_span_per_workspace() {
+    let secret = TEST_ASSERTION_SECRET;
+    let (router, state, temp) = setup_router(secret, 0, WorkspaceScopeMode::Shared).await;
+    let workspace_a = Uuid::new_v4().to_string();
+    let workspace_b = Uuid::new_v4().to_string();
+    provision_workspace(&state, &temp, &workspace_a).await;
+    provision_workspace(&state, &temp, &workspace_b).await;
+    let token_a = agent_token(secret, &workspace_a, "agent-ota", "Travel OTA");
+    let token_b = agent_token(secret, &workspace_b, "agent-ota", "Travel OTA");
+
+    let now = Utc::now();
+    let now_ns = now.timestamp_nanos_opt().unwrap() as u64;
+    let trace_id = [0x55; 16];
+    let trace_hex = hex::encode(trace_id);
+    let root_id = [0x5a; 8];
+    let child_id = [0x5b; 8];
+    let browser = Span {
+        trace_id: trace_id.to_vec(),
+        span_id: root_id.to_vec(),
+        name: "POST /api/flights/search".into(),
+        kind: span::SpanKind::Client as i32,
+        start_time_unix_nano: now_ns,
+        end_time_unix_nano: now_ns + 10_000_000,
+        attributes: vec![
+            string_kv("session.id", "demo-ota-resend"),
+            string_kv("url.path", "/api/flights/search"),
+        ],
+        ..Default::default()
+    };
+    let packet = make_request("travel-ota-web", vec![browser.clone()]);
+
+    assert_eq!(
+        post_otlp(&router, &token_a, packet.clone()).await,
+        StatusCode::OK
+    );
+    flush_workspace(&state, &workspace_a).await;
+    assert_eq!(
+        stored_rows_for_trace(&state, &workspace_a, &trace_hex)
+            .await
+            .len(),
+        1,
+        "the first attempt must reach committed storage before the retry"
+    );
+    let replay = post_otlp(&router, &token_a, packet.clone());
+    let independent_workspace = post_otlp(&router, &token_b, packet);
+    let (replay_status, independent_status) = tokio::join!(replay, independent_workspace);
+    assert_eq!(replay_status, StatusCode::OK);
+    assert_eq!(independent_status, StatusCode::OK);
+
+    let child = Span {
+        span_id: child_id.to_vec(),
+        parent_span_id: root_id.to_vec(),
+        kind: span::SpanKind::Server as i32,
+        ..browser
+    };
+    assert_eq!(
+        post_otlp(&router, &token_a, make_request("travel-ota", vec![child])).await,
+        StatusCode::OK
+    );
+    flush_workspace(&state, &workspace_a).await;
+    flush_workspace(&state, &workspace_b).await;
+
+    for (workspace, expected) in [
+        (
+            &workspace_a,
+            vec![hex::encode(root_id), hex::encode(child_id)],
+        ),
+        (&workspace_b, vec![hex::encode(root_id)]),
+    ] {
+        let from = (now - ChronoDuration::minutes(1)).to_rfc3339();
+        let to = (now + ChronoDuration::minutes(1)).to_rfc3339();
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/spans/search")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(ASSERTION_HEADER, user_token(secret, workspace))
+                    .body(Body::from(
+                        json!({
+                            "session_id": "demo-ota-resend",
+                            "from": from,
+                            "to": to,
+                            "limit": 10
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .expect("session span search");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        let mut visible = body["items"]
+            .as_array()
+            .expect("spans array")
+            .iter()
+            .map(|span| span["span_id"].as_str().expect("span ID").to_owned())
+            .collect::<Vec<_>>();
+        visible.sort();
+        let stored = stored_rows_for_trace(&state, workspace, &trace_hex)
+            .await
+            .into_iter()
+            .map(|row| row.0)
+            .collect::<Vec<_>>();
+        assert_eq!(stored, expected, "direct DuckLake retained the retry");
+        assert_eq!(
+            visible, expected,
+            "API must return the committed identities"
+        );
+    }
+}
+
+#[tokio::test]
 async fn sibling_spans_and_baggage_correlate_across_batches_before_commit() {
     let secret = TEST_ASSERTION_SECRET;
     let (router, state, temp) = setup_router(secret, 0, WorkspaceScopeMode::Isolated).await;
