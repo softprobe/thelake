@@ -2,7 +2,7 @@
 
 > The first open-source storage engine built for private enterprise AI datasets. Keep 100% of full-payload production sessions in open Zstd Parquet on your own cloud storage without the 50x observability indexing tax.
 
-thelake is an Apache-2.0 Rust runtime built on DuckDB and DuckLake. It ingests OTLP traces and logs with full HTTP, prompt, and tool payloads into session-sorted Zstd Parquet on GCS, S3, or disk, indexed by PostgreSQL. Softprobe Blackbox is built on thelake.
+thelake is an Apache-2.0 Rust runtime. It ingests OTLP traces and logs with full HTTP, prompt, and tool payloads into session-sorted Zstd Apache Parquet on GCS, S3, or disk. DuckLake catalogs the files in PostgreSQL. DuckDB is the embedded SQL engine. Other Parquet readers can open the committed files. Softprobe Blackbox is built on thelake.
 
 Perfect linear horizontal scaling in the GKE and GCS benchmark doubled sustained HTTP ingest from 1.83 GB/s at 16 writers to 3.65 GB/s at 32 writers. The 32-writer run sustained 114.1 MB/s of HTTP ingest per writer and 3.54 GB/s in committed Parquet flushes. Catalog commits took 5–12 ms p50 across the sweep, with 5.7% peak PostgreSQL CPU at 32 writers. The benchmark also measured 396 ms warm p50 reads for full 160-span (2.50 MiB) sessions out of 196 GB and up to 6.12x faster GROUP BY SQL with workspace column promotion. See the [cluster benchmark report](https://github.com/softprobe/thelake/blob/main/docs/benchmarks/report.md) for the full results and test conditions.
 
@@ -16,5 +16,6 @@ Perfect linear horizontal scaling in the GKE and GCS benchmark doubled sustained
 ## Optional
 
 - [Benchmark report](https://github.com/softprobe/thelake/blob/main/docs/benchmarks/report.md): Sequential 1W-32W scaling, read latency, and promoted vs. VARIANT SQL
+- [Writer sizing and catalog tuning](https://github.com/softprobe/thelake/blob/main/docs/benchmarks/report.md#4-writer-sizing-and-catalog-tuning): Committed throughput, resource budgets, and delivery checks
 - [Repository docs](https://github.com/softprobe/thelake/tree/main/docs): Architecture, how-to, and API reference
 - [README](https://github.com/softprobe/thelake/blob/main/README.md): Local setup (`make setup`, `make build`, `make run`)

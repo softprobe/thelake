@@ -90,6 +90,14 @@ attached catalog. Periodic maintenance flushes accumulated inlined rows to
 Parquet before merging adjacent files, keeping PostgreSQL's catalog tables
 from becoming an unbounded long-term data store.
 
+Flushed trace files are Apache Parquet (Zstd), sorted by
+`session_id, timestamp, trace_id`. DuckDB is the SQL engine inside thelake.
+Parquet readers can open individual data files recorded in the PostgreSQL
+DuckLake catalog. DuckLake resolves which files and rows belong to a snapshot,
+including row deletions and inlined rows. Inlined rows become available to
+Parquet readers when maintenance flushes them. Flexible attributes use Parquet
+Variant encoding and promoted columns are typed Parquet fields.
+
 ## Storage and catalog
 
 The writer in `src/storage/ducklake/` (`writer.rs` plus domain modules

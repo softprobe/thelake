@@ -3,20 +3,20 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>thelake | The Storage Engine for Your Private Enterprise AI Dataset</title>
-  <meta name="description" content="Turn full-payload production traffic into your private enterprise AI dataset. Perfect linear horizontal scaling to 3.65 GB/s ingest, sub-400ms session reads, and 50x lower storage cost than indexed observability." />
+  <title>thelake | Open Parquet Storage for Private Enterprise AI Datasets</title>
+  <meta name="description" content="Store full-payload AI and application sessions in open Parquet. Ingest scaled linearly from 16 to 32 writers, reaching 3.65 GB/s with 396 ms warm p50 session reads in the GKE and GCS benchmark." />
   <meta name="theme-color" content="#F7F7F4" />
   <link rel="canonical" href="https://thelake.softprobe.ai/" />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="thelake" />
-  <meta property="og:title" content="thelake | The Storage Engine for Your Private Enterprise AI Dataset" />
-  <meta property="og:description" content="Keep every production trace and full payload in open Zstd Parquet on your cloud storage. Perfect linear horizontal scaling to 3.65 GB/s ingest, 396 ms session reads, and 6.12x faster promoted SQL." />
+  <meta property="og:title" content="thelake | Open Parquet Storage for Private Enterprise AI Datasets" />
+  <meta property="og:description" content="Keep production traces and full payloads in open Zstd Parquet on your own storage. In the GKE and GCS benchmark, ingest scaled linearly to 3.65 GB/s from 16 to 32 writers, and column promotion sped up GROUP BY by up to 6.12x." />
   <meta property="og:url" content="https://thelake.softprobe.ai/" />
   <meta property="og:image" content="https://thelake.softprobe.ai/assets/og-image.png" />
-  <meta property="og:image:alt" content="thelake storage engine for private enterprise AI datasets on DuckDB and DuckLake" />
+  <meta property="og:image:alt" content="thelake open Parquet and DuckLake storage for private enterprise AI datasets" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="thelake | The Storage Engine for Your Private Enterprise AI Dataset" />
-  <meta name="twitter:description" content="Perfect linear horizontal scaling to 3.65 GB/s full-payload ingest, sub-400ms session reads out of 196 GB, and 50x lower storage cost than indexed observability." />
+  <meta name="twitter:title" content="thelake | Open Parquet Storage for Private Enterprise AI Datasets" />
+  <meta name="twitter:description" content="Open Parquet for full-payload sessions. Ingest scaled linearly from 16 to 32 writers, reaching 3.65 GB/s with 396 ms warm p50 session reads from 196 GB in GCS." />
   <meta name="twitter:image" content="https://thelake.softprobe.ai/assets/og-image.png" />
   <script type="application/ld+json">
   {
@@ -28,7 +28,7 @@
     "license": "https://www.apache.org/licenses/LICENSE-2.0",
     "url": "https://thelake.softprobe.ai/",
     "codeRepository": "https://github.com/softprobe/thelake",
-    "description": "Open-source Rust storage engine for private enterprise AI datasets and full-payload session tracing on DuckDB, DuckLake, and Zstd Parquet.",
+    "description": "Open-source storage for full-payload AI sessions as Zstd Apache Parquet. 3.65 GB/s ingest, column promotion, about 50x lower storage cost than indexed APM.",
     "offers": {
       "@type": "Offer",
       "price": "0",
@@ -89,13 +89,13 @@
   <main id="main">
     <section class="hero" aria-labelledby="brand-hero">
       <div class="rail hero-inner">
-        <p class="eyebrow">Open source · Apache-2.0 · DuckDB + DuckLake</p>
+        <p class="eyebrow">Open source · Apache-2.0 · Parquet + DuckLake</p>
         <div class="hero-brand">
           <img class="hero-mark" src="/assets/logos/thelake.svg" width="96" height="96" alt="" />
           <h1 id="brand-hero">thelake</h1>
         </div>
         <p class="slogan">The first storage engine built for your private enterprise AI dataset.</p>
-        <p class="lede">Production traces with full payloads carry the highest-fidelity knowledge of your business. Keep every user session, API body, and agent turn in open Zstd Parquet on your own cloud storage without the 50x observability indexing tax.</p>
+        <p class="lede">Every user session, API body, and agent turn stays intact as Zstd Parquet on your own cloud storage.</p>
         <div class="cta">
           <a class="btn btn-primary" href="https://github.com/softprobe/thelake">Star on GitHub</a>
           <a class="btn btn-ghost" href="#performance">See 3.65 GB/s benchmark</a>
@@ -349,7 +349,7 @@
           <li>
             <span class="step-num">02</span>
             <h3>Own your Parquet lake</h3>
-            <p>Data lands in session-sorted Zstd Parquet in your own S3 or GCS bucket. DuckDB, Spark, Python, and AI training pipelines read your dataset directly with no vendor lock-in.</p>
+            <p>Keep session-sorted Zstd Parquet in your own S3 or GCS bucket. Open individual files with a Parquet reader or query a table snapshot through DuckLake.</p>
           </li>
           <li>
             <span class="step-num">03</span>
