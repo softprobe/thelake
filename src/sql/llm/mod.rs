@@ -10,6 +10,7 @@ pub use search::{
 use crate::session_summary::list_query::{SessionOrderBy, SessionSearchRequest, SortDirection};
 use crate::sql::literal::sql_string_literal;
 use crate::sql::paging::cursor_predicate;
+use crate::sql::tempo::persisted_status_code_numeric_sql;
 use crate::sql::QueryWindow;
 use crate::storage::schema::attribute_map::{
     attribute_map_as_json, attribute_map_try_cast, attribute_map_varchar, prefer_attr_try_cast,
@@ -20,7 +21,6 @@ const SESSION_DETAIL_SQL: &str = include_str!("session_detail.sql");
 const SESSION_SEARCH_SQL: &str = include_str!("session_search.sql");
 const TRACE_SUMMARY_SQL: &str = include_str!("trace_summary.sql");
 const TRACE_SPANS_SQL: &str = include_str!("trace_spans.sql");
-const SPAN_SEARCH_SQL: &str = include_str!("span_search.sql");
 
 pub const DEFAULT_SEARCH_LIMIT: usize = 50;
 pub const DEFAULT_TRACE_LIMIT: usize = 100;
@@ -357,12 +357,31 @@ pub fn compile_span_search_sql(request: &SpanSearchRequest) -> Result<String, St
     if let Some(trace_id) = &request.trace_id {
         identity.push(format!("trace_id = {}", sql_string_literal(trace_id)));
     }
+    if let Some(name) = &request.name {
+        identity.push(format!("message_type = {}", sql_string_literal(name)));
+    }
+    if let Some(service) = &request.service {
+        identity.push(format!(
+            "{} = {}",
+            expr_service_name(),
+            sql_string_literal(service)
+        ));
+    }
+    if let Some(status) = &request.status {
+        let status = crate::compat::tempo::traceql::canonical_status_code(status)
+            .filter(|code| (0..=2).contains(code))
+            .ok_or("status must be unset, ok, or error")?;
+        identity.push(format!(
+            "{} = {status}",
+            persisted_status_code_numeric_sql("UPPER(TRIM(status_code))")
+        ));
+    }
 
     let cursor_suffix = match &request.cursor {
         Some(cursor) => format!(" AND {}", cursor_predicate(cursor, "timestamp", "span_id")?),
         None => String::new(),
     };
-    let fetch = (limit + 1).to_string();
+    let fetch = limit + 1;
     let identity_prefix = if identity.is_empty() {
         String::new()
     } else {
@@ -372,12 +391,14 @@ pub fn compile_span_search_sql(request: &SpanSearchRequest) -> Result<String, St
 
     Ok(window
         .scan_with_timestamp_filter("", |bound| {
-            SPAN_SEARCH_SQL
-                .replace("{{projection}}", &projection)
-                .replace("{{identity_prefix}}", &identity_prefix)
-                .replace("{{timestamp_filter}}", bound)
-                .replace("{{cursor_suffix}}", &cursor_suffix)
-                .replace("{{fetch}}", &fetch)
+            format!(
+                include_str!("span_search.sql"),
+                projection = projection,
+                identity_prefix = identity_prefix,
+                timestamp_filter = bound,
+                cursor_suffix = cursor_suffix,
+                fetch = fetch,
+            )
         })
         .into_sql())
 }
@@ -860,6 +881,9 @@ mod tests {
             user_id: None,
             session_id: None,
             trace_id: None,
+            name: None,
+            service: None,
+            status: None,
             limit: Some(10),
             cursor: None,
         };
@@ -895,6 +919,59 @@ mod tests {
         conn.execute_batch(include_str!("../schema/scores.sql"))
             .expect("create scores");
         conn
+    }
+
+    #[test]
+    fn span_search_filters_before_cursor_pagination() {
+        let conn = open_duckdb_with_traces_and_scores();
+        conn.execute_batch(
+            r#"INSERT INTO traces
+                 (span_id, trace_id, session_id, message_type, app_id, resource_attributes, status_code, timestamp)
+               VALUES
+                 ('other-status', 'trace-1', 'trip', 'traveler''s flight search', 'travel-ota', NULL,
+                   'OK', TIMESTAMP_NS '2026-07-18 12:00:05'),
+                 ('other-service', 'trace-1', 'trip', 'traveler''s flight search', 'travel-ota-web', NULL,
+                   'ERROR', TIMESTAMP_NS '2026-07-18 12:00:04'),
+                 ('other-name', 'trace-1', 'trip', 'POST /api/orders', 'travel-ota', NULL,
+                   'ERROR', TIMESTAMP_NS '2026-07-18 12:00:03'),
+                 ('matching-2', 'trace-1', 'trip', 'traveler''s flight search', 'backend',
+                   JSON '{"service.name":"travel-ota"}'::VARIANT, 'STATUS_CODE_ERROR', TIMESTAMP_NS '2026-07-18 12:00:01'),
+                 ('matching-1', 'trace-1', 'trip', 'traveler''s flight search', 'travel-ota', NULL,
+                   '2', TIMESTAMP_NS '2026-07-18 12:00:01');"#,
+        )
+        .expect("seed spans");
+        let mut request = SpanSearchRequest {
+            from: Utc.with_ymd_and_hms(2026, 7, 18, 12, 0, 0).unwrap(),
+            to: Utc.with_ymd_and_hms(2026, 7, 18, 12, 1, 0).unwrap(),
+            span_types: vec![],
+            model_name: None,
+            user_id: None,
+            session_id: Some("trip".into()),
+            trace_id: Some("trace-1".into()),
+            name: Some("traveler's flight search".into()),
+            service: Some("travel-ota".into()),
+            status: Some("eRrOr".into()),
+            limit: Some(1),
+            cursor: None,
+        };
+        let span_ids = |request: &SpanSearchRequest| -> Vec<String> {
+            let query = search_spans(request).expect("approve span search");
+            conn.prepare(query.as_str())
+                .unwrap()
+                .query_map([], |row| row.get("span_id"))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(span_ids(&request), ["matching-2", "matching-1"]);
+        request.cursor = Some(crate::sql::paging::encode_cursor(
+            Utc.with_ymd_and_hms(2026, 7, 18, 12, 0, 1).unwrap(),
+            "matching-2",
+        ));
+        request.status = Some("STATUS_CODE_ERROR".into());
+        assert_eq!(span_ids(&request), ["matching-1"]);
+        request.name = Some("flight search".into());
+        assert!(span_ids(&request).is_empty());
     }
 
     #[test]
