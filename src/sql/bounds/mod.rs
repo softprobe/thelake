@@ -1,4 +1,5 @@
 pub mod execute_gate;
+pub(crate) mod lex;
 pub mod window;
 
 pub(crate) use execute_gate::ensure_fact_scan_uses_timestamp_pruning;

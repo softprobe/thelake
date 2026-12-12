@@ -1,72 +1,8 @@
 //! D12: require partition-prunable timestamp predicates on fact scans.
 
-const FORBIDDEN_TIME_COLUMNS: &[&str] = &["record_date", "event_date", "window_ts"];
+use super::lex::blank_sql_literals_and_comments as code_view;
 
-/// Replace string literals and comments with spaces while preserving quoted
-/// identifiers and statement punctuation. Gate matching must inspect SQL code,
-/// not example text or a timestamp-looking value in a string.
-fn code_view(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = bytes.to_vec();
-    let mut i = 0;
-    let mut single = false;
-    let mut line_comment = false;
-    let mut block_comment = false;
-    while i < bytes.len() {
-        if line_comment {
-            if bytes[i] == b'\n' {
-                line_comment = false;
-            } else {
-                out[i] = b' ';
-            }
-            i += 1;
-            continue;
-        }
-        if block_comment {
-            if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                out[i] = b' ';
-                out[i + 1] = b' ';
-                i += 2;
-                block_comment = false;
-            } else {
-                out[i] = b' ';
-                i += 1;
-            }
-            continue;
-        }
-        if single {
-            out[i] = b' ';
-            if bytes[i] == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    out[i + 1] = b' ';
-                    i += 2;
-                    continue;
-                }
-                single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'\'' {
-            out[i] = b' ';
-            single = true;
-            i += 1;
-        } else if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            out[i] = b' ';
-            out[i + 1] = b' ';
-            line_comment = true;
-            i += 2;
-        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            out[i] = b' ';
-            out[i + 1] = b' ';
-            block_comment = true;
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    String::from_utf8(out).expect("SQL is UTF-8")
-}
+const FORBIDDEN_TIME_COLUMNS: &[&str] = &["record_date", "event_date", "window_ts"];
 
 /// Blank quoted identifiers for clause-keyword recognition. They remain in
 /// `code_view` for table-name matching but must not manufacture WHERE/ORDER BY.
