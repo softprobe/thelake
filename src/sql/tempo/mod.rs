@@ -577,7 +577,7 @@ fn span_status_code_sql() -> String {
     )
 }
 
-fn persisted_status_code_numeric_sql(value: &str) -> String {
+pub(crate) fn persisted_status_code_numeric_sql(value: &str) -> String {
     let mappings = PERSISTED_OTLP_STATUS_CODES
         .iter()
         .map(|(name, code)| format!("WHEN {} THEN {code}", sql_string_literal(name)))

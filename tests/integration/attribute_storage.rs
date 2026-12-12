@@ -374,6 +374,9 @@ async fn map_key_queries_cover_llm_telemetry_and_capture_paths() {
         user_id: Some("user-vk-1".into()),
         session_id: Some(session_id.clone()),
         trace_id: None,
+        name: None,
+        service: None,
+        status: None,
         limit: Some(10),
         cursor: None,
     };
