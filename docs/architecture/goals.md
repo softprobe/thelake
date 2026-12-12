@@ -39,9 +39,8 @@ relying on sampled, short-lived operational telemetry.
    - Support telemetry APIs for common evidence searches.
    - Provide workspace-scoped connection material for local DuckDB clients
      (isolated mode).
-   - Keep flushed data as Apache Parquet under `data_path` so any Parquet
-     reader, including engines used with Apache Iceberg, can open the current
-     files listed in the DuckLake catalog.
+   - Keep flushed data as Apache Parquet under `data_path` so Parquet
+     readers can open individual files recorded in the DuckLake catalog.
 
 5. **Operational simplicity**
    - Let the OpenTelemetry collector batch upstream.

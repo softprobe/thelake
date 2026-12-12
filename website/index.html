@@ -4,19 +4,19 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>thelake | Open Parquet Storage for Private Enterprise AI Datasets</title>
-  <meta name="description" content="Turn full-payload production traffic into your private enterprise AI dataset. 3.65 GB/s linear Parquet ingest, sub-400ms session reads, and 50x lower storage cost than indexed observability." />
+  <meta name="description" content="Store full-payload AI and application sessions in open Parquet. Ingest scaled linearly from 16 to 32 writers, reaching 3.65 GB/s with 396 ms warm p50 session reads in the GKE and GCS benchmark." />
   <meta name="theme-color" content="#F7F7F4" />
   <link rel="canonical" href="https://thelake.softprobe.ai/" />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="thelake" />
   <meta property="og:title" content="thelake | Open Parquet Storage for Private Enterprise AI Datasets" />
-  <meta property="og:description" content="Keep every production trace and full payload in open Zstd Parquet on your own cloud storage. 3.65 GB/s linear ingest, 396 ms session reads, 6.12x faster promoted SQL." />
+  <meta property="og:description" content="Keep production traces and full payloads in open Zstd Parquet on your own storage. In the GKE and GCS benchmark, ingest scaled linearly to 3.65 GB/s from 16 to 32 writers, and column promotion sped up GROUP BY by up to 6.12x." />
   <meta property="og:url" content="https://thelake.softprobe.ai/" />
   <meta property="og:image" content="https://thelake.softprobe.ai/assets/og-image.png" />
   <meta property="og:image:alt" content="thelake open Parquet and DuckLake storage for private enterprise AI datasets" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="thelake | Open Parquet Storage for Private Enterprise AI Datasets" />
-  <meta name="twitter:description" content="3.65 GB/s linear full-payload ingest, sub-400ms session reads out of 196 GB, and 50x lower storage cost than indexed observability." />
+  <meta name="twitter:description" content="Open Parquet for full-payload sessions. Ingest scaled linearly from 16 to 32 writers, reaching 3.65 GB/s with 396 ms warm p50 session reads from 196 GB in GCS." />
   <meta name="twitter:image" content="https://thelake.softprobe.ai/assets/og-image.png" />
   <script type="application/ld+json">
   {
@@ -106,9 +106,9 @@
       <div class="rail">
         <dl class="kpi-strip" aria-label="Verified cluster performance highlights">
           <div class="kpi-card">
-            <dt>Sustained full-payload ingest</dt>
+            <dt>Perfect linear horizontal scaling</dt>
             <dd>3.65 GB/s</dd>
-            <p>195,605 spans/s across 32 writers, 100% linear</p>
+            <p>195,605 spans/s across 32 writers</p>
           </div>
           <div class="kpi-card">
             <dt>Full 2.5 MiB session read</dt>
@@ -224,12 +224,12 @@
     <section class="band band-tint" id="performance" aria-labelledby="perf-title">
       <div class="rail">
         <p class="eyebrow">Verified cluster benchmark</p>
-        <h2 id="perf-title">3.65 GB/s linear write scaling. Sub-400ms full-session reads.</h2>
+        <h2 id="perf-title">Perfect linear horizontal scaling</h2>
         <p class="section-lede">Tested sequentially from 1 to 32 writers on GKE Autopilot and GCS using realistic 16 KiB full-payload spans (160 spans and 2.50 MiB per session) into a single workspace backed by one PostgreSQL 17 catalog pod.</p>
 
         <figure class="bench-figure">
           <img src="/assets/benchmarks/writer-linear-scaling.png" width="2800" height="1120" loading="lazy" alt="Linear horizontal write scaling from 99.6 MB/s at 1 writer to 3.65 GB/s at 32 writers, alongside sub-400ms warm full-session read latency out of 196 GB in GCS" />
-          <figcaption>Sequential 1W to 32W single-workspace sweep: 114.1 MB/s per writer at 4W, 16W, and 32W (exact 2.00x scaling from 16W to 32W) and 159 to 396 ms warm full-session reads.</figcaption>
+          <figcaption>Sequential 1W to 32W single-workspace sweep: 114.1 MB/s per writer at 16W and 32W (exact 2.00x scaling from 16W to 32W) and 159 to 396 ms warm full-session reads.</figcaption>
         </figure>
 
         <div tabindex="0" role="region" aria-labelledby="bench-table-caption" class="table-wrapper">
@@ -318,6 +318,14 @@
         </figure>
 
         <p class="fine">51,255,200 committed spans across 7,192 Zstd Parquet files verified directly in <code>ducklake_data_file</code> with 0 dropped flushes and 0 read errors. <a href="https://github.com/softprobe/thelake/blob/main/docs/benchmarks/report.md">Read the full benchmark report and reproduction scripts</a>.</p>
+
+        <h3 id="writer-sizing">Writer sizing at a matched resource budget</h3>
+        <figure class="bench-figure bench-figure-secondary">
+          <a href="/assets/benchmarks/writer-sizing-resource-comparison.png" aria-label="Open the full-size writer-sizing chart">
+            <img src="/assets/benchmarks/writer-sizing-resource-comparison.png" width="1620" height="648" loading="lazy" alt="At 128 clients, four writers committed 456.87 MiB/s and eight smaller writers committed 740.08 MiB/s at the same 16 vCPU and 32 GiB. Ingest p95 fell from 9.31 to 5.76 seconds." />
+          </a>
+          <figcaption>The December 11 follow-up measured 62% higher committed throughput at the same writer CPU and memory budget. <a href="https://github.com/softprobe/thelake/blob/main/docs/benchmarks/report.md#4-writer-sizing-and-catalog-tuning">See writer memory limits, delivery checks, and catalog results</a>.</figcaption>
+        </figure>
       </div>
     </section>
 
@@ -341,7 +349,7 @@
           <li>
             <span class="step-num">02</span>
             <h3>Own your Parquet lake</h3>
-            <p>Session-sorted Zstd Parquet in your own S3 or GCS bucket. Any Parquet engine reads the current files, including engines you already use with Apache Iceberg.</p>
+            <p>Keep session-sorted Zstd Parquet in your own S3 or GCS bucket. Open individual files with a Parquet reader or query a table snapshot through DuckLake.</p>
           </li>
           <li>
             <span class="step-num">03</span>

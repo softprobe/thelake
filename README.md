@@ -16,7 +16,8 @@
 > thelake stores every trace, span, prompt, tool call, and HTTP body as
 > Zstd Parquet on your disk, S3, or GCS.
 
-**3.65 GB/s** across 32 writers. A full 2.5 MiB session reads in **396 ms**.
+**3.65 GB/s** across 32 writers. A full 2.5 MiB session reads in **396 ms**
+at warm p50 in the GKE and GCS benchmark.
 About **2.7x** compression, roughly **50x** lower storage cost than indexed
 APM. Column promotion makes hot keys up to **6.12x** faster to group.
 
@@ -30,6 +31,10 @@ Full index: [`docs/README.md`](docs/README.md).
 
 ## Performance
 
+### Perfect linear horizontal scaling
+
+Doubling writers from `16W` to `32W` doubled sustained full-payload HTTP ingest from **1.83 GB/s** to **3.65 GB/s**.
+
 Sustained single-workspace full-payload ingestion and session reconstruction on GKE Autopilot + GCS (realistic LLM/API JSON, `16 KiB` full payload per span, `160` spans / `2.50 MiB` per session, `2.6x-2.9x` Zstd Parquet compression, `100.0%` committed rows, sequential `1W`-`32W` sweep with identical `30s` sustained measurement):
 
 ![TheLake Cluster Performance](docs/benchmarks/assets/writer-linear-scaling.png)
@@ -41,6 +46,19 @@ Sustained single-workspace full-payload ingestion and session reconstruction on 
 | **8 writers** | **863.7 MB/s** | **829.7 MB/s** | 46,261 | 289.1 | 37.71 GB (`2.95x`) | **283 ms** | 7 ms / 1.7% |
 | **16 writers** | **1.83 GB/s** (`114.1 MB/s/W`) | **1.77 GB/s** | 97,760 | 611.0 | 85.59 GB (`2.77x`) | **312 ms** | 8 ms / 2.8% |
 | **32 writers** | **3.65 GB/s** (`114.1 MB/s/W`) | **3.54 GB/s** (`110.5 MB/s/W`) | **195,605** | **1,222.5** | **196.37 GB** (`2.71x`) | **396 ms** | **12 ms / 5.7%** |
+
+### Writer sizing and delivery
+
+At 128 concurrent clients and the same 16 writer vCPU / 32 GiB budget, eight
+2 vCPU / 4 GiB writers committed **740.08 MiB/s** versus **456.87 MiB/s** for four
+4 vCPU / 8 GiB writers. At larger scale, a 32-writer layout with 2 vCPU / 8 GiB
+per writer and a separate summary worker committed **3,445.20 MiB/s** at
+768 clients, with 12.25 s ingest p95. Its final catalog count matched all
+acknowledged rows, with zero timed ingest errors. It used 68 vCPU for ingest
+and summaries. The fresh 128-vCPU reference recorded 4,620.42 MiB/s at
+1,024 clients.
+
+[Writer-sizing charts, delivery checks, and PostgreSQL results](docs/benchmarks/report.md#4-writer-sizing-and-catalog-tuning)
 
 ### Workspace Column Promotion (`Promoted` vs. `VARIANT` SQL)
 
@@ -58,9 +76,9 @@ Full methodology, `1W`-`32W` tables, S/M/L read scaling, promoted-column microbe
 
 ## Open Parquet
 
-Committed files are Apache Parquet (Zstd), sorted by `session_id, timestamp, trace_id`. DuckLake catalogs them in PostgreSQL. `ducklake_data_file` is the current file list. DuckDB is the SQL engine inside the thelake process.
+Committed trace files are Apache Parquet (Zstd), sorted by `session_id, timestamp, trace_id`. DuckLake records file history in PostgreSQL. DuckDB is the SQL engine inside the thelake process.
 
-Spark, Trino, Polars, DataFusion, pyarrow, DuckDB, and other engines used with Apache Iceberg read those files. Point the engine at the catalog's current file list. Batches at or below `data_inlining_row_limit` (default 500) stay in PostgreSQL until maintenance flushes them to Parquet.
+Parquet readers such as Spark, Trino, Polars, DataFusion, and PyArrow can open individual files. Use DuckLake when querying a table snapshot so that catalog visibility, row deletions, and inlined rows are applied. Inlined rows become available to Parquet readers after maintenance flushes them.
 
 Attributes start as Parquet Variant values. Promotion adds typed Parquet columns for hot keys and keeps the original values.
 
