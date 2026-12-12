@@ -34,18 +34,21 @@ struct PostgresAttachLock<'a> {
 }
 
 impl<'a> PostgresAttachLock<'a> {
-    fn acquire(conn: &'a Connection, scope: &PhysicalScope) -> Result<Self> {
+    fn acquire(conn: &'a Connection, scope: &PhysicalScope, key: &str) -> Result<Self> {
         let target = scope.catalog_dsn();
-        let scope_key = scope.attach_serialization_key();
         let remote_lock = format!(
             "SELECT pg_advisory_lock(hashtextextended('{}', 0));",
-            escape_sql_literal(&scope_key)
+            escape_sql_literal(key)
         );
-        conn.execute_batch(&format!(
+        let sql = format!(
             "ATTACH '{}' AS {POSTGRES_ATTACH_LOCK_ALIAS} (TYPE postgres);\nSELECT * FROM postgres_execute('{POSTGRES_ATTACH_LOCK_ALIAS}', '{}');",
             escape_sql_literal(target),
             escape_sql_literal(&remote_lock),
-        ))?;
+        );
+        if let Err(error) = conn.execute_batch(&sql) {
+            let _ = conn.execute_batch(&format!("DETACH IF EXISTS {POSTGRES_ATTACH_LOCK_ALIAS};"));
+            return Err(error.into());
+        }
         Ok(Self { conn })
     }
 }
@@ -57,6 +60,31 @@ impl Drop for PostgresAttachLock<'_> {
             "SELECT * FROM postgres_execute('{POSTGRES_ATTACH_LOCK_ALIAS}', '{}'); DETACH {POSTGRES_ATTACH_LOCK_ALIAS};",
             escape_sql_literal(remote_unlock),
         ));
+    }
+}
+
+pub(super) fn with_browser_span_write_lock<T>(
+    conn: &Connection,
+    scope: &PhysicalScope,
+    write: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    match scope.catalog_target() {
+        CatalogAttachTarget::Postgres { schema, .. } => {
+            let key = format!("thelake:browser_spans:{schema}");
+            let _lock = PostgresAttachLock::acquire(conn, scope, &key)?;
+            write()
+        }
+        CatalogAttachTarget::Sqlite { db_path } => {
+            let mut lock_path = Path::new(db_path).canonicalize()?.into_os_string();
+            lock_path.push(".span-writes.lock");
+            let lock_file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(lock_path)?;
+            lock_file.lock()?;
+            write()
+        }
     }
 }
 
@@ -183,7 +211,11 @@ impl<'a> DuckLakeSessionFactory<'a> {
         let _postgres_lock = if scope.is_sqlite_catalog() {
             None
         } else {
-            Some(PostgresAttachLock::acquire(conn, scope)?)
+            Some(PostgresAttachLock::acquire(
+                conn,
+                scope,
+                &scope.attach_serialization_key(),
+            )?)
         };
         // DuckLake's default ATTACH mode initializes a catalog when it is
         // missing. That initialization is not idempotent across independent
