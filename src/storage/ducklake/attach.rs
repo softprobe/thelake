@@ -31,22 +31,19 @@ struct PostgresAttachLock<'a> {
 }
 
 impl<'a> PostgresAttachLock<'a> {
-    fn acquire(conn: &'a Connection, scope: &PhysicalScope, key: &str) -> Result<Self> {
+    fn acquire(conn: &'a Connection, scope: &PhysicalScope) -> Result<Self> {
         let target = scope.catalog_dsn();
+        let scope_key = scope.attach_serialization_key();
         let remote_lock = format!(
             "SELECT pg_advisory_xact_lock(hashtextextended('{}', 0))",
-            escape_sql_literal(key)
+            escape_sql_literal(&scope_key)
         );
         let sql = crate::sql::ducklake::attach_lock_acquire_sql(
             POSTGRES_ATTACH_LOCK_ALIAS,
             &escape_sql_literal(target),
             &escape_sql_literal(&remote_lock),
         );
-        if let Err(error) = conn.execute_batch(&sql) {
-            let detach = crate::sql::ducklake::detach_sql(POSTGRES_ATTACH_LOCK_ALIAS, true);
-            let _ = conn.execute_batch(&detach);
-            return Err(error.into());
-        }
+        conn.execute_batch(&sql)?;
         Ok(Self { conn })
     }
 }
@@ -72,8 +69,7 @@ pub(super) fn with_scope_ddl_lock<T>(
 ) -> Result<T> {
     let lock = attach_lock(scope);
     let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _postgres_lock =
-        PostgresAttachLock::acquire(conn, scope, &scope.attach_serialization_key())?;
+    let _postgres_lock = PostgresAttachLock::acquire(conn, scope)?;
     let mut attempt = 0u8;
     loop {
         match f() {
@@ -85,18 +81,6 @@ pub(super) fn with_scope_ddl_lock<T>(
             Err(err) => return Err(err),
         }
     }
-}
-
-pub(super) fn with_browser_span_write_lock<T>(
-    conn: &Connection,
-    scope: &PhysicalScope,
-    write: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    // PostgreSQL scopes advisory locks to the database, so the schema is
-    // enough to identify the same DuckLake catalog across server processes.
-    let key = format!("thelake:browser_spans:{}", scope.pg_namespace());
-    let _lock = PostgresAttachLock::acquire(conn, scope, &key)?;
-    write()
 }
 
 pub(super) fn catalog_is_attached(conn: &Connection, alias: &str) -> bool {
@@ -232,8 +216,7 @@ impl<'a> DuckLakeSessionFactory<'a> {
         let lock = attach_lock(scope);
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // Normal runtime path: always the Postgres DuckLake catalog.
-        let _postgres_lock =
-            PostgresAttachLock::acquire(conn, scope, &scope.attach_serialization_key())?;
+        let _postgres_lock = PostgresAttachLock::acquire(conn, scope)?;
         // DuckLake's default ATTACH mode initializes a catalog when it is
         // missing. That initialization is not idempotent across independent
         // DuckDB connections: a second connection can race or re-enter the

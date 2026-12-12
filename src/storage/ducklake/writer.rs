@@ -392,29 +392,34 @@ impl DuckLakeWriter {
         .await??;
 
         let scope = scope.clone();
-        self.pool
-            .with_writer(move |conn| {
+        let schema = scope.pg_namespace().to_string();
+        let pool = Arc::clone(&self.pool);
+        let registrar = pool.direct_registrar().await?.clone();
+        // Keep the independent PostgreSQL transaction alive until blocking
+        // DuckLake work finishes, even if the caller drops its future.
+        tokio::spawn(async move {
+            let write = pool.with_writer(move |conn| {
                 super::layout::apply_otlp_writer_session(conn, "traces")?;
                 let table = ducklake_qualified_table_name(&scope, "traces");
                 let select = parquet_select_for_table("traces");
-                super::attach::with_browser_span_write_lock(conn, &scope, || {
-                    let transaction = conn.unchecked_transaction()?;
-                    for (window, file) in &staged {
-                        let path = escape_sql_literal(&file.0.to_string_lossy());
-                        let sql = crate::sql::writer::insert_new_browser_spans_sql(
-                            &table,
-                            &select,
-                            &path,
-                            window,
-                            insert_order_by("traces"),
-                        );
-                        crate::sql::execute_batch_for_parquet_ingest(&transaction, &sql)?;
-                    }
-                    transaction.commit()?;
-                    Ok(())
-                })
-            })
-            .await
+                let transaction = conn.unchecked_transaction()?;
+                for (window, file) in &staged {
+                    let path = escape_sql_literal(&file.0.to_string_lossy());
+                    let sql = crate::sql::writer::insert_new_browser_spans_sql(
+                        &table,
+                        &select,
+                        &path,
+                        window,
+                        insert_order_by("traces"),
+                    );
+                    crate::sql::execute_batch_for_parquet_ingest(&transaction, &sql)?;
+                }
+                transaction.commit()?;
+                Ok(())
+            });
+            registrar.with_browser_span_write_lock(&schema, write).await
+        })
+        .await?
     }
 
     pub(super) async fn write_record_batches_internal_with_ducklake(
