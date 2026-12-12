@@ -111,7 +111,7 @@ fn servlet_and_httpclient_request(trace_id: [u8; 16]) -> ExportTraceServiceReque
         resource_spans: vec![ResourceSpans {
             resource: Some(Resource {
                 attributes: vec![string_kv("service.name", "demo-ota")],
-                dropped_attributes_count: 0,
+                ..Default::default()
             }),
             scope_spans: vec![ScopeSpans {
                 scope: Some(InstrumentationScope {

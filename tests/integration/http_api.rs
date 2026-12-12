@@ -1911,7 +1911,7 @@ async fn invalid_vendor_token_strings_do_not_reject_promoted_otlp_ingest_batch()
         resource_spans: vec![ResourceSpans {
             resource: Some(Resource {
                 attributes: vec![string_kv("service.name", "vercel-agent")],
-                dropped_attributes_count: 0,
+                ..Default::default()
             }),
             scope_spans: vec![ScopeSpans {
                 scope: Some(InstrumentationScope {

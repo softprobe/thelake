@@ -128,7 +128,7 @@ routes with `X-Softprobe-Assertion` for that workspace UUID.
 Defaults:
 
 - HTTP: `0.0.0.0:8090`
-- OTLP/gRPC traces: `0.0.0.0:4317`
+- OTLP/gRPC traces: `0.0.0.0:4317` (accepts gzip and uncompressed requests)
 - config file: `config.yaml`
 
 Set `SOFTPROBE_GRPC_DISABLE=1` to disable the gRPC listener.

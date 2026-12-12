@@ -449,7 +449,7 @@ fn build_trace_request(records: &[TempoRecord]) -> ExportTraceServiceRequest {
                         .iter()
                         .map(|(key, value)| string_kv(key, value))
                         .collect(),
-                    dropped_attributes_count: 0,
+                    ..Default::default()
                 }),
                 scope_spans: vec![ScopeSpans {
                     scope: Some(

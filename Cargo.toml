@@ -24,14 +24,15 @@ serde_json = "1.0"
 bytes = "1"
 
 # OpenTelemetry Protocol
-opentelemetry-proto = { version = "0.7", features = ["gen-tonic", "trace", "metrics", "logs"] }
+opentelemetry-proto = { version = "0.31", features = ["gen-tonic", "trace", "metrics", "logs"] }
 opentelemetry = { version = "0.27", default-features = false, features = ["metrics"] }
 opentelemetry_sdk = { version = "0.27", default-features = false, features = ["metrics", "rt-tokio"] }
 opentelemetry-otlp = { version = "0.27", default-features = false, features = ["http-proto", "reqwest-client", "reqwest-rustls", "metrics"] }
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
-prost = "0.13"
-prost-types = "0.13"
-tonic = { version = "0.12", features = ["gzip"] }
+prost = "0.14"
+prost-types = "0.14"
+# 0.14.5 added enforcement of the message size limit during decompression.
+tonic = { version = "0.14.5", features = ["gzip"] }
 
 # Static linking to duckdb is tooooo slow!
 # DuckDB: keep dynamic linking.
@@ -101,9 +102,6 @@ async-trait = "0.1"
 
 # Embedded open-source landing page (`website/`)
 rust-embed = "8"
-
-[build-dependencies]
-tonic-build = "0.12"
 
 [dev-dependencies]
 tokio-test = "0.4"

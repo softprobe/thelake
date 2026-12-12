@@ -13,6 +13,7 @@ use opentelemetry_proto::tonic::collector::trace::v1::{
     ExportTraceServiceRequest, ExportTraceServiceResponse,
 };
 use prost::Message;
+use tonic::codec::CompressionEncoding;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
 
@@ -181,6 +182,10 @@ fn verify_grpc_assertion_auth(raw: &str) -> Result<crate::authn::WorkspaceAuth, 
     })
 }
 
+fn grpc_trace_service<T: TraceService>(service: T) -> TraceServiceServer<T> {
+    TraceServiceServer::new(service).accept_compressed(CompressionEncoding::Gzip)
+}
+
 pub async fn run_trace_grpc_server(
     addr: std::net::SocketAddr,
     state: AppState,
@@ -190,7 +195,7 @@ pub async fn run_trace_grpc_server(
     }
     let svc = GrpcTraceService { state };
     Server::builder()
-        .add_service(TraceServiceServer::new(svc))
+        .add_service(grpc_trace_service(svc))
         .serve(addr)
         .await?;
     Ok(())
@@ -203,14 +208,13 @@ pub async fn run_trace_grpc_server_local(
     state: AppState,
     default_workspace: crate::authn::WorkspaceAuth,
 ) -> anyhow::Result<()> {
-    let incoming = tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
-        .map_err(|e| anyhow::anyhow!("bind local gRPC trace listener: {e}"))?;
+    let incoming = tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));
     let svc = GrpcLocalTraceService {
         state,
         default_workspace,
     };
     Server::builder()
-        .add_service(TraceServiceServer::new(svc))
+        .add_service(grpc_trace_service(svc))
         .serve_with_incoming(incoming)
         .await?;
     Ok(())
@@ -508,7 +512,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_grpc_server_accepts_unauthenticated_trace_into_default_workspace() {
+    async fn local_grpc_server_accepts_gzip_trace_into_default_workspace() {
+        use opentelemetry_proto::tonic::collector::trace::v1::trace_service_client::TraceServiceClient;
         use opentelemetry_proto::tonic::common::v1::{any_value, AnyValue, KeyValue};
         use opentelemetry_proto::tonic::resource::v1::Resource;
         use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span as OtlpSpan};
@@ -545,7 +550,7 @@ mod tests {
         });
 
         let endpoint = format!("http://{addr}");
-        let mut client = opentelemetry_proto::tonic::collector::trace::v1::trace_service_client::TraceServiceClient::connect(endpoint)
+        let client = TraceServiceClient::connect(endpoint)
             .await
             .expect("connect gRPC client");
 
@@ -587,12 +592,20 @@ mod tests {
 
         // Local zero-auth gRPC ingest must accept both unauthenticated requests and requests
         // carrying an arbitrary SDK authorization header (matching local HTTP ingest parity).
+        let mut plain_req = req.clone();
+        plain_req.resource_spans[0].scope_spans[0].spans[0].span_id = vec![0x23u8; 8];
+        client
+            .clone()
+            .export(plain_req)
+            .await
+            .expect("uncompressed local gRPC export");
         let mut req_with_header = tonic::Request::new(req);
         req_with_header.metadata_mut().insert(
             "authorization",
             "Bearer local-dev-token".parse().expect("ascii header"),
         );
         client
+            .send_compressed(CompressionEncoding::Gzip)
             .export(req_with_header)
             .await
             .expect("local zero-auth gRPC export");
@@ -621,11 +634,10 @@ mod tests {
         .await
         .expect("query local gRPC trace")
         .0;
-        assert_eq!(detail.spans.len(), 1);
-        assert_eq!(
-            detail.spans[0].summary.session_id.as_deref(),
-            Some("sess-local-grpc")
-        );
+        assert_eq!(detail.spans.len(), 2);
+        for span in &detail.spans {
+            assert_eq!(span.summary.session_id.as_deref(), Some("sess-local-grpc"));
+        }
 
         server_task.abort();
     }
