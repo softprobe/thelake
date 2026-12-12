@@ -237,18 +237,20 @@ async fn pg_count(state: &AppState, schema: &str, template: &str) -> i64 {
     client.query_one(&sql, &[]).await.expect("pg count").get(0)
 }
 
+type StoredSpan = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 async fn stored_rows_for_trace(
     state: &AppState,
     workspace_id: &str,
     trace_hex: &str,
-) -> Vec<(
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-)> {
+) -> Vec<StoredSpan> {
     let hints = state
         .workspaces
         .scope_storage_hints(workspace_id)
@@ -836,7 +838,7 @@ async fn unassigned_spans_persist_immediately_and_remain_searchable_via_traces_a
 
     let stored = stored_rows_for_trace(&state, &ws_id, &trace_hex).await;
     assert_eq!(stored.len(), 2);
-    for (_, stored_sid, stored_attr_sid, _) in &stored {
+    for (_, stored_sid, stored_attr_sid, ..) in &stored {
         assert_eq!(stored_sid, "");
         assert_eq!(stored_attr_sid, &None);
     }
