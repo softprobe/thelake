@@ -21,6 +21,7 @@ const SESSION_DETAIL_SQL: &str = include_str!("session_detail.sql");
 const SESSION_SEARCH_SQL: &str = include_str!("session_search.sql");
 const TRACE_SUMMARY_SQL: &str = include_str!("trace_summary.sql");
 const TRACE_SPANS_SQL: &str = include_str!("trace_spans.sql");
+const SPAN_SEARCH_SQL: &str = include_str!("span_search.sql");
 
 pub const DEFAULT_SEARCH_LIMIT: usize = 50;
 pub const DEFAULT_TRACE_LIMIT: usize = 100;
@@ -381,7 +382,7 @@ pub fn compile_span_search_sql(request: &SpanSearchRequest) -> Result<String, St
         Some(cursor) => format!(" AND {}", cursor_predicate(cursor, "timestamp", "span_id")?),
         None => String::new(),
     };
-    let fetch = limit + 1;
+    let fetch = (limit + 1).to_string();
     let identity_prefix = if identity.is_empty() {
         String::new()
     } else {
@@ -391,14 +392,13 @@ pub fn compile_span_search_sql(request: &SpanSearchRequest) -> Result<String, St
 
     Ok(window
         .scan_with_timestamp_filter("", |bound| {
-            format!(
-                include_str!("span_search.sql"),
-                projection = projection,
-                identity_prefix = identity_prefix,
-                timestamp_filter = bound,
-                cursor_suffix = cursor_suffix,
-                fetch = fetch,
-            )
+            // Insert request predicates after the fixed template fields.
+            SPAN_SEARCH_SQL
+                .replace("{{projection}}", &projection)
+                .replace("{{timestamp_filter}}", bound)
+                .replace("{{fetch}}", &fetch)
+                .replacen("{{cursor_suffix}}", &cursor_suffix, 1)
+                .replacen("{{identity_prefix}}", &identity_prefix, 1)
         })
         .into_sql())
 }
