@@ -31,9 +31,6 @@ SET temp_directory = '{{temp_directory}}';
 SET max_temp_directory_size = '1GB';
 {{/temp_directory}}
 
--- Read-after-write visibility: never serve a guessed/stale DuckLake snapshot.
-SET unsafe_enable_version_guessing = false;
-
 {{#enable_query_tuning}}
 -- Query-path caches (required when the query section is enabled).
 SET enable_object_cache = true;
