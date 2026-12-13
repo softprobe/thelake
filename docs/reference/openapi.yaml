@@ -1308,6 +1308,15 @@ components:
           type: string
         trace_id:
           type: string
+        name:
+          type: string
+          description: Exact stored span name.
+        service:
+          type: string
+          description: Exact service name from the span result.
+        status:
+          type: string
+          description: Persisted OTLP status. Accepts unset, ok, or error, their OTLP enum names, or 0, 1, or 2.
         limit:
           type: integer
           minimum: 1

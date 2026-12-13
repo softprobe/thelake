@@ -135,7 +135,7 @@ mod tests {
         }
         assert!(sql.contains("SET threads = 1;"));
         assert!(sql.contains("SET memory_limit = '512MB';"));
-        assert!(sql.contains("SET unsafe_enable_version_guessing = false;"));
+        assert!(!sql.contains("unsafe_enable_version_guessing"));
         assert!(!sql.contains("INSTALL cache_httpfs"));
         assert!(!sql.contains("SET enable_object_cache"));
         assert!(!sql.contains("{{threads}}"));
@@ -202,14 +202,6 @@ mod tests {
             .query_row("SELECT current_setting('threads')", [], |row| row.get(0))
             .expect("threads");
         assert_eq!(threads, 1);
-        let guessing: bool = conn
-            .query_row(
-                "SELECT current_setting('unsafe_enable_version_guessing')",
-                [],
-                |row| row.get(0),
-            )
-            .expect("version guessing");
-        assert!(!guessing);
     }
 
     #[test]

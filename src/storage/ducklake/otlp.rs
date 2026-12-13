@@ -1,4 +1,4 @@
-use crate::models::span::RESERVED_PROMOTED_ATTRIBUTE_PREFIX;
+use crate::models::span::{INSTRUMENTATION_SCOPE_ATTRIBUTE, RESERVED_PROMOTED_ATTRIBUTE_PREFIX};
 use crate::models::{Log, Span};
 use crate::promotion::{
     extract_telemetry_promoted_value, PromotionColumn, TelemetryColumnsManifest,
@@ -7,9 +7,62 @@ use crate::promotion::{
 use crate::storage::schema::arrow;
 use crate::storage::schema::tables::{OtlpLogsTable, TraceTable};
 use anyhow::Result;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use super::DuckLakeWriter;
+
+fn is_browser_span(span: &Span) -> bool {
+    #[derive(serde::Deserialize)]
+    struct InstrumentationScope<'a> {
+        name: &'a str,
+    }
+
+    span.attributes
+        .get(INSTRUMENTATION_SCOPE_ATTRIBUTE)
+        .and_then(|scope| serde_json::from_str::<InstrumentationScope<'_>>(scope).ok())
+        .is_some_and(|scope| {
+            scope.name == "softprobe.web.record"
+                || scope
+                    .name
+                    .starts_with("@opentelemetry/browser-instrumentation/")
+        })
+}
+
+fn browser_span_batches(
+    spans: Vec<Span>,
+    schema: &::arrow::datatypes::Schema,
+) -> Result<Vec<(crate::sql::QueryWindow, ::arrow::record_batch::RecordBatch)>> {
+    let mut days = BTreeMap::<_, Vec<Span>>::new();
+    let mut seen = HashSet::new();
+    for span in spans {
+        if seen.insert((
+            span.workspace_id.clone(),
+            span.timestamp,
+            span.trace_id.clone(),
+            span.span_id.clone(),
+        )) {
+            days.entry(span.timestamp.date_naive())
+                .or_default()
+                .push(span);
+        }
+    }
+    days.into_values()
+        .map(|spans| {
+            let from = spans.iter().map(|span| span.timestamp).min().unwrap();
+            let to = spans.iter().map(|span| span.timestamp).max().unwrap();
+            // DuckDB folds identical bounds into equality. Keep an interval so
+            // the fact-scan gate can verify both bounds in the optimized plan.
+            let from = if from == to {
+                from - chrono::Duration::nanoseconds(1)
+            } else {
+                from
+            };
+            let window = crate::sql::QueryWindow { from, to };
+            Span::to_record_batch(&spans, schema).map(|batch| (window, batch))
+        })
+        .collect()
+}
 
 impl DuckLakeWriter {
     pub(super) fn flatten_spans(batches: Vec<Vec<Span>>) -> Vec<Span> {
@@ -112,8 +165,14 @@ impl DuckLakeWriter {
         }
         let columns = Self::telemetry_columns_for_table(manifests, TelemetryTable::Traces);
         Self::apply_span_promotions(&mut spans, &columns)?;
-        let schema = Arc::new(TraceTable::schema_with_promoted_columns(&columns));
-        let record_batches = Span::to_variant_record_batches_by_date(spans, schema.as_ref())?;
+        let schema = TraceTable::schema_with_promoted_columns(&columns);
+        let (browser_spans, other_spans): (Vec<_>, Vec<_>) =
+            spans.into_iter().partition(is_browser_span);
+        // Commit retries separately first. If the regular append fails, a
+        // subsequent attempt can safely re-submit the browser spans.
+        self.write_browser_span_batches(browser_span_batches(browser_spans, &schema)?)
+            .await?;
+        let record_batches = Span::to_variant_record_batches_by_date(other_spans, &schema)?;
         self.write_record_batches_internal_with_ducklake(
             self.physical_scope(),
             "traces",

@@ -82,6 +82,15 @@ Stop writers → export every physical scope → validate rows and Parquet metad
 
 ---
 
+### Browser OTLP retries
+
+The writer accepts repeated browser OTLP spans with the same workspace, trace ID,
+span ID, and event timestamp. The first committed row is retained, including its
+payload. The original timestamp bounds a per-day lookup into the existing DuckLake
+trace table. A PostgreSQL advisory lock per catalog schema spans the lookup and
+commit across writer processes. The ordinary log and backend trace append paths
+continue to use direct Parquet registration.
+
 ## 2. SQL architecture
 
 ### 2.1 Layers

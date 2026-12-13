@@ -78,6 +78,7 @@ impl JsonResource {
                 .map(JsonKeyValue::into_proto)
                 .collect(),
             dropped_attributes_count: self.dropped_attributes_count,
+            ..Default::default()
         }
     }
 }
@@ -342,6 +343,7 @@ impl JsonLogRecord {
             flags: self.flags,
             trace_id: self.trace_id.0,
             span_id: self.span_id.0,
+            ..Default::default()
         }
     }
 }

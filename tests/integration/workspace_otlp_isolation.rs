@@ -251,7 +251,7 @@ fn otlp_export_with_session(session: &str) -> ExportTraceServiceRequest {
                 ),
             }),
         }],
-        dropped_attributes_count: 0,
+        ..Default::default()
     };
     ExportTraceServiceRequest {
         resource_spans: vec![opentelemetry_proto::tonic::trace::v1::ResourceSpans {

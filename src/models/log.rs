@@ -321,7 +321,7 @@ mod tests {
                         ),
                     }),
                 }],
-                dropped_attributes_count: 0,
+                ..Default::default()
             }),
             ..Default::default()
         };

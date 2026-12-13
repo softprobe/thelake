@@ -17,6 +17,7 @@ use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::statistics::Statistics;
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio_postgres::error::SqlState;
@@ -25,6 +26,7 @@ use tokio_postgres::NoTls;
 
 const SUPPORTED_DUCKLAKE_VERSION: &str = "1.1";
 const SNAPSHOT_LOCK_DOMAIN: &str = "ducklake_snapshot";
+const BROWSER_SPANS_LOCK_DOMAIN: &str = "thelake_browser_spans";
 const MAX_SNAPSHOT_RETRIES: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +121,23 @@ impl DirectCatalogRegistrar {
             pool,
             schema_cache: Arc::new(RwLock::new(HashMap::new())),
         })
+    }
+
+    pub(super) async fn with_browser_span_write_lock<T>(
+        &self,
+        schema: &str,
+        write: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let mut client = self.pool.get().await?;
+        let lock = client.transaction().await?;
+        lock.query_one(
+            sql::acquire_snapshot_lock_sql(),
+            &[&schema, &BROWSER_SPANS_LOCK_DOMAIN],
+        )
+        .await?;
+        let result = write.await;
+        lock.commit().await?;
+        result
     }
 
     fn get_cached_meta(&self, schema_name: &str, table_name: &str) -> Option<Arc<CachedTableMeta>> {

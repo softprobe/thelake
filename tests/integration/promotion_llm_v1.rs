@@ -27,7 +27,7 @@ fn generation_request(session_id: &str) -> ExportTraceServiceRequest {
                     string_kv("deployment.environment.name", "staging"),
                     string_kv("service.version", "1.2.3"),
                 ],
-                dropped_attributes_count: 0,
+                ..Default::default()
             }),
             scope_spans: vec![ScopeSpans {
                 scope: Some(InstrumentationScope {
