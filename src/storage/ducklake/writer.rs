@@ -447,8 +447,16 @@ impl DuckLakeWriter {
         let deduplicate_scores =
             table_name == ScoreTable::table_name() || table_name == ScoreConfigTable::table_name();
         let rows: usize = record_batches.iter().map(|b| b.num_rows()).sum();
-        // SQLite uses DuckLake's own insert transaction, including local inlining.
-        if !scope.is_sqlite_catalog() && !deduplicate_scores && is_otlp_table(table_name) {
+        let is_sqlite = scope.is_sqlite_catalog();
+        let inlining_limit = pool
+            .config()
+            .ducklake
+            .data_inlining_row_limit
+            .unwrap_or(500);
+        if !deduplicate_scores
+            && is_otlp_table(table_name)
+            && (!is_sqlite || inlining_limit == 0 || rows as u64 > inlining_limit)
+        {
             let t_total = std::time::Instant::now();
             let table_name_for_encode = table_name.to_string();
             let t_encode = std::time::Instant::now();
@@ -479,20 +487,28 @@ impl DuckLakeWriter {
                 .await?;
             let upload_ms = t_upload.elapsed().as_millis();
             let t_register = std::time::Instant::now();
-            let registrar = pool.direct_registrar().await?;
-            let (register_mode, res) = match registrar
-                .register_files(scope, table_name, &uploaded_files)
-                .await?
-            {
-                super::direct_register::DirectRegisterOutcome::Committed { .. } => {
+            use super::direct_register::DirectRegisterOutcome;
+            let outcome = if is_sqlite {
+                None
+            } else {
+                Some(
+                    pool.direct_registrar()
+                        .await?
+                        .register_files(scope, table_name, &uploaded_files)
+                        .await?,
+                )
+            };
+            let (register_mode, res) =
+                if matches!(outcome, Some(DirectRegisterOutcome::Committed { .. })) {
                     ("direct_pg", Ok(()))
-                }
-                super::direct_register::DirectRegisterOutcome::Fallback(reason) => {
-                    tracing::info!(
-                        table = table_name,
-                        reason,
-                        "direct_catalog_register_fallback_to_duckdb"
-                    );
+                } else {
+                    if let Some(DirectRegisterOutcome::Fallback(reason)) = outcome {
+                        tracing::info!(
+                            table = table_name,
+                            reason,
+                            "direct_catalog_register_fallback_to_duckdb"
+                        );
+                    }
                     let sqls = uploaded_files
                         .iter()
                         .map(|uploaded| {
@@ -506,15 +522,16 @@ impl DuckLakeWriter {
                         .collect::<Vec<_>>();
                     let res = pool
                         .with_writer(move |conn| {
+                            let transaction = conn.unchecked_transaction()?;
                             for sql in &sqls {
-                                crate::sql::execute_batch_for_parquet_ingest(conn, sql)?;
+                                crate::sql::execute_batch_for_parquet_ingest(&transaction, sql)?;
                             }
+                            transaction.commit()?;
                             Ok(())
                         })
                         .await;
                     ("duckdb", res)
-                }
-            };
+                };
             let register_ms = t_register.elapsed().as_millis();
             tracing::info!(
                 table = table_name,
