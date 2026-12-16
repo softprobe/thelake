@@ -862,6 +862,27 @@ async fn http_session_detail_still_reads_lake_after_summary_reduce() {
         "trace detail should find the session's bounded score: {trace_body}"
     );
 
+    // Reviewers may label a session long after its final span was captured.
+    let late_score = json!({
+        "score_id": "late-session-label",
+        "timestamp": (to + chrono::Duration::hours(1)).to_rfc3339(),
+        "session_id": "detail-sess",
+        "name": "review",
+        "data_type": "boolean",
+        "boolean_value": true,
+        "source": "annotation"
+    });
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/scores")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(late_score.to_string()))
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(request).await.unwrap().status(),
+        StatusCode::CREATED
+    );
+
     // D7: lake window comes from session_summary only — no query from/to.
     let detail = Request::builder()
         .method("GET")
@@ -900,11 +921,18 @@ async fn http_session_detail_still_reads_lake_after_summary_reduce() {
         event_span["events"][0]["timestamp"], expected_event_timestamp,
         "event timestamps retain nanosecond precision"
     );
-    assert_eq!(body["scores"].as_array().unwrap().len(), 1);
-    assert_eq!(body["scores"][0]["score_id"], score_id);
-    assert_eq!(body["scores"][0]["numeric_value"], 0.91);
+    let scores = body["scores"].as_array().unwrap();
+    assert_eq!(scores.len(), 2, "late labels should be visible: {body}");
+    assert!(scores
+        .iter()
+        .any(|score| score["score_id"] == "late-session-label"));
+    let original_score = scores
+        .iter()
+        .find(|score| score["score_id"] == score_id)
+        .unwrap();
+    assert_eq!(original_score["numeric_value"], 0.91);
     assert_eq!(
-        body["scores"][0]["metadata"]["suite"], "holistic-session",
+        original_score["metadata"]["suite"], "holistic-session",
         "inlined MAP metadata must survive session detail serialization"
     );
 
