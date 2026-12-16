@@ -1,0 +1,36 @@
+name: Agent memory
+on:
+  pull_request:
+    paths: ['packages/agent-memory/**', '.github/workflows/agent-memory.yml']
+  push:
+    branches: [main]
+    paths: ['packages/agent-memory/**', '.github/workflows/agent-memory.yml']
+permissions:
+  contents: read
+jobs:
+  storage:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install './packages/agent-memory[test,postgres]'
+      - name: Run the same contract against SQLite and PostgreSQL
+        env:
+          MEMORY_TEST_POSTGRES: postgresql+psycopg://postgres:test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
+        run: |
+          psql "${MEMORY_TEST_POSTGRES/+psycopg/}" -v ON_ERROR_STOP=1 -f packages/agent-memory/tests/enable_vector.sql
+          python -m pytest -q packages/agent-memory/tests

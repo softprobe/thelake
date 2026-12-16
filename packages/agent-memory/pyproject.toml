@@ -1,0 +1,17 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "thelake-memory"
+version = "0.1.0"
+requires-python = ">=3.12"
+description = "Transactional, workspace-scoped ontology storage for TheLake"
+license = "Apache-2.0"
+dependencies = ["sqlite-vec==0.1.9", "pgvector>=0.3,<1", "SQLAlchemy>=2.0.44,<2.1", "pyyaml>=6.0.2,<7", "pydantic>=2.11,<3"]
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.2,<4"]
+test = ["pytest>=8"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B"]

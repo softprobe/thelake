@@ -237,6 +237,7 @@ Contracts:
 - Instrumentation: [`docs/how-to/instrumentation.md`](docs/how-to/instrumentation.md)
 - Web recording: [how-to § recording](docs/how-to/instrumentation.md#web-session-recording-rrweb),
   [SDK guide](docs/sdk/web-session-replay.md)
+- [Agent memory and ontology storage](packages/agent-memory/README.md)
 - Promotion: [`docs/how-to/promotion.md`](docs/how-to/promotion.md)
 - Attributes: [`docs/architecture/attribute-storage.md`](docs/architecture/attribute-storage.md)
 
