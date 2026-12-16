@@ -34,17 +34,21 @@ impl AdminEngine {
         spec: &TelemetryColumnsManifest,
         target_tables: &[String],
     ) -> Result<String> {
+        let writer = Arc::clone(&self.writer);
+        let spec = spec.clone();
         self.resolver
             .apply_telemetry_promotion_guarded(
                 self.writer.metadata_schema(),
                 manifest_yaml,
                 target_tables,
-                || async {
-                    self.writer
-                        .apply_telemetry_column_promotion(spec)
-                        .await
-                        .map(|_| ())
-                },
+                Box::new(move || {
+                    Box::pin(async move {
+                        writer
+                            .apply_telemetry_column_promotion(&spec)
+                            .await
+                            .map(|_| ())
+                    })
+                }),
             )
             .await
     }
@@ -54,17 +58,21 @@ impl AdminEngine {
         manifest_yaml: &str,
         spec: &BusinessTableManifest,
     ) -> std::result::Result<String, BusinessApplyError> {
+        let writer = Arc::clone(&self.writer);
+        let owned_spec = spec.clone();
         self.resolver
             .apply_business_promotion_guarded(
                 self.writer.metadata_schema(),
                 manifest_yaml,
                 spec,
-                || async {
-                    self.writer
-                        .apply_business_table_promotion(spec)
-                        .await
-                        .map(|_| ())
-                },
+                Box::new(move || {
+                    Box::pin(async move {
+                        writer
+                            .apply_business_table_promotion(&owned_spec)
+                            .await
+                            .map(|_| ())
+                    })
+                }),
             )
             .await
     }

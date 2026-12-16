@@ -5,6 +5,11 @@ pub(crate) mod workspace_purge;
 use crate::sql::literal::sql_string_literal;
 
 const MAINTENANCE_SQL: &str = include_str!("maintenance.sql");
+const MAINTENANCE_LOCAL_SQL: &str = include_str!("maintenance_local.sql");
+const MAINTENANCE_LOCAL_CLEANUP_ENABLED_SQL: &str =
+    include_str!("maintenance_local_cleanup_enabled.sql");
+const MAINTENANCE_LOCAL_CLEANUP_SKIPPED_SQL: &str =
+    include_str!("maintenance_local_cleanup_skipped.sql");
 const NEWER_THAN_CAPABILITY_SQL: &str = "SELECT count(*) > 0 FROM duckdb_functions() \
      WHERE function_name = 'ducklake_merge_adjacent_files' \
        AND list_contains(parameters, 'newer_than')";
@@ -34,6 +39,14 @@ pub struct MaintenanceSqlParams<'a> {
     pub lease_epoch: i64,
 }
 
+pub struct MaintenanceLocalSqlParams<'a> {
+    pub catalog_alias: &'a str,
+    pub metadata_schema: &'a str,
+    pub compaction_enabled: bool,
+    pub metadata_enabled: bool,
+    pub reader_safety_grace_seconds: u64,
+}
+
 pub fn live_file_sizes_sql(catalog_alias: &str, table: &str) -> String {
     let metadata_schema = format!("__ducklake_metadata_{catalog_alias}");
     format!(
@@ -54,6 +67,38 @@ pub fn render_maintenance_sql(params: &MaintenanceSqlParams<'_>) -> String {
     );
     sql = sql.replace("{{scope_key}}", &escape_sql_content(params.scope_key));
     sql = sql.replace("{{lease_epoch}}", &params.lease_epoch.to_string());
+    sql
+}
+
+pub fn render_local_maintenance_sql(params: &MaintenanceLocalSqlParams<'_>) -> String {
+    let mut sql = MAINTENANCE_LOCAL_SQL.to_string();
+    sql = sql.replace("{{otlp_layout_sql}}", crate::sql::schema::OTLP_LAYOUT_SQL);
+    sql = sql.replace(
+        "{{catalog_alias}}",
+        &escape_sql_content(params.catalog_alias),
+    );
+    sql = sql.replace(
+        "{{metadata_schema}}",
+        &escape_sql_content(params.metadata_schema),
+    );
+    sql = sql.replace(
+        "{{compaction_enabled}}",
+        if params.compaction_enabled {
+            "TRUE"
+        } else {
+            "FALSE"
+        },
+    );
+    let metadata_cleanup_sql = if params.metadata_enabled {
+        MAINTENANCE_LOCAL_CLEANUP_ENABLED_SQL
+    } else {
+        MAINTENANCE_LOCAL_CLEANUP_SKIPPED_SQL
+    };
+    sql = sql.replace("{{metadata_cleanup_sql}}", metadata_cleanup_sql);
+    sql = sql.replace(
+        "{{reader_safety_grace_seconds}}",
+        &params.reader_safety_grace_seconds.to_string(),
+    );
     sql
 }
 
@@ -179,5 +224,34 @@ mod tests {
         assert!(sql.contains("__thelake_registry.\"registry\"\"schema\".maintenance_scope_config"));
         assert!(sql.contains("VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"));
         assert!(sql.contains("ON CONFLICT (scope_key, lease_epoch) DO UPDATE"));
+    }
+
+    #[test]
+    fn local_maintenance_sql_skips_registry_and_runs_core_operations() {
+        let sql = render_local_maintenance_sql(&MaintenanceLocalSqlParams {
+            catalog_alias: "softprobe",
+            metadata_schema: "main",
+            compaction_enabled: true,
+            metadata_enabled: true,
+            reader_safety_grace_seconds: 60,
+        });
+        assert!(!sql.contains("__thelake_registry"));
+        assert!(sql.contains("ducklake_flush_inlined_data("));
+        assert!(sql.contains("ducklake_merge_adjacent_files("));
+        assert!(sql.contains("ducklake_expire_snapshots("));
+        assert!(sql.contains("ducklake_cleanup_old_files("));
+        assert!(sql.contains("SET VARIABLE thelake_compaction_enabled = TRUE;"));
+
+        let skipped = render_local_maintenance_sql(&MaintenanceLocalSqlParams {
+            catalog_alias: "softprobe",
+            metadata_schema: "main",
+            compaction_enabled: true,
+            metadata_enabled: false,
+            reader_safety_grace_seconds: 60,
+        });
+        assert!(!skipped.contains("ducklake_expire_snapshots("));
+        assert!(!skipped.contains("ducklake_cleanup_old_files("));
+        assert!(skipped.contains("'expire_snapshots', 'skipped'"));
+        assert!(skipped.contains("'cleanup_scheduled_files', 'skipped'"));
     }
 }

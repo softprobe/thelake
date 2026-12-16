@@ -20,13 +20,15 @@ pub(crate) fn quote_pg_ident(input: &str) -> String {
     format!("\"{}\"", input.replace('"', "\"\""))
 }
 
-pub(crate) fn parse_postgres_kv_config(
+pub(crate) fn parse_postgres_catalog_config(
     pg: &mut tokio_postgres::Config,
     metadata_path: &str,
 ) -> Result<()> {
-    // Bare Postgres KV string only (`host=... port=...`). DuckLake attach adds
-    // the `postgres:` scheme in one place; do not sniff schemes here.
-    let conn_str = metadata_path.trim();
+    let conn_str = crate::config::postgres_catalog_dsn(metadata_path);
+    if conn_str.starts_with("postgres://") || conn_str.starts_with("postgresql://") {
+        *pg = conn_str.parse().context("invalid PostgreSQL catalog URI")?;
+        return Ok(());
+    }
     for part in conn_str.split_whitespace() {
         let (k, v) = part
             .split_once('=')

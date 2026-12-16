@@ -8,7 +8,7 @@
 //! without mutating catalog state so the caller falls back to DuckDB.
 
 use super::direct_parquet::UploadedParquet;
-use super::util::{parse_postgres_kv_config, quote_pg_ident};
+use super::util::{parse_postgres_catalog_config, quote_pg_ident};
 use super::PhysicalScope;
 use crate::sql::writer::direct_register as sql;
 use anyhow::{Context, Result};
@@ -105,7 +105,7 @@ struct TableColumnStatsRow {
 impl DirectCatalogRegistrar {
     pub(super) fn from_metadata_path(metadata_path: &str, max_pool_size: usize) -> Result<Self> {
         let mut pg = tokio_postgres::Config::new();
-        parse_postgres_kv_config(&mut pg, metadata_path)?;
+        parse_postgres_catalog_config(&mut pg, metadata_path)?;
         let mgr = Manager::from_config(
             pg,
             NoTls,

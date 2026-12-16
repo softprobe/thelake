@@ -57,7 +57,7 @@ DuckDB transaction (warm path):
         |
         v
 DuckLake
-  metadata: PostgreSQL catalog
+  metadata: PostgreSQL in hosted mode, SQLite in local Blackbox
   rows: catalog-inlined or Parquet under data_path
         |
         v
@@ -87,13 +87,13 @@ DuckLake data inlining decides where committed rows live:
 
 Both forms are committed DuckLake data and are queried through the same
 attached catalog. Periodic maintenance flushes accumulated inlined rows to
-Parquet before merging adjacent files, keeping PostgreSQL's catalog tables
-from becoming an unbounded long-term data store.
+Parquet before merging adjacent files, which bounds the amount of telemetry in
+catalog metadata tables.
 
 Flushed trace files are Apache Parquet (Zstd), sorted by
 `session_id, timestamp, trace_id`. DuckDB is the SQL engine inside thelake.
-Parquet readers can open individual data files recorded in the PostgreSQL
-DuckLake catalog. DuckLake resolves which files and rows belong to a snapshot,
+Parquet readers can open individual data files recorded in the DuckLake
+catalog. DuckLake resolves which files and rows belong to a snapshot,
 including row deletions and inlined rows. Inlined rows become available to
 Parquet readers when maintenance flushes them. Flexible attributes use Parquet
 Variant encoding and promoted columns are typed Parquet fields.
@@ -124,6 +124,7 @@ hidden write retry loop.
 
 Each catalog scope owns a pool of already-attached writer connections.
 `ducklake.writer_pool_size` defaults to `4` and is clamped to `1..=16`.
+Local SQLite uses one writer connection and a filesystem warehouse.
 Writes run on Tokio's blocking pool so PostgreSQL and object-store waits do not
 pin async workers.
 
@@ -136,8 +137,10 @@ Authentication resolves a workspace before operational work begins. A
 - a workspace-bound writer and query engine.
 
 With a PostgreSQL catalog, `WorkspaceManager` stores scope mappings in the
-configured registry schema. Operational APIs do not accept arbitrary workspace or
-scope parameters after binding.
+configured registry schema. Local SQLite puts mappings, promotions, and session
+summaries in the adjacent `<catalog stem>.meta.sqlite` WAL database. That file
+and the DuckLake catalog belong with the local Parquet warehouse when backing
+up a workspace. Operational APIs resolve scope from the workspace binding.
 
 ### Self-monitoring (process instruments)
 

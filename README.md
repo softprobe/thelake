@@ -76,7 +76,7 @@ Full methodology, `1W`-`32W` tables, S/M/L read scaling, promoted-column microbe
 
 ## Open Parquet
 
-Committed trace files are Apache Parquet (Zstd), sorted by `session_id, timestamp, trace_id`. DuckLake records file history in PostgreSQL. DuckDB is the SQL engine inside the thelake process.
+Committed trace files are Apache Parquet (Zstd), sorted by `session_id, timestamp, trace_id`. DuckLake records file history in PostgreSQL for hosted deployments and SQLite for local Blackbox. DuckDB is the SQL engine inside the thelake process.
 
 Parquet readers such as Spark, Trino, Polars, DataFusion, and PyArrow can open individual files. Use DuckLake when querying a table snapshot so that catalog visibility, row deletions, and inlined rows are applied. Inlined rows become available to Parquet readers after maintenance flushes them.
 
@@ -84,8 +84,9 @@ Attributes start as Parquet Variant values. Promotion adds typed Parquet columns
 
 ## Architecture
 
-DuckLake is the only durable telemetry backend. The catalog is PostgreSQL in
-every environment:
+DuckLake is the durable telemetry backend. Hosted deployments use PostgreSQL.
+`blackbox up` uses a SQLite catalog and local Parquet from the same TheLake
+runtime on `main`.
 
 ```text
 OTLP HTTP/gRPC
@@ -93,7 +94,7 @@ OTLP HTTP/gRPC
   -> W3C baggage extraction + bounded 2s trace session correlation
   -> Arrow + temporary Parquet
   -> DuckLake transaction
-  -> PostgreSQL DuckLake catalog
+  -> DuckLake catalog (PostgreSQL or local SQLite)
   -> inlined rows or Parquet under data_path
 ```
 
