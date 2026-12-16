@@ -170,7 +170,9 @@ pub async fn create_router_with_roles_and_hooks(
     create_router_with_runtime_roles_and_hooks(config, control_plane, roles, roles, hooks).await
 }
 
-async fn create_router_with_runtime_roles_and_hooks(
+/// Build a role-filtered router with separate storage lanes and span commit hooks.
+/// Runtime roles must include every role used by the exposed routes.
+pub async fn create_router_with_runtime_roles_and_hooks(
     config: Arc<Config>,
     control_plane: Option<ControlPlaneRuntime>,
     roles: &crate::roles::ThelakeRoleSet,
