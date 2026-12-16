@@ -28,36 +28,62 @@ impl TraceService for GrpcTraceService {
         &self,
         request: Request<ExportTraceServiceRequest>,
     ) -> Result<Response<ExportTraceServiceResponse>, Status> {
-        let metadata = request.metadata().clone();
-        let inner = request.into_inner();
-        let body_size = inner.encoded_len();
-        let baggage_headers: Vec<String> = metadata
-            .get_all("baggage")
-            .iter()
-            .filter_map(|v| v.to_str().ok().map(str::to_owned))
-            .collect();
-
-        let auth = extract_grpc_workspace_auth(&self.state, &metadata).await?;
-        process_traces_with_baggage(
-            self.state.clone(),
-            inner,
-            body_size,
-            Some(auth),
-            &baggage_headers,
-        )
-        .await
-        .map_err(|e| {
-            if let Some(val_err) = e.downcast_ref::<crate::models::span::SpanValidationError>() {
-                return Status::invalid_argument(val_err.to_string());
-            }
-            let msg = e.to_string();
-            if msg.contains("payload exceeds") || msg.contains("max_spans_per_request") {
-                return Status::resource_exhausted(msg);
-            }
-            Status::unavailable(msg)
-        })?;
-        Ok(Response::new(ExportTraceServiceResponse::default()))
+        export_traces(&self.state, None, request).await
     }
+}
+
+struct LocalTraceService {
+    state: AppState,
+    auth: crate::authn::WorkspaceAuth,
+}
+
+#[tonic::async_trait]
+impl TraceService for LocalTraceService {
+    async fn export(
+        &self,
+        request: Request<ExportTraceServiceRequest>,
+    ) -> Result<Response<ExportTraceServiceResponse>, Status> {
+        export_traces(&self.state, Some(&self.auth), request).await
+    }
+}
+
+async fn export_traces(
+    state: &AppState,
+    local_auth: Option<&crate::authn::WorkspaceAuth>,
+    request: Request<ExportTraceServiceRequest>,
+) -> Result<Response<ExportTraceServiceResponse>, Status> {
+    let metadata = request.metadata().clone();
+    let inner = request.into_inner();
+    let body_size = inner.encoded_len();
+    let baggage_headers: Vec<String> = metadata
+        .get_all("baggage")
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(str::to_owned))
+        .collect();
+
+    let auth = match local_auth {
+        Some(auth) => auth.clone(),
+        None => extract_grpc_workspace_auth(state, &metadata).await?,
+    };
+    process_traces_with_baggage(
+        state.clone(),
+        inner,
+        body_size,
+        Some(auth),
+        &baggage_headers,
+    )
+    .await
+    .map_err(|e| {
+        if let Some(val_err) = e.downcast_ref::<crate::models::span::SpanValidationError>() {
+            return Status::invalid_argument(val_err.to_string());
+        }
+        let msg = e.to_string();
+        if msg.contains("payload exceeds") || msg.contains("max_spans_per_request") {
+            return Status::resource_exhausted(msg);
+        }
+        Status::unavailable(msg)
+    })?;
+    Ok(Response::new(ExportTraceServiceResponse::default()))
 }
 
 #[allow(clippy::result_large_err)]
@@ -180,6 +206,20 @@ where
     Server::builder()
         .add_service(grpc_trace_service(svc))
         .serve_with_shutdown(addr, shutdown)
+        .await?;
+    Ok(())
+}
+
+/// Serve OTLP/gRPC for a single local workspace on a prebound listener.
+pub async fn run_trace_grpc_server_local(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+    auth: crate::authn::WorkspaceAuth,
+) -> anyhow::Result<()> {
+    let incoming = tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));
+    Server::builder()
+        .add_service(grpc_trace_service(LocalTraceService { state, auth }))
+        .serve_with_incoming(incoming)
         .await?;
     Ok(())
 }

@@ -9,9 +9,17 @@
 
 use anyhow::{Context, Result};
 use duckdb::Connection;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const DUCKDB_INIT_SQL: &str = include_str!("sql/duckdb_init.sql");
+
+/// DuckLake catalog metadata engine installed on the DuckDB session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CatalogDriver {
+    #[default]
+    Postgres,
+    Sqlite,
+}
 
 /// Parameters for [`apply_duckdb_init`].
 #[derive(Debug, Clone)]
@@ -26,6 +34,8 @@ pub struct DuckDbInitParams<'a> {
     pub cache_directory: Option<&'a Path>,
     /// Optional DuckDB out-of-core spill directory (`SET temp_directory`).
     pub temp_directory: Option<&'a Path>,
+    /// Metadata catalog extension loaded on this session.
+    pub catalog_driver: CatalogDriver,
 }
 
 impl<'a> DuckDbInitParams<'a> {
@@ -37,6 +47,7 @@ impl<'a> DuckDbInitParams<'a> {
             enable_query_tuning: false,
             cache_directory: None,
             temp_directory: None,
+            catalog_driver: CatalogDriver::Postgres,
         }
     }
 
@@ -48,7 +59,21 @@ impl<'a> DuckDbInitParams<'a> {
             enable_query_tuning: true,
             cache_directory,
             temp_directory: None,
+            catalog_driver: CatalogDriver::Postgres,
         }
+    }
+
+    pub fn with_catalog_driver(mut self, driver: CatalogDriver) -> Self {
+        self.catalog_driver = driver;
+        self
+    }
+
+    pub(crate) fn bundled_sqlite_extension_dir(&self) -> Option<PathBuf> {
+        if self.catalog_driver != CatalogDriver::Sqlite {
+            return None;
+        }
+        let dir = self.ducklake_extension_path?.parent()?.join("duckdb-core");
+        dir.is_dir().then_some(dir)
     }
 }
 
@@ -56,6 +81,9 @@ impl<'a> DuckDbInitParams<'a> {
 pub fn render_duckdb_init(params: &DuckDbInitParams<'_>) -> String {
     let cache_dir_sql = params.cache_directory.map(escape_sql_path);
     let temp_dir_sql = params.temp_directory.map(escape_sql_path);
+    let core_extension_dir = params.bundled_sqlite_extension_dir();
+    let bundled_sqlite = core_extension_dir.is_some();
+    let sqlite = params.catalog_driver == CatalogDriver::Sqlite;
     let mut sql = DUCKDB_INIT_SQL.to_string();
     sql = render_section(&sql, "enable_query_tuning", params.enable_query_tuning);
     sql = render_section(&sql, "cache_directory", cache_dir_sql.is_some());
@@ -70,6 +98,14 @@ pub fn render_duckdb_init(params: &DuckDbInitParams<'_>) -> String {
         "repository_ducklake",
         params.ducklake_extension_path.is_none(),
     );
+    sql = render_section(
+        &sql,
+        "postgres_catalog",
+        matches!(params.catalog_driver, CatalogDriver::Postgres),
+    );
+    sql = render_section(&sql, "bundled_sqlite", bundled_sqlite);
+    sql = render_section(&sql, "repository_httpfs", !bundled_sqlite);
+    sql = render_section(&sql, "repository_sqlite", sqlite && !bundled_sqlite);
     sql = sql.replace("{{threads}}", &params.threads.to_string());
     sql = sql.replace("{{memory_limit}}", params.memory_limit);
     if let Some(dir) = &cache_dir_sql {
@@ -77,6 +113,9 @@ pub fn render_duckdb_init(params: &DuckDbInitParams<'_>) -> String {
     }
     if let Some(dir) = &temp_dir_sql {
         sql = sql.replace("{{temp_directory}}", dir);
+    }
+    if let Some(dir) = core_extension_dir.as_deref() {
+        sql = sql.replace("{{core_extension_directory}}", &escape_sql_path(dir));
     }
     if let Some(path) = params.ducklake_extension_path {
         sql = sql.replace("{{ducklake_extension_path}}", &escape_sql_path(path));
@@ -229,5 +268,47 @@ mod tests {
             })
             .expect("temp_directory");
         assert!(temp_dir.contains(&dir.path().to_string_lossy().to_string()));
+    }
+
+    #[test]
+    fn native_sqlite_archive_loads_only_its_bundled_extensions() {
+        let archive = tempfile::tempdir().expect("archive directory");
+        let core = archive.path().join("duckdb-core");
+        std::fs::create_dir(&core).expect("core extension directory");
+        let ducklake = archive.path().join("ducklake.duckdb_extension");
+        let mut params =
+            DuckDbInitParams::session(1, "512MB").with_catalog_driver(CatalogDriver::Sqlite);
+        params.ducklake_extension_path = Some(&ducklake);
+
+        let sql = render_duckdb_init(&params);
+        for extension in ["httpfs", "sqlite_scanner"] {
+            assert!(sql.contains(&format!(
+                "LOAD '{}/{}.duckdb_extension';",
+                escape_sql_path(&core),
+                extension
+            )));
+        }
+        assert!(!sql.contains("INSTALL "));
+        assert!(!sql.contains("unsafe_enable_version_guessing"));
+    }
+
+    #[test]
+    fn sqlite_catalog_driver_omits_postgres_and_loads_sqlite() {
+        let sql = render_duckdb_init(
+            &DuckDbInitParams::session(1, "512MB").with_catalog_driver(CatalogDriver::Sqlite),
+        );
+        assert!(!sql.contains("postgres"));
+        assert!(sql.contains("INSTALL sqlite;"));
+        assert!(sql.contains("LOAD sqlite;"));
+    }
+
+    #[test]
+    fn apply_sqlite_catalog_init_on_live_connection() {
+        let conn = Connection::open_in_memory().expect("duckdb");
+        apply_duckdb_init(
+            &conn,
+            &DuckDbInitParams::session(1, "512MB").with_catalog_driver(CatalogDriver::Sqlite),
+        )
+        .expect("sqlite init");
     }
 }

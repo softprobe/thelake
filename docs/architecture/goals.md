@@ -8,8 +8,8 @@
 full payloads**. Its single most important goal is to capture and store complete
 production AI and application sessions, including every trace, span, prompt,
 tool call, and HTTP body, as durable, customer-controlled Apache Parquet.
-DuckLake is the catalog (PostgreSQL metadata plus those Parquet files). DuckDB
-is the embedded SQL engine inside the runtime.
+DuckLake pairs catalog metadata with those Parquet files. DuckDB is the embedded
+SQL engine inside the runtime.
 
 Keeping complete session payloads directly queryable with SQL lets engineers
 and AI agents reuse production recordings across investigation, evaluation,
@@ -25,7 +25,8 @@ relying on sampled, short-lived operational telemetry.
 
 2. **Simple durable storage**
    - Use one DuckLake write and query path.
-   - Use the PostgreSQL DuckLake catalog in every runtime environment.
+   - Use PostgreSQL for hosted catalogs and SQLite for the local Blackbox catalog.
+   - Ship both catalog adapters through TheLake `main`.
    - Keep non-inlined data in Parquet under a configurable local or
      object-store data path.
 

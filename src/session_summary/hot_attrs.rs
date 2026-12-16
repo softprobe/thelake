@@ -1,8 +1,7 @@
-//! Ensure canonical product-hot traces promotions for postgres session_summary.
+//! Ensure canonical product-hot traces promotions for session_summary.
 
 use crate::promotion::{
-    load_active_telemetry_columns_manifests, parse_promotion_manifest, PromotionManifest,
-    TelemetryColumnsManifest, TelemetryTable,
+    parse_promotion_manifest, PromotionManifest, TelemetryColumnsManifest, TelemetryTable,
 };
 use crate::sql::llm::llm_promo;
 use crate::storage::ducklake::PhysicalScope;
@@ -85,8 +84,8 @@ pub(crate) async fn ensure_product_hot_attrs_for_scope(
     resolver: &DuckLakeScopeResolver,
     scope: &PhysicalScope,
 ) -> Result<()> {
-    let client = resolver.pool().get().await?;
-    let active = load_active_telemetry_columns_manifests(&client, scope.pg_namespace())
+    let active = resolver
+        .load_active_telemetry_columns_manifests_for_scope(scope.pg_namespace())
         .await
         .map_err(|e| anyhow::anyhow!("load active telemetry promotions: {e}"))?;
     if active_covers_required(&active) {
@@ -110,7 +109,8 @@ pub(crate) async fn ensure_product_hot_attrs_for_scope(
         )
         .await
         .context("activate traces-query-hot-attrs for session_summary")?;
-    let active = load_active_telemetry_columns_manifests(&client, scope.pg_namespace())
+    let active = resolver
+        .load_active_telemetry_columns_manifests_for_scope(scope.pg_namespace())
         .await
         .map_err(|e| anyhow::anyhow!("reload active telemetry promotions: {e}"))?;
     require_reduce_hot_coverage(scope.pg_namespace(), &active);

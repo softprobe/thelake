@@ -150,10 +150,43 @@ pub async fn create_router_with_runtime_roles(
     roles: &crate::roles::ThelakeRoleSet,
     runtime_roles: &crate::roles::ThelakeRoleSet,
 ) -> anyhow::Result<(Router, AppState)> {
+    create_router_with_runtime_roles_and_hooks(
+        config,
+        control_plane,
+        roles,
+        runtime_roles,
+        Vec::new(),
+    )
+    .await
+}
+
+/// Build a role-filtered router with extra workspace span commit hooks.
+pub async fn create_router_with_roles_and_hooks(
+    config: Arc<Config>,
+    control_plane: Option<ControlPlaneRuntime>,
+    roles: &crate::roles::ThelakeRoleSet,
+    hooks: Vec<Arc<dyn crate::ingest::SpanCommitHook>>,
+) -> anyhow::Result<(Router, AppState)> {
+    create_router_with_runtime_roles_and_hooks(config, control_plane, roles, roles, hooks).await
+}
+
+async fn create_router_with_runtime_roles_and_hooks(
+    config: Arc<Config>,
+    control_plane: Option<ControlPlaneRuntime>,
+    roles: &crate::roles::ThelakeRoleSet,
+    runtime_roles: &crate::roles::ThelakeRoleSet,
+    hooks: Vec<Arc<dyn crate::ingest::SpanCommitHook>>,
+) -> anyhow::Result<(Router, AppState)> {
     let shared_mode =
         config.ducklake.workspace_scope_mode == crate::workspace_scope::WorkspaceScopeMode::Shared;
     let workspace_manager = Arc::new(
-        WorkspaceManager::connect_with_roles(config, control_plane.clone(), runtime_roles).await?,
+        WorkspaceManager::connect_with_roles_and_hooks(
+            config,
+            control_plane.clone(),
+            runtime_roles,
+            hooks,
+        )
+        .await?,
     );
     let state = AppState {
         workspaces: workspace_manager,
@@ -164,7 +197,7 @@ pub async fn create_router_with_runtime_roles(
         .workspaces
         .provision_scope(crate::workspace::ScopeProvisioningRequest {
             scope_id: crate::workspace_scope::DEFAULT_WORKSPACE_ID.to_string(),
-            metadata_schema: ducklake.metadata_schema.clone(),
+            metadata_schema: ducklake.effective_metadata_schema().to_string(),
             data_path: ducklake.data_path.clone(),
         })
         .await
