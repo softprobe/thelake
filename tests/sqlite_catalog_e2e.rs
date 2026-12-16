@@ -17,7 +17,7 @@ use softprobe_runtime::config::Config;
 use softprobe_runtime::ingest::{CommitWrite, SpanCommitHook};
 use softprobe_runtime::roles::ThelakeRoleSet;
 use softprobe_runtime::workspace_scope::{WorkspaceScopeMode, DEFAULT_WORKSPACE_ID};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use tempfile::TempDir;
 use tokio::task::JoinSet;
@@ -188,7 +188,7 @@ async fn get_json(router: &Router, uri: &str, auth: Option<WorkspaceAuth>) -> (S
     (status, json)
 }
 
-fn local_sqlite_config(catalog_path: &PathBuf, data_path: &PathBuf) -> Config {
+fn local_sqlite_config(catalog_path: &Path, data_path: &Path) -> Config {
     let mut config = Config::local_sqlite(catalog_path, data_path);
     config.shrink_pools_for_tests();
     config.ingest.flush_interval_seconds = 0;
