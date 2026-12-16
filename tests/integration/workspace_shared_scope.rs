@@ -7,7 +7,6 @@ use axum::Router;
 use chrono::Utc;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use softprobe_runtime::async_jobs::LeaseStore;
 use softprobe_runtime::authn::WorkspaceAuth;
 use softprobe_runtime::config::Config;
 use softprobe_runtime::models::{Log, Score, ScoreConfig, ScoreDataType, ScoreSource, Span};
