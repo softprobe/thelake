@@ -341,8 +341,13 @@ shared**) via `scripts/run-e2e-matrix.sh`.
 
 GitHub Actions (`.github/workflows/ci.yml`) does **not** invoke `make ci`. It
 runs `make doctor` → `setup` → `check-fmt` / `lint` / `test`, plus separate
-jobs for DuckLake E2E (isolated and shared) and Explorer UI. Release packaging
-is `make release` / `release.yml`. Performance suites are manual
+jobs for DuckLake E2E (isolated and shared) and Explorer UI. The candidate
+HTTP smoke test runs the published TheLake image for the pull request commit
+against disposable PostgreSQL. It checks authenticated OTLP ingestion,
+workspace isolation, and trace and session reads after restarting the container.
+Run it locally with `python3 scripts/test-candidate-http.py <image>`.
+
+Release packaging is `make release` / `release.yml`. Performance suites are manual
 (`make test-perf` / `.github/workflows/performance.yml`).
 
 `make test` is unit/lightweight. `make duckdb-shell` is the supported manual
