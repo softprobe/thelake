@@ -377,6 +377,7 @@ pub fn compile_span_search_sql(request: &SpanSearchRequest) -> Result<String, St
             persisted_status_code_numeric_sql("UPPER(TRIM(status_code))")
         ));
     }
+    identity.push(exclude_recording_observation_sql());
 
     let cursor_suffix = match &request.cursor {
         Some(cursor) => format!(" AND {}", cursor_predicate(cursor, "timestamp", "span_id")?),
@@ -553,8 +554,9 @@ fn session_score_window(
     QueryWindow::try_new(start, end)
 }
 
-/// Recording spans share `session_id` with LLM work but must not inflate
-/// session list / detail LLM aggregates or crowd out conversation traces.
+/// Rows stored with observation type `recording` share `session_id` with
+/// real work. Span lists, trace summaries, and session aggregates omit them.
+/// Read the screen recording with `GET /v1/sessions/{session_id}/recording`.
 fn exclude_recording_observation_sql() -> String {
     format!("COALESCE({}, '') <> 'recording'", expr_observation_type())
 }
@@ -980,6 +982,28 @@ mod tests {
         request.status = Some("STATUS_CODE_ERROR".into());
         assert_eq!(span_ids(&request), ["matching-1"]);
         request.name = Some("flight search".into());
+        assert!(span_ids(&request).is_empty());
+
+        conn.execute(
+            "INSERT INTO traces
+               (span_id, trace_id, session_id, message_type, app_id, status_code, timestamp, observation_type)
+             VALUES
+               ('recording-batch', 'trace-rec', 'trip', 'softprobe.web.recording', 'travel-ota-web',
+                'OK', TIMESTAMP_NS '2026-07-18 12:00:02', 'recording')",
+            [],
+        )
+        .expect("seed recording");
+        request.name = None;
+        request.service = None;
+        request.status = None;
+        request.trace_id = None;
+        request.cursor = None;
+        request.span_types.clear();
+        request.limit = Some(20);
+        let ids = span_ids(&request);
+        assert!(ids.iter().any(|id| id == "matching-1"), "{ids:?}");
+        assert!(!ids.iter().any(|id| id == "recording-batch"), "{ids:?}");
+        request.span_types = vec!["recording".into()];
         assert!(span_ids(&request).is_empty());
     }
 

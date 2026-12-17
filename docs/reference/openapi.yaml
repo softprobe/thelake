@@ -344,6 +344,8 @@ paths:
         full attributes/events. LLM fields are derived from span attributes
         (`gen_ai.*`, `sp.*`) and do not require promotion to be applied.
         Cursor ordering is `(timestamp DESC, span_id DESC)`.
+        Screen recordings are omitted. Read them with
+        `GET /v1/sessions/{session_id}/recording`.
       operationId: searchSpans
       requestBody:
         required: true
