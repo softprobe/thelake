@@ -341,7 +341,7 @@ shared**) via `scripts/run-e2e-matrix.sh`.
 
 GitHub Actions (`.github/workflows/ci.yml`) does **not** invoke `make ci`. It
 runs `make doctor` → `setup` → `check-fmt` / `lint` / `test`, plus separate
-jobs for DuckLake E2E (isolated and shared) and Explorer UI. The candidate
+jobs for DuckLake E2E (isolated and shared). The candidate
 HTTP smoke test runs the published TheLake image for the pull request commit
 against disposable PostgreSQL. It checks authenticated OTLP ingestion,
 workspace isolation, and trace and session reads after restarting the container.

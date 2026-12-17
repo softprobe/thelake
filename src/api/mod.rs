@@ -273,7 +273,6 @@ pub async fn create_router_with_runtime_roles_and_hooks(
     let mut router = router.with_state(state.clone());
     if roles.has_query() {
         router = router
-            .merge(crate::website::explorer_routes())
             // Landing page last: explicit `/`, CSS/JS, robots/sitemap/llms, `/assets/*`
             // only — must not shadow `/v1/*`, `/health`, `/ready`, OpenAPI, or swagger.
             .merge(crate::website::routes());
