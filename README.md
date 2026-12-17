@@ -148,8 +148,8 @@ GitHub Actions (Make-only; cache under `~/.cache/thelake` via
 `.github/actions/thelake-cache`):
 
 - `.github/workflows/ci.yml` — on push/PR: `make doctor` → `setup` →
-  `check-fmt` / `lint` / `test`, plus separate DuckLake E2E and Explorer UI
-  jobs. Local pre-merge gate remains `make setup && make ci` (warm SLO ≤ 18m).
+  `check-fmt` / `lint` / `test`, plus separate DuckLake E2E and
+  candidate HTTP smoke jobs. Local pre-merge gate remains `make setup && make ci` (warm SLO ≤ 18m).
 - `.github/workflows/staging.yml` — after `CI` succeeds for a push to `main`,
   publishes the `softprobe/thelake` Docker image with a `staging-<commit SHA>` tag and calls the
   `deployment-k8s` GitOps repo to update the image pins, deploy staging, and
@@ -169,9 +169,9 @@ export ASSERTION_HMAC_SECRET=dev-assertion
 make run
 ```
 
-Open the session and trace UI at `http://127.0.0.1:8090/explorer/`. Bind a
-workspace with `POST /v1/workspaces` and the admin key, then call `/v1` data
-routes with `X-Softprobe-Assertion` for that workspace UUID.
+Bind a workspace with `POST /v1/workspaces` and the admin key. Call `/v1` data
+routes with `X-Softprobe-Assertion` for that workspace UUID. Blackbox serves
+Explorer.
 
 Defaults:
 

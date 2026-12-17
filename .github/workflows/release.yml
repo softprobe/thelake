@@ -34,34 +34,6 @@ jobs:
 
       - uses: actions/checkout@v5
 
-      - name: Set up Node.js for the embedded Explorer
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org
-          cache: npm
-          cache-dependency-path: packages/thelake-explorer/package-lock.json
-
-      - name: Publish versioned thelake Explorer package
-        working-directory: packages/thelake-explorer
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [[ "${{ github.event.release.prerelease }}" == "true" ]]; then
-            echo "This is a container prerelease for staging; skipping npm publication."
-            exit 0
-          fi
-          if [[ -z "${NODE_AUTH_TOKEN}" ]]; then
-            echo "NPM_TOKEN is not set; skipping npm publish. The Docker image publish still runs."
-            exit 0
-          fi
-          VERSION="${GITHUB_REF_NAME#v}"
-          npm version "$VERSION" --no-git-tag-version
-          npm ci
-          npm run build
-          npm publish --access public
-
       - name: Restore build cache
         uses: ./.github/actions/thelake-cache
         with:
