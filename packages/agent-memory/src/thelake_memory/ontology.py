@@ -92,11 +92,17 @@ class Ontology(Closed):
         return self
 
 
+def validate_profile(data):
+    if isinstance(data, dict) and data.get("specVersion") == "blackbox.ontology.v2":
+        from .rdf import Profile
+
+        return Profile.model_validate(data).model_dump()
+    return Ontology.model_validate(data).model_dump(by_alias=True)
+
+
 def load_ontology(text):
     try:
-        return Ontology.model_validate(yaml.load(text, Loader=Loader)).model_dump(
-            by_alias=True
-        )
+        return validate_profile(yaml.load(text, Loader=Loader))
     except (yaml.YAMLError, ValidationError, RecursionError) as exc:
         raise Invalid(f"invalid ontology: {exc}") from exc
 

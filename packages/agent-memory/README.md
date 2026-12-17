@@ -19,14 +19,30 @@ relations:
   desk: {from: Employee, to: string}
 """)
 build = store.install(ontology, profile="default", pipeline="desks@1")
-store.append([dict(event_id="move", user_id="alice", session_id="visit",
-    task_id="", event_type="desk.changed", timestamp_ns=100,
-    content="Desk B2", attributes={"desk": "B2"}, ref="",
-    trace_id="", span_id="", signal="log")])
+store.append(
+    [
+        dict(
+            event_id="move",
+            user_id="alice",
+            session_id="visit",
+            task_id="",
+            event_type="desk.changed",
+            timestamp_ns=100,
+            content="Desk B2",
+            attributes={"desk": "B2"},
+            ref="",
+            trace_id="",
+            span_id="",
+            signal="log",
+        )
+    ]
+)
 job = store.next_job(build)
 if job:
-    store.publish(job, [{"op": "set", "predicate": "desk",
-                         "value": job.event["attributes"]["desk"]}])
+    store.publish(
+        job,
+        [{"op": "set", "predicate": "desk", "value": job.event["attributes"]["desk"]}],
+    )
 hit = store.recall("alice", min_commit=1)["items"][0]
 print(store.get(hit["id"], "alice", include=["derivation", "evidence"]))
 store.close()
@@ -53,3 +69,35 @@ Commit order decides conflicts. `known_at` bounds commit positions. `as_of` rest
 ## Verify
 
 Run `python -m pytest -q`. Set `MEMORY_TEST_POSTGRES` to a disposable database with pgvector enabled to repeat the same contract on PostgreSQL. Tests create tables and use unique workspace IDs. Schema bootstrap creates missing tables. This first package has no upgrade migrations for an existing experimental schema.
+
+## RDF profiles
+
+An RDF build installs a digest-pinned Turtle vocabulary and SHACL shapes with its manifest. Each observation produces zero or more named graphs. The writer binds the actor, task, source and workspace. It validates the complete group before publishing any revision. Invalid proposals are recorded in the build report and advance the checkpoint. Provider failures remain retryable.
+
+The relational projection keeps independent sources separate. Reads fold visible decisions into an applicable set per task before ranking. A correction replaces a set, an alternative adds an independent member, and a withdrawal records explicit negative evidence. Retracting a source hides its graph and removes its effect on applicability at every cutoff. A fresh build can replay the journal without changing existing graph IDs. Use the RDF expansion of a record to inspect the original named graph and its PROV-O links.
+
+### Query a profile
+
+After ingestion, use a reader bound to the authenticated principal. The store object is privileged. A trusted application can grant another principal access to an actor's records. Each grant has an independent origin, such as a team. Removing the last applicable grant denies access even at a historical cutoff. A delegated reader requires both principals to have access. The call to `reader` does no authentication itself.
+
+```python
+store.grant("alice", "support", "team-7")
+reader = store.reader("alice", delegate="support")
+ids = reader.match("alice", predicate="https://schema.org/iataCode", literal="SEA")
+for revision in ids:
+    record = reader.get(revision, "alice", ["graph", "evidence", "derivation"])
+    print(record["graph_iri"], record["graph"])
+store.revoke("alice", "support", "team-7")
+```
+
+- `recall` groups equivalent independent assertions and returns their revision and source IDs. `get` addresses exactly one assertion. The graph expansion serializes TriG with provenance, effective time and a separate graph for inferred triples. A profile may supply named RDFS subclass, subproperty and OWL inverse edges. The closure has a 256-triple limit per assertion.
+- `match` applies current support and task decisions before a literal or predicate lookup on `am_quad`. `am_term` stores the lexical value, datatype and language. `am_graph` stores per-revision decisions, root and inferred types. `store.rejections(build)` exposes durable failed validations in `am_validation_failure`.
+- `known_at` denotes journal position. `as_of` filters effective timestamps. Within those cutoffs the resolver applies decisions in journal order. A hidden source remains hidden even for older cutoffs. Permission grants in `am_read_grant` cover a whole actor, not individual predicates or tasks. Use separate actors for independent access boundaries.
+
+### Vector lifecycle
+
+RDF builds use normalized inner product. Before there are 9,984 examples for an 8-bit product quantizer, the process keeps a transient exact index input in memory. Use a combined server and worker for those builds. Restarting loses those vectors and the worker re-embeds retained text. The SQL vector extensions in the example above apply only to the original single-value profiles.
+
+`publish_index(build, space)` checks coverage and stages a compressed FAISS IVF-PQ snapshot outside the write transaction. For 768 dimensions this uses 256 subquantizers and 64 lists. The transaction compares the journal cursor and prior generation before replacing the trusted `am_search_generation` row, including the dense label map and checksum. No full RDF vectors are stored in SQL or Parquet. The serving process uses the direct map for up to 1,024 eligible labels and a FAISS selector above that. Suppressed IDs are ineligible even if present in a snapshot. The eligibility query and the current all-list probe prioritize coverage. They have not been load-tested at enterprise scale.
+
+An integrity failure requires `rebuild_index(build, space)` followed by re-embedding. Protect the database as a trusted FAISS artifact source. A checksum detects corruption but cannot authenticate an untrusted database. This package has no external snapshot backup manager or general OWL reasoner.

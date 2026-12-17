@@ -1,5 +1,6 @@
 """One transactional event stream per workspace. Model calls run outside transactions."""
 
+import threading
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -8,14 +9,23 @@ from typing import Any
 import sqlalchemy as sa
 from sqlalchemy import insert, select, update
 
-from .ontology import Conflict, Invalid, NotReady, Ontology, digest, validate_changes
+from .access import Access
+from .ontology import (
+    Conflict,
+    Invalid,
+    NotReady,
+    digest,
+    validate_changes,
+    validate_profile,
+)
+from .projection import Projection, publish_graphs
+from .rdf import rdf_profile, speaker
 from .reads import Reads
 from .schema import (
     builds,
     claims,
     events,
     head,
-    live,
     meta,
     nodes,
     specs,
@@ -37,11 +47,13 @@ class Job:
     skip: bool
 
 
-class Store(Reads, Embeddings):
+class Store(Reads, Embeddings, Projection, Access):
     def __init__(self, url: str, workspace: str):
         if not workspace.strip():
             raise Invalid("missing workspace")
         self.workspace = workspace
+        self._indexes = {}
+        self._index_lock = threading.RLock()
         self.engine = sa.create_engine(url)
         engine = self.engine.dialect.name
         if engine not in ("sqlite", "postgresql"):
@@ -83,6 +95,7 @@ class Store(Reads, Embeddings):
             )
 
     def close(self):
+        self._indexes.clear()
         self.engine.dispose()
 
     def _ensure(self, db, table, **kw):
@@ -192,7 +205,7 @@ class Store(Reads, Embeddings):
         """The first build is active. A changed pipeline replays beside the live one."""
         if profile == "simple":
             raise Invalid("reserved source profile")
-        definition = Ontology.model_validate(definition).model_dump(by_alias=True)
+        definition = validate_profile(definition)
         w = self.workspace
         name, version = definition["name"], definition["version"]
         fingerprint = digest(definition)
@@ -275,18 +288,7 @@ class Store(Reads, Embeddings):
         skip = row.hidden or event["event_type"] == "source.retracted"
         existing = []
         if not skip:
-            c = claims.c
-            current = db.execute(
-                select(claims)
-                .where(
-                    c.workspace == self.workspace,
-                    c.build == build,
-                    c.actor == event["user_id"],
-                    c.task == event["task_id"],
-                    live,
-                )
-                .order_by(c.predicate)
-            ).mappings()
+            current = self._existing(db, build, event, position - 1)
             existing = [
                 {
                     "predicate": r.predicate,
@@ -316,10 +318,13 @@ class Store(Reads, Embeddings):
         job = self.next_job(build)
         if job is None:
             return False
+        source = deepcopy(job.event)
+        if rdf_profile(job.ontology):
+            source["speaker_iri"] = str(speaker(self.workspace, source))
         changes = (
             []
             if job.skip
-            else processor.process(*deepcopy((job.event, job.existing, job.ontology)))
+            else processor.process(*deepcopy((source, job.existing, job.ontology)))
         )
         self.publish(job, changes)
         return True
@@ -347,6 +352,11 @@ class Store(Reads, Embeddings):
                 raise Conflict("source or existing context changed")
             ev = job.event
             ontology = self._build(db, b).definition
+            if rdf_profile(ontology):
+                if job.ontology != ontology:
+                    raise Conflict("ontology changed")
+                publish_graphs(self, db, job, changes)
+                return
             validate_changes(ontology, changes)
             actor, task = ev["user_id"], ev["task_id"]
 

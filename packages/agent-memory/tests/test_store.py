@@ -1,6 +1,5 @@
 """Exercise the same storage contract over both backends."""
 
-import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
@@ -38,20 +37,6 @@ def event(n, content="SEA", kind="message.accepted", **kw):
         },
         **kw,
     )
-
-
-@pytest.fixture(
-    params=["sqlite"] + (["postgres"] if os.getenv("MEMORY_TEST_POSTGRES") else [])
-)
-def store(request, tmp_path):
-    url = (
-        os.environ["MEMORY_TEST_POSTGRES"]
-        if request.param == "postgres"
-        else f"sqlite:///{tmp_path}/test.db"
-    )
-    s = Store(url, uuid.uuid4().hex)
-    yield s
-    s.close()
 
 
 def install(s, config="p1"):

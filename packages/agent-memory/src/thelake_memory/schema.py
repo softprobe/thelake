@@ -212,3 +212,95 @@ vectors = Table(
         ["am_space.workspace", "am_space.build", "am_space.space"],
     ),
 )
+
+# A graph belongs to exactly one immutable claim revision. Its source remains
+# subject to journal suppression even when a historical cutoff is requested.
+graphs = Table(
+    "am_graph",
+    meta,
+    key(),
+    key("build"),
+    key("id"),
+    txt("iri"),
+    C("exclusive", sa.Boolean, nullable=False),
+    C("excluded", sa.Boolean, nullable=False),
+    C("types", JSON, nullable=False),
+    C("inferred", JSON, nullable=False),
+    sa.ForeignKeyConstraint(
+        ["workspace", "build", "id"],
+        [
+            "am_claim_revision.workspace",
+            "am_claim_revision.build",
+            "am_claim_revision.id",
+        ],
+    ),
+)
+terms = Table("am_term", meta, key(), key("term"), txt("encoding"))
+quads = Table(
+    "am_quad",
+    meta,
+    key(),
+    key("build"),
+    key("id"),
+    key("s"),
+    key("p"),
+    key("o"),
+    C("inferred", sa.Boolean, nullable=False),
+    sa.ForeignKeyConstraint(
+        ["workspace", "build", "id"],
+        ["am_graph.workspace", "am_graph.build", "am_graph.id"],
+    ),
+    *(
+        sa.ForeignKeyConstraint(
+            ["workspace", role], ["am_term.workspace", "am_term.term"]
+        )
+        for role in ("s", "p", "o")
+    ),
+)
+Index(
+    "am_quad_predicate",
+    quads.c.workspace,
+    quads.c.build,
+    quads.c.p,
+    quads.c.o,
+    quads.c.id,
+)
+Index(
+    "am_quad_subject",
+    quads.c.workspace,
+    quads.c.build,
+    quads.c.s,
+    quads.c.p,
+    quads.c.id,
+)
+rejected = Table(
+    "am_validation_failure",
+    meta,
+    key(),
+    key("build"),
+    key("event_id"),
+    num("position"),
+    txt("reason"),
+    sa.ForeignKeyConstraint(
+        ["workspace", "build"], ["am_build.workspace", "am_build.build"]
+    ),
+    sa.ForeignKeyConstraint(
+        ["workspace", "event_id"], ["am_event.workspace", "am_event.event_id"]
+    ),
+)
+
+grants = Table("am_read_grant", meta, key(), key("actor"), key("principal"), key("via"))
+generations = Table(
+    "am_search_generation",
+    meta,
+    key(),
+    key("build"),
+    key("space"),
+    num("cursor"),
+    txt("checksum"),
+    C("artifact", sa.LargeBinary, nullable=False),
+    C("labels", JSON, nullable=False),
+    sa.ForeignKeyConstraint(
+        ["workspace", "build"], ["am_build.workspace", "am_build.build"]
+    ),
+)

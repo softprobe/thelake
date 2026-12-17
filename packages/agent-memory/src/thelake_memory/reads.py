@@ -6,6 +6,8 @@ import sqlalchemy as sa
 from sqlalchemy import select
 
 from .ontology import Invalid, NotReady, digest
+from .projection import applicable, render_graph
+from .rdf import S, rdf_profile
 from .schema import builds, claims, events, live, support
 
 
@@ -33,6 +35,22 @@ def item(row, state):
         "withdrawn": row.withdrawn,
         "evidence": [row.event_id],
     }
+
+
+def graph_item(group, state):
+    row = group[-1]
+    result = item(row, state)
+    result.update(
+        evidence=[r.event_id for r in group],
+        graph_iri=row.iri,
+        revisions=[r.id for r in group],
+        types=row.types,
+        inferred_types=row.inferred,
+        type=str(
+            S.WantAction if row.predicate == str(S.departureAirport) else S.Message
+        ),
+    )
+    return result
 
 
 def budget(rows, max_tokens, limit):
@@ -113,7 +131,7 @@ class Reads:
 
     def get(self, record_id, user_id, include=None):
         include = set(include or [])
-        if include - {"evidence", "derivation"}:
+        if include - {"evidence", "derivation", "graph"}:
             raise Invalid("unknown expansion")
         w = self.workspace
         with self._snapshot() as db:
@@ -142,6 +160,7 @@ class Reads:
                             c.workspace == w,
                             c.actor == user_id,
                             support.c.event_id == record_id,
+                            ~c.hidden,
                         )
                         .limit(100)
                     ).all()
@@ -164,6 +183,12 @@ class Reads:
                 raise KeyError(record_id)
             state = self._build(db, row.build)
             data = item(row, state)
+            if rdf_profile(state.definition):
+                data["type"] = (
+                    str(S.Message) if row.withdrawn else state.definition["root"]
+                )
+            if "graph" in include and rdf_profile(state.definition):
+                data.update(render_graph(db, w, row))
             if "evidence" in include:
                 data["sources"] = db.scalars(
                     select(e.payload).where(
@@ -199,6 +224,16 @@ class Reads:
             )
             if not state:
                 raise KeyError(profile)
+            if rdf_profile(self._build(db, state.build).definition):
+                groups, _ = applicable(
+                    db, self.workspace, state.build, user_id, task_id, state.cursor
+                )
+                return [
+                    graph_item(group, state)
+                    for group in groups
+                    if group[-1].target == digest([self.workspace, kind, key])
+                    and group[-1].task == task_id
+                ][:limit]
             query = (
                 select(claims, support.c.event_id)
                 .join(support)
@@ -320,53 +355,98 @@ class Reads:
             current = self._cursor(db)
             cutoff = state.cursor if known_at is None else known_at
             check(limit, cutoff, state.cursor, min_commit)
-            stmt = (
-                select(claims, support.c.event_id)
-                .join(support)
-                .where(
-                    c.workspace == self.workspace,
-                    c.build == state.build,
-                    c.actor == user_id,
-                    c.task.in_(["", task_id]),
+            definition = self._build(db, state.build).definition
+            rdf = rdf_profile(definition)
+            extra = {}
+            if rdf:
+                groups, withdrawal = applicable(
+                    db, self.workspace, state.build, user_id, task_id, cutoff, as_of
                 )
-            )
-            if types is not None:
-                stmt = stmt.where(
-                    c.predicate.in_(
-                        [name.removeprefix(state.ontology + ".") for name in types]
+                rows = [graph_item(g, state) for g in groups]
+                if types is not None:
+                    rows = [
+                        r
+                        for r in rows
+                        if set(types).intersection(
+                            [r["predicate"], *r["types"], *r["inferred_types"]]
+                        )
+                    ]
+                rows.sort(key=lambda r: r["known_from"], reverse=True)
+                extra = {"withdrawal": withdrawal}
+            else:
+                stmt = (
+                    select(claims, support.c.event_id)
+                    .join(support)
+                    .where(
+                        c.workspace == self.workspace,
+                        c.build == state.build,
+                        c.actor == user_id,
+                        c.task.in_(["", task_id]),
                     )
                 )
-            if as_of is not None:
-                stmt = stmt.where(c.valid_from <= as_of, c.known_from <= cutoff)
-            elif cutoff == state.cursor:
-                stmt = stmt.where(live)
-            else:
-                stmt = stmt.where(
-                    c.known_from <= cutoff,
-                    (c.known_to.is_(None)) | (c.known_to > cutoff),
-                )
-            # Resolve the revision, including withdrawals, before task precedence and ranking.
-            latest = {}
-            for row in db.execute(stmt.order_by(c.known_from.desc(), c.id)).mappings():
-                latest.setdefault(row.slot, row)
-            winners = {}
-            for row in latest.values():
-                if (
-                    not row.withdrawn
-                    and not row.hidden
-                    and (row.task or row.predicate not in winners)
-                ):
-                    winners[row.predicate] = item(row, state)
-            rows = list(winners.values())
+                if types is not None:
+                    stmt = stmt.where(
+                        c.predicate.in_(
+                            [name.removeprefix(state.ontology + ".") for name in types]
+                        )
+                    )
+                if as_of is not None:
+                    stmt = stmt.where(c.valid_from <= as_of, c.known_from <= cutoff)
+                elif cutoff == state.cursor:
+                    stmt = stmt.where(live)
+                else:
+                    stmt = stmt.where(
+                        c.known_from <= cutoff,
+                        (c.known_to.is_(None)) | (c.known_to > cutoff),
+                    )
+                # Resolve the revision, including withdrawals, before task precedence and ranking.
+                latest = {}
+                for row in db.execute(
+                    stmt.order_by(c.known_from.desc(), c.id)
+                ).mappings():
+                    latest.setdefault(row.slot, row)
+                winners = {}
+                for row in latest.values():
+                    if (
+                        not row.withdrawn
+                        and not row.hidden
+                        and (row.task or row.predicate not in winners)
+                    ):
+                        winners[row.predicate] = item(row, state)
+                rows = list(winners.values())
             pending = 0
-            if vector is not None:
+            exact = rdf and definition["root"] == str(S.WantAction)
+            if exact and withdrawal:
+                extra["answer"] = (
+                    "The departure preference was explicitly withdrawn. No preferred departure airport applies."
+                )
+            elif vector is not None:
                 dist = self._distances(
                     db, state.build, [r["id"] for r in rows], space, vector
                 )
                 pending = len(rows) - len(dist)
                 rows = [dict(r, distance=dist.get(r["id"])) for r in rows]
                 rows.sort(key=lambda r: (r["distance"] is None, r["distance"]))
-            elif query.strip():
+                if rdf and query.strip():
+                    terms = {
+                        term
+                        for term in re.findall(r"\w+", query.casefold())
+                        if len(term) > 2
+                    }
+                    for rank, row in enumerate(rows, 1):
+                        row["score"] = 1 / (60 + rank)
+                        row["matches"] = len(
+                            terms.intersection(
+                                re.findall(r"\w+", row["content"].casefold())
+                            )
+                        )
+                    for rank, row in enumerate(
+                        sorted(rows, key=lambda r: -r["matches"]), 1
+                    ):
+                        if row["matches"]:
+                            row["score"] += 1 / (60 + rank)
+                    rows.sort(key=lambda row: -row["score"])
+            elif query.strip() and not exact:
                 terms = set(re.findall(r"\w+", query.casefold()))
                 for r in rows:
                     r["score"] = len(
@@ -380,7 +460,10 @@ class Reads:
                     (r for r in rows if r["score"]), key=lambda r: -r["score"]
                 )
             page = budget(rows, max_tokens, limit)
+            if exact and page and len(page) == len(rows):
+                extra["answer"] = " ".join(sorted(r["value"] for r in page))
             return {
+                **extra,
                 "items": page,
                 "profile": profile,
                 "truncated": len(page) < len(rows),
