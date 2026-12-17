@@ -18,14 +18,14 @@
 
 SHELL := /bin/bash
 
-.PHONY: help ensure-cache doctor setup teardown check-infra explorer-deps explorer-assets run \
+.PHONY: help ensure-cache doctor setup teardown check-infra run \
 	clean clean-cache build build-release package publish test-publish-tags \
 	contracts-test lint check-no-subrepo-skills check-sql-guardrails fmt check-fmt \
 	test test-e2e test-perf ci release _release test-loki-diff test-tempo-diff \
 	check-compat-reference-pins check-grafana-reference-pin \
 	compat-reference-image compat-reference-version compat-builder-image grafana-reference-version grafana-reference-image grafana-reference-digest \
 	ducklake-extension \
-	test-grafana-static test-grafana-system test-grafana-browser test-explorer-ui test-compat \
+	test-grafana-static test-grafana-system test-grafana-browser test-compat \
 	stress test-deploy seed-lake bench-llm-seeded test-perf-helpers \
 	demo-session duckdb-shell duckdb-shell-prod generate-telemetry drop-tables telemetrygen \
 	grafana-up grafana-down \
@@ -178,24 +178,7 @@ doctor: ensure-cache
 	echo "doctor ok (CARGO_TARGET_DIR=$(CARGO_TARGET_DIR))"
 
 # ---- build ----
-EXPLORER_DIR := $(CURDIR)/packages/thelake-explorer
-EXPLORER_EMBEDDED := $(EXPLORER_DIR)/embedded
-
-explorer-deps:
-	@if [ "$${IN_LINUX_BUILDER:-0}" = "1" ]; then \
-		test -d "$(EXPLORER_DIR)/node_modules" || test -f "$(EXPLORER_EMBEDDED)/index.html"; \
-	else \
-		test -d "$(EXPLORER_DIR)/node_modules" || npm ci --prefix "$(EXPLORER_DIR)"; \
-	fi
-
-explorer-assets: explorer-deps
-	@if [ "$${IN_LINUX_BUILDER:-0}" = "1" ]; then \
-		test -f "$(EXPLORER_EMBEDDED)/index.html" || { echo "Explorer assets must be built on the host before entering the Linux builder" >&2; exit 1; }; \
-	else \
-		npm --prefix "$(EXPLORER_DIR)" run build:embedded; \
-	fi
-
-build: ensure-cache explorer-assets
+build: ensure-cache
 	cargo build --locked
 
 contracts-test:
@@ -206,7 +189,7 @@ run: build
 	cargo run --locked --bin thelake
 
 # Host release → dist/. Re-enters via docker when TARGET_PLATFORM differs from host Linux arch (or FORCE_LINUX_BUILDER=1).
-build-release: ensure-cache explorer-assets
+build-release: ensure-cache
 	@set -euo pipefail; \
 	case "$${TARGET_PLATFORM:-}" in \
 		""|linux/amd64|linux/arm64) ;; \
@@ -400,11 +383,10 @@ check-infra:
 ducklake-extension:
 	bash scripts/download-ducklake-extension.sh
 
-test: ensure-cache ducklake-extension explorer-assets
+test: ensure-cache ducklake-extension
 	bash tests/scripts/ducklake_extension_download_test.sh
 	@echo "unit + lightweight tests (no e2e infra)..."
 	cargo test $(CARGO_PROFILE_FLAG) --lib --test tests --test compatibility --test sqlite_catalog_e2e -- --test-threads=1
-	npm --prefix "$(EXPLORER_DIR)" test
 
 # Postgres lease contract (ignored in `make test`; needs ducklake-postgres).
 test-lease-pg: ensure-cache check-infra
@@ -664,12 +646,6 @@ test-tempo-diff: ensure-cache
 test-grafana-browser: ensure-cache
 	@chmod +x scripts/test-grafana-browser.sh
 	./scripts/test-grafana-browser.sh
-
-# Browser E2E for the shared standalone Explorer. Builds and starts a real thelake
-# process against Postgres and a temporary DuckLake, ingests OTLP, and drives the UI.
-test-explorer-ui:
-	@chmod +x scripts/test-explorer-ui.sh
-	./scripts/test-explorer-ui.sh
 
 # Manual Grafana inspection: host Softprobe + pinned Grafana 11.2.0 + seeded demo data.
 # Open http://127.0.0.1:3000 (admin/admin) → Softprobe datasources.

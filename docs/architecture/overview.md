@@ -341,7 +341,7 @@ shared**) via `scripts/run-e2e-matrix.sh`.
 
 GitHub Actions (`.github/workflows/ci.yml`) does **not** invoke `make ci`. It
 runs `make doctor` → `setup` → `check-fmt` / `lint` / `test`, plus separate
-jobs for DuckLake E2E (isolated and shared) and Explorer UI. Release packaging
+jobs for DuckLake E2E (isolated and shared). Release packaging
 is `make release` / `release.yml`. Performance suites are manual
 (`make test-perf` / `.github/workflows/performance.yml`).
 

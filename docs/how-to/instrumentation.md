@@ -429,7 +429,7 @@ ordered `batches` and flattened `events` for the player. Batches are ordered by
 sessions may need a narrower `from`/`to` window.
 
 Producer SDK: [`@softprobe/web-record`](https://github.com/softprobe/softprobe-js/tree/main/packages/web-record).
-Explorer UI: Softprobe LLM [web session replay](https://github.com/softprobe/sp-llm/blob/main/docs/web-session-replay.md).
+Player: [Web session replay](../sdk/web-session-replay.md).
 
 Keep searchable metadata (browser, URL, visitor id) on span attributes; keep the
 large rrweb payload on the span event — same pattern as HTTP bodies.

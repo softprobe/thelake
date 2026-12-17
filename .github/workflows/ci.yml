@@ -1,6 +1,6 @@
 name: CI
 
-# Continuous Integration (PR and main): lint, unit tests, DuckLake/Explorer E2E, GHCR images, and pre-merge local System E2E.
+# Continuous Integration (PR and main): lint, unit tests, DuckLake E2E, GHCR images, and pre-merge local System E2E.
 # Dev Cargo profile only (clippy + tests share one compile). Warm SLO ≤ 18m.
 # Cache: ~/.cache/thelake via Make + actions/cache on registry + target.
 on:
@@ -40,13 +40,6 @@ jobs:
         uses: actions/checkout@v5
         with:
           fetch-depth: 2
-
-      - name: Set up Node.js for the embedded Explorer
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: packages/thelake-explorer/package-lock.json
 
       - name: Restore build cache
         uses: ./.github/actions/thelake-cache
@@ -168,48 +161,6 @@ jobs:
         if: always()
         run: make teardown
 
-  e2e-explorer-ui:
-    name: E2E (shared Explorer UI)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    services:
-      ducklake-postgres:
-        image: postgres:17
-        env:
-          POSTGRES_PASSWORD: ducklake
-          POSTGRES_USER: ducklake
-          POSTGRES_DB: ducklake
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U ducklake -d ducklake"
-          --health-interval 2s
-          --health-timeout 10s
-          --health-retries 15
-    env:
-      CI: "true"
-      CARGO_INCREMENTAL: "0"
-      DUCKDB_DOWNLOAD_LIB: "1"
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: packages/thelake-explorer/package-lock.json
-
-      - name: Restore build cache
-        uses: ./.github/actions/thelake-cache
-
-      - name: Bootstrap ubuntu runner
-        uses: ./.github/actions/ubuntu-runner
-
-      - name: Run Explorer UI E2E
-        run: make test-explorer-ui
-
   build-ci-image:
     name: Build CI image (${{ matrix.arch }})
     needs: ci
@@ -251,13 +202,6 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-
-      - name: Set up Node.js for the embedded Explorer
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: packages/thelake-explorer/package-lock.json
 
       - name: Restore build cache
         uses: ./.github/actions/thelake-cache
