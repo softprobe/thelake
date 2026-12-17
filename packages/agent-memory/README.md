@@ -101,3 +101,22 @@ RDF builds use normalized inner product. Before there are 9,984 examples for an 
 `publish_index(build, space)` checks coverage and stages a compressed FAISS IVF-PQ snapshot outside the write transaction. For 768 dimensions this uses 256 subquantizers and 64 lists. The transaction compares the journal cursor and prior generation before replacing the trusted `am_search_generation` row, including the dense label map and checksum. No full RDF vectors are stored in SQL or Parquet. The serving process uses the direct map for up to 1,024 eligible labels and a FAISS selector above that. Suppressed IDs are ineligible even if present in a snapshot. The eligibility query and the current all-list probe prioritize coverage. They have not been load-tested at enterprise scale.
 
 An integrity failure requires `rebuild_index(build, space)` followed by re-embedding. Protect the database as a trusted FAISS artifact source. A checksum detects corruption but cannot authenticate an untrusted database. This package has no external snapshot backup manager or general OWL reasoner.
+
+### Event claims
+
+A profile rooted at `https://schema.org/Claim` stores exact attributed excerpts and typed event interpretations. Each revision has its own TriG expansion and source. Use a scoped reader's `recall` with a typed event query for current or previous states, distinct participation, fundraising totals and elapsed calendar time. Computations use the eligible set before pagination. Check the returned calculation and its revision IDs alongside the displayed evidence. The cutoff applies to the report time. An occurrence within a statement may predate the report. Replaying with a different profile requires a new build.
+
+```python
+from thelake_memory.occurrences import Plan
+
+result = store.reader("alice").recall(
+    "alice",
+    plan=Plan(mode="compare", kind="routine", name="rowing"),
+    known_at=store_cursor,
+)
+if "calculation" in result:
+    for revision in result["calculation"]["revisions"]:
+        store.reader("alice").get(revision, "alice", ["graph", "evidence"])
+```
+
+Current and previous states follow the order of source reports. Task-specific states take precedence over the default. Distinct participation and totals consider all applicable evidence across the default and requested task. Same-source conflicts, ambiguous recurrences and unknown occurrence dates cannot establish an exact answer. The profile handles English, explicit dollar amounts and a small set of calendar expressions. It normalizes activity labels locally. Identifier equivalence across organizations, currency conversions, full capture and exhaustive event identity resolution are outside this profile.

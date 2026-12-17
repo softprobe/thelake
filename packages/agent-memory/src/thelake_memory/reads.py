@@ -1,5 +1,6 @@
 """Read evidence and scoped claims on consistent snapshots."""
 
+import json
 import re
 
 import sqlalchemy as sa
@@ -47,7 +48,11 @@ def graph_item(group, state):
         types=row.types,
         inferred_types=row.inferred,
         type=str(
-            S.WantAction if row.predicate == str(S.departureAirport) else S.Message
+            S.WantAction
+            if row.predicate == str(S.departureAirport)
+            else S.Claim
+            if row.predicate == str(S.about)
+            else S.Message
         ),
     )
     return result
@@ -321,6 +326,8 @@ class Reads:
         types=None,
         vector=None,
         space=None,
+        plan=None,
+        planned_build=None,
     ):
         if (vector is None) != (space is None):
             raise Invalid("provide vector and space together")
@@ -414,8 +421,36 @@ class Reads:
                     ):
                         winners[row.predicate] = item(row, state)
                 rows = list(winners.values())
+            if planned_build is not None and planned_build != state.build:
+                raise NotReady("active profile changed while planning")
+            if plan is not None:
+                from .resolve import calculation
+
+                if not rdf or definition["root"] != str(S.Claim):
+                    raise Invalid("event plan requires claim profile")
+                computed = calculation(rows, plan, as_of)
+                if not computed and plan.focus != "both":
+                    rows = [
+                        r
+                        for r in rows
+                        if json.loads(r["value"])["generated"]
+                        == (plan.focus == "assistant")
+                    ]
+                if computed:
+                    extra["calculation"] = computed
+                    ids = set(computed["revisions"])
+                    rows = [r for r in rows if r["id"] in ids]
             pending = 0
             exact = rdf and definition["root"] == str(S.WantAction)
+            if "calculation" in extra:
+                query, vector = "", None
+                if max_tokens is not None:
+                    size = len(extra["calculation"]["text"].encode())
+                    if size > max_tokens:
+                        del extra["calculation"]
+                        max_tokens = 0
+                    else:
+                        max_tokens -= size
             if exact and withdrawal:
                 extra["answer"] = (
                     "The departure preference was explicitly withdrawn. No preferred departure airport applies."

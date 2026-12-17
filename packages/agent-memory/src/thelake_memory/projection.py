@@ -40,13 +40,16 @@ def publish_graphs(store, db, job, proposals):
     w, b, ev = store.workspace, job.build, job.event
     actor, task = ev["user_id"], ev["task_id"]
     travel = job.ontology["root"] == str(S.WantAction)
-    pred = str(S.departureAirport if travel else S.text)
+    claims_profile = job.ontology["root"] == str(S.Claim)
+    pred = str(S.departureAirport if travel else S.about if claims_profile else S.text)
     common = {"workspace": w, "build": b}
     try:
         records = validate_batch(job, proposals)
         prepared = []
         for record in records:
             slot = digest([w, b, actor, task, ev["event_id"], record.value])
+            if claims_profile:
+                slot = digest([slot, record.description])
             rid = "rev:" + digest([b, slot])
             graph, inferred = materialize(record, job, rid)
             prepared.append((record, slot, rid, graph, inferred))
@@ -151,7 +154,7 @@ def applicable(db, workspace, build, actor, task, cutoff, as_of=None):
     for _, batch in groupby(rows, key=lambda r: r.known_from):
         for i, row in enumerate(batch):
             active = scopes[row.task]
-            messages = row.predicate == str(S.text)
+            messages = row.predicate in (str(S.text), str(S.about))
             if i == 0 and row.exclusive:
                 active.clear()
                 excluded[row.task].clear()
@@ -161,7 +164,7 @@ def applicable(db, workspace, build, actor, task, cutoff, as_of=None):
             elif row.withdrawn:
                 withdrawals[row.task] = [row.event_id]
             else:
-                active.setdefault(row.value, []).append(row)
+                active.setdefault(row.id if messages else row.value, []).append(row)
                 excluded[row.task].discard(row.value)
                 withdrawals.pop(row.task, None)
     defaults = {
@@ -258,7 +261,7 @@ class Projection:
                 )
                 .order_by(c.predicate)
             ).mappings()
-        if state.definition["root"] == str(S.Message):
+        if state.definition["root"] in (str(S.Message), str(S.Claim)):
             return []
         groups, _ = applicable(
             db, self.workspace, build, event["user_id"], event["task_id"], cutoff

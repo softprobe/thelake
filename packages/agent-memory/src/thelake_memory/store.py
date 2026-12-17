@@ -263,6 +263,10 @@ class Store(Reads, Embeddings, Projection, Access):
             raise KeyError(build)
         return row
 
+    def is_active(self, build):
+        with self._snapshot() as db:
+            return self._build(db, build).active
+
     def activate(self, build):
         with self.engine.begin() as db:
             position = self._cursor(db, lock=True)

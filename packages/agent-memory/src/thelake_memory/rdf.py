@@ -43,7 +43,11 @@ class Profile(Closed):
     specVersion: Choice["blackbox.ontology.v2"]
     name: str
     version: str
-    root: Choice["https://schema.org/WantAction", "https://schema.org/Message"]
+    root: Choice[
+        "https://schema.org/WantAction",
+        "https://schema.org/Message",
+        "https://schema.org/Claim",
+    ]
     vocabulary: str
     shapes: str
 
@@ -190,6 +194,10 @@ def validate_batch(job, proposals):
     kind = event["event_type"]
     if kind != "message.accepted" and (travel or kind != "message.generated"):
         raise Invalid("unsupported speaker")
+    if profile["root"] == str(S.Claim):
+        from .occurrences import validate_claims
+
+        return validate_claims(job, proposals)
     actor = speaker(job.workspace, event)
     results = {}
     for proposal in proposals:
