@@ -1,6 +1,6 @@
 name: CI
 
-# Continuous Integration (PR and main): lint, unit tests, DuckLake/Explorer E2E, GHCR images, and pre-merge local System E2E.
+# Continuous Integration (PR and main): checks, DuckLake and Explorer E2E, image publishing, and candidate HTTP smoke.
 # Dev Cargo profile only (clippy + tests share one compile). Warm SLO ≤ 18m.
 # Cache: ~/.cache/thelake via Make + actions/cache on registry + target.
 on:
@@ -422,86 +422,21 @@ jobs:
           echo "${raw}" | jq -e '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")' >/dev/null
           echo "${raw}" | jq -e '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64")' >/dev/null
 
-  dispatch-system-e2e:
-    name: Pre-merge System E2E (local)
+  candidate-http:
+    name: Candidate HTTP compatibility
     needs: publish-ci-image
     if: github.repository == 'softprobe/thelake' && github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 125
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
-      - name: Dispatch system-e2e workflow when org token is configured
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.publish-ci-image.outputs.target_sha }}
+          persist-credentials: false
+
+      - name: Verify the published candidate image over HTTP
         env:
-          GH_TOKEN: ${{ secrets.GH_PAT }}
           TARGET_SHA: ${{ needs.publish-ci-image.outputs.target_sha }}
-          EXPLORER_BRANCH: ${{ github.head_ref }}
-          DEV_BRANCH: ${{ github.head_ref }}
-        run: |
-          set -euo pipefail
-          if [ -z "${GH_TOKEN}" ]; then
-            echo "GH_PAT secret is not configured; skipping cross-repo dispatch to private softprobe/dev."
-            exit 0
-          fi
-          branch_sha() {
-            local repo="$1" branch="$2" encoded refs
-            encoded="$(jq -rn --arg branch "${branch}" '$branch | @uri')"
-            refs="$(gh api "repos/${repo}/git/matching-refs/heads/${encoded}")" || return
-            jq -r --arg ref "refs/heads/${branch}" '.[] | select(.ref == $ref) | .object.sha' <<< "${refs}"
-          }
-
-          explorer_sha=""
-          if [ -n "${EXPLORER_BRANCH}" ]; then
-            if ! explorer_sha="$(branch_sha softprobe/explorer "${EXPLORER_BRANCH}")"; then
-              echo "::warning::Could not read the optional Explorer override. Using the dev workflow's default Explorer."
-            elif [ -z "${explorer_sha}" ]; then
-              echo "No matching Explorer branch ${EXPLORER_BRANCH}. Using the dev workflow's default Explorer."
-            fi
-          fi
-
-          dev_ref="${DEV_BRANCH}"
-          if [ "${dev_ref}" != "feat/rc" ]; then
-            dev_sha=""
-            if [ -n "${dev_ref}" ]; then
-              dev_sha="$(branch_sha softprobe/dev "${dev_ref}")"
-            fi
-            if [ -z "${dev_sha}" ]; then
-              dev_ref="$(gh api repos/softprobe/dev --jq .default_branch)"
-            fi
-          fi
-
-          echo "Dispatching system-e2e from dev ref ${dev_ref} for TheLake sha-${TARGET_SHA}"
-          run_id="$(
-            jq -n --arg ref "${dev_ref}" --arg thelake "sha-${TARGET_SHA}" --arg explorer "${explorer_sha}" '
-              {
-                ref: $ref,
-                inputs: ({override_repo: "thelake", override_ref: $thelake}
-                  + if $explorer == "" then {} else {extra_overrides: ("explorer=" + $explorer)} end)
-              }
-            ' | gh api --method POST repos/softprobe/dev/actions/workflows/system-e2e.yml/dispatches \
-              --header 'X-GitHub-Api-Version: 2026-03-10' --input - --jq .workflow_run_id
-          )"
-          if ! [[ "${run_id}" =~ ^[0-9]+$ ]]; then
-            echo "GitHub did not return a System E2E run ID for the requested candidate." >&2
-            exit 1
-          fi
-          run_url="https://github.com/softprobe/dev/actions/runs/${run_id}"
-          echo "Waiting for ${run_url}"
-          deadline=$((SECONDS + 120 * 60))
-          while (( SECONDS < deadline )); do
-            state="$(gh api "repos/softprobe/dev/actions/runs/${run_id}" \
-              --header 'X-GitHub-Api-Version: 2026-03-10' --jq '.status + "/" + (.conclusion // "")')"
-            case "${state}" in
-              completed/success)
-                echo "System E2E passed. ${run_url}"
-                exit 0
-                ;;
-              completed/*)
-                echo "::error::System E2E concluded ${state#completed/}. ${run_url}"
-                exit 1
-                ;;
-            esac
-            sleep 10
-          done
-          echo "::error::System E2E did not complete within 120 minutes. ${run_url}"
-          exit 1
+        run: python3 scripts/test-candidate-http.py "ghcr.io/softprobe/thelake:sha-${TARGET_SHA}"
