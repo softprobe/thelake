@@ -601,6 +601,19 @@ pub fn is_recording_span(span: &Span) -> bool {
         .is_some_and(|v| v.trim() == "recording")
 }
 
+/// Spec B §5.4 3-state mixed-fleet observation isolation (`SB-P0-01`).
+///
+/// Pure observation spans (`sp.obs.mode` absent) and legacy recording spans
+/// (`sp.obs.mode` absent or exact `"legacy"`) are visible to observation views;
+/// Phase 2 `direct_obs`, `obs_disabled`, empty, case-variant, or unknown
+/// non-legacy recording modes are strictly excluded fail-closed.
+pub fn is_observation_visible_span(span: &Span) -> bool {
+    match span.attributes.get("sp.obs.mode") {
+        None => true,
+        Some(mode) => mode == "legacy",
+    }
+}
+
 fn recording_span_session_id(span: &Span) -> Option<String> {
     use crate::models::attr_keys::sp;
     [sp::SESSION_ID, "sp_session_id", "session.id"]

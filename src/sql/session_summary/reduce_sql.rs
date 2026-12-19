@@ -271,7 +271,12 @@ mod tests {
         assert!(sql.contains("SUM(input_tokens)"));
         assert!(sql.contains("SUM(total_cost)"));
         let lower = sql.to_lowercase();
-        assert!(!lower.contains("attributes"), "{sql}");
+        let stripped = lower.replace(
+            "coalesce(cast(attributes['sp.obs.mode'] as varchar), 'legacy') = 'legacy'",
+            "",
+        );
+        assert!(!stripped.contains("attributes"), "{sql}");
+        assert!(lower.contains("attributes['sp.obs.mode']"), "{sql}");
         assert!(!lower.contains("resource_attributes"), "{sql}");
         assert!(!sql.contains("SELECT *"));
         for banned in [sp::AGENT_NAME, sp::USER_ID, enduser::ID, sp::COST_TOTAL] {

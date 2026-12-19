@@ -94,7 +94,9 @@ where
 {
     let mut map: HashMap<String, (DateTime<Utc>, DateTime<Utc>)> = HashMap::new();
     for span in spans {
-        if crate::models::span::is_recording_span(span) {
+        if crate::models::span::is_recording_span(span)
+            || !crate::models::span::is_observation_visible_span(span)
+        {
             continue;
         }
         let sid = span.session_id.trim();
@@ -310,5 +312,26 @@ mod fold_tests {
         let hints = fold_dirty_hints(&spans);
         assert_eq!(hints.len(), 1);
         assert_eq!(hints[0].session_id, "ok");
+    }
+
+    #[test]
+    fn fold_skips_non_legacy_sp_obs_mode_recording_spans() {
+        let mut s_legacy = span_at("ses-legacy", 10);
+        s_legacy
+            .attributes
+            .insert("sp.obs.mode".to_string(), "legacy".to_string());
+        let mut s_direct = span_at("ses-direct", 20);
+        s_direct
+            .attributes
+            .insert("sp.obs.mode".to_string(), "direct_obs".to_string());
+        let mut s_disabled = span_at("ses-disabled", 30);
+        s_disabled
+            .attributes
+            .insert("sp.obs.mode".to_string(), "obs_disabled".to_string());
+        let s_obs = span_at("ses-obs", 40);
+
+        let hints = fold_dirty_hints(&[s_legacy, s_direct, s_disabled, s_obs]);
+        let ids: Vec<&str> = hints.iter().map(|h| h.session_id.as_str()).collect();
+        assert_eq!(ids, vec!["ses-legacy", "ses-obs"]);
     }
 }

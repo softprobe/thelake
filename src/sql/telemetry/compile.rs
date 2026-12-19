@@ -250,6 +250,7 @@ pub fn compile_search_sql(request: &TelemetrySearchRequest) -> Result<String, St
             if let Some(filter) = &request.filter {
                 extra.push(compile_filter_expr(filter)?);
             }
+            extra.push(crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL.to_string());
             let mut conditions = Vec::new();
             push_otlp_time_predicates(&mut conditions, &window, extra);
             let where_sql = if conditions.is_empty() {
@@ -487,7 +488,14 @@ pub fn compile_details_sql(
 
     let window = query_window_from_time_range(time_range)?;
     let mut span_conds = Vec::new();
-    push_otlp_time_predicates(&mut span_conds, &window, [span_filter]);
+    push_otlp_time_predicates(
+        &mut span_conds,
+        &window,
+        [
+            span_filter,
+            crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL.to_string(),
+        ],
+    );
     let mut log_conds = Vec::new();
     push_otlp_time_predicates(&mut log_conds, &window, [log_filter]);
     let span_cols = format!(
@@ -524,7 +532,10 @@ pub fn compile_field_values_sql(field_sql: &str, window: &QueryWindow, limit: us
     push_otlp_time_predicates(
         &mut conditions,
         window,
-        [format!("{field_sql} IS NOT NULL")],
+        [
+            format!("{field_sql} IS NOT NULL"),
+            crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL.to_string(),
+        ],
     );
     super::field_values_sql(field_sql, &conditions.join(" AND "), limit)
 }

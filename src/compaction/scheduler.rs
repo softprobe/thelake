@@ -28,6 +28,7 @@ pub async fn start_maintenance_scheduler_for_roles(
     let config = workspaces.config();
     let metadata_enabled = config.maintenance.metadata_enabled;
     let compaction_enabled = config.maintenance.enabled;
+    let ttl_enabled = config.maintenance.daily_partition_ttl_enabled;
     let mut jobs: Vec<Arc<dyn Job>> = Vec::new();
     let maintenance = workspaces.maintenance_engine().await?;
 
@@ -40,7 +41,7 @@ pub async fn start_maintenance_scheduler_for_roles(
             Duration::from_secs(5),
         )));
 
-        if metadata_enabled || compaction_enabled {
+        if metadata_enabled || compaction_enabled || ttl_enabled {
             let wake = Duration::from_secs(config.maintenance.interval_seconds.max(1));
             jobs.push(Arc::new(PhysicalScopeMaintenanceJob::new(
                 maintenance.clone(),

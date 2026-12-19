@@ -38,6 +38,7 @@ const TRACE_UNFILTERED_SUMMARY_SCAN_SQL: &str = include_str!("trace_unfiltered_s
 const TRACE_LOOKUP_SCAN_SQL: &str = include_str!("trace_lookup_scan.sql");
 const TRACE_ID_FILTER_SQL: &str = include_str!("trace_id_filter.sql");
 const EXCLUDE_RECORDING_FILTER_SQL: &str = include_str!("exclude_recording_filter.sql");
+const OBS_ISOLATION_FILTER_SQL: &str = include_str!("mixed_fleet_obs_isolation_filter.sql");
 const TAG_NAMES_MAP_KEYS_SQL: &str = include_str!("tag_names_map_keys.sql");
 const TAG_EVENT_LINK_ROWS_SQL: &str = include_str!("tag_event_link_rows.sql");
 const TAG_VALUES_SQL: &str = include_str!("tag_values.sql");
@@ -143,6 +144,7 @@ pub(crate) fn tag_names_map_keys_sql(
         .scan_with_timestamp_filter("", |bound| {
             TAG_NAMES_MAP_KEYS_SQL
                 .replace("{{timestamp_filter}}", bound)
+                .replace("{{obs_isolation_filter}}", OBS_ISOLATION_FILTER_SQL)
                 .replace("{{limit}}", &limit.to_string())
         })
         .into_sql();
@@ -161,6 +163,7 @@ pub(crate) fn tag_event_link_rows_sql(
         .scan_with_timestamp_filter("", |bound| {
             TAG_EVENT_LINK_ROWS_SQL
                 .replace("{{timestamp_filter}}", bound)
+                .replace("{{obs_isolation_filter}}", OBS_ISOLATION_FILTER_SQL)
                 .replace("{{limit}}", &limit.to_string())
         })
         .into_sql();
@@ -181,6 +184,7 @@ pub(crate) fn tag_values_sql(
         .scan_with_timestamp_filter("", |bound| {
             TAG_VALUES_SQL
                 .replace("{{timestamp_filter}}", bound)
+                .replace("{{obs_isolation_filter}}", OBS_ISOLATION_FILTER_SQL)
                 .replace("{{tag_expr}}", &tag_expr)
                 .replace("{{limit}}", &limit.to_string())
         })
@@ -276,6 +280,7 @@ fn compile_trace_scan_sql(
             template
                 .replace("{{trace_id_prefix}}", &trace_id_prefix)
                 .replace("{{timestamp_filter}}", bound)
+                .replace("{{obs_isolation_filter}}", OBS_ISOLATION_FILTER_SQL)
                 .replace("{{default_observation_filter}}", default_observation_filter)
                 .replace("{{filter_extra_columns}}", &filter_extra_columns)
                 .replace("{{row_predicate}}", &row_predicate)
@@ -984,9 +989,14 @@ mod tests {
         assert!(sql.contains("WHEN 'SERVER' THEN 'server'"), "{sql}");
         assert!(sql.contains("= 'server'"), "{sql}");
         let filter = sql.split("matching_traces").next().unwrap_or(sql);
+        let filter_select = filter.split("FROM traces").next().unwrap_or(filter);
         assert!(
-            !filter.contains("attributes"),
-            "kind comparison must stay on span_kind: {filter}"
+            !filter_select.contains("attributes"),
+            "kind comparison must stay on span_kind without projecting attributes: {filter_select}"
+        );
+        assert!(
+            filter.contains("attributes['sp.obs.mode']"),
+            "filter_base must enforce §5.4 3-state sp.obs.mode isolation: {filter}"
         );
     }
 
@@ -1053,9 +1063,17 @@ mod tests {
                 .expect("outer SELECT boundary after WITH block");
             let qualification_sql = &sql[..outer_pos];
             let outer_select = &sql[outer_pos..];
+            let stripped_obs_mode = qualification_sql.replace(
+                "COALESCE(CAST(attributes['sp.obs.mode'] AS VARCHAR), 'legacy') = 'legacy'",
+                "",
+            );
             assert!(
-                !qualification_sql.contains("attributes"),
-                "qualification CTE must not project or read attributes/resource_attributes for scalar query {query}: {qualification_sql}"
+                !stripped_obs_mode.contains("attributes"),
+                "qualification CTE must not project or read non-obs-mode attributes/resource_attributes for scalar query {query}: {qualification_sql}"
+            );
+            assert!(
+                qualification_sql.contains("attributes['sp.obs.mode']"),
+                "qualification CTE must enforce §5.4 sp.obs.mode isolation for {query}: {qualification_sql}"
             );
             assert!(
                 !qualification_sql.contains("instrumentation_scope"),
@@ -1219,8 +1237,13 @@ mod tests {
             "statusMessage tag values must read the status_message column: {status_message_vals}"
         );
         assert!(
-            !status_message_vals.contains("attributes"),
-            "statusMessage tag values must not scan attribute maps: {status_message_vals}"
+            !status_message_vals.contains("attributes['statusMessage']")
+                && !status_message_vals.contains("resource_attributes['statusMessage']"),
+            "statusMessage tag values must read status_message column rather than statusMessage attribute maps: {status_message_vals}"
+        );
+        assert!(
+            status_message_vals.contains("attributes['sp.obs.mode']"),
+            "tag values query must enforce §5.4 3-state sp.obs.mode isolation: {status_message_vals}"
         );
 
         let inst_cmp = crate::compat::tempo::traceql::parse_traceql(
@@ -1262,5 +1285,215 @@ mod tests {
         )
         .expect("lookup sql");
         assert!(!lookup_sql.as_str().contains("strlen(e.value) <= 4096"));
+    }
+
+    #[test]
+    fn observation_queries_enforce_three_state_sp_obs_mode_isolation_in_duckdb() {
+        let conn = duckdb::Connection::open_in_memory().expect("open duckdb");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE traces (
+                session_id VARCHAR NOT NULL,
+                trace_id VARCHAR NOT NULL,
+                span_id VARCHAR NOT NULL,
+                parent_span_id VARCHAR,
+                app_id VARCHAR NOT NULL,
+                organization_id VARCHAR,
+                workspace_id VARCHAR,
+                message_type VARCHAR NOT NULL,
+                span_kind VARCHAR,
+                timestamp TIMESTAMP_NS NOT NULL,
+                end_timestamp TIMESTAMP_NS,
+                attributes MAP(VARCHAR, VARCHAR),
+                resource_attributes MAP(VARCHAR, VARCHAR),
+                instrumentation_scope MAP(VARCHAR, VARCHAR),
+                links VARCHAR,
+                events VARCHAR,
+                status_code VARCHAR,
+                status_message VARCHAR,
+                http_request_method VARCHAR,
+                http_request_path VARCHAR,
+                http_request_headers VARCHAR,
+                http_request_body VARCHAR,
+                http_response_status_code INTEGER,
+                http_response_headers VARCHAR,
+                http_response_body VARCHAR,
+                observation_type VARCHAR,
+                model_name VARCHAR,
+                model_provider VARCHAR,
+                user_id VARCHAR,
+                input_tokens BIGINT,
+                output_tokens BIGINT,
+                total_tokens BIGINT,
+                total_cost DOUBLE,
+                session_attr_id VARCHAR,
+                service_name VARCHAR,
+                agent_id VARCHAR,
+                agent_name VARCHAR,
+                record_category VARCHAR
+            );
+            -- 1) Pure observation span (record_category NULL, sp.obs.mode absent) -> VISIBLE
+            INSERT INTO traces VALUES (
+                'sess-1', '11111111111111111111111111111111', 'sp-pure-obs', NULL, 'svc-a', NULL, 'ws-1',
+                'GET /ok', 'Server', TIMESTAMP '2026-12-19 00:00:01', TIMESTAMP '2026-12-19 00:00:02',
+                MAP {}, MAP {'service.name': 'svc-a'}, MAP {}, '[]', '[]', 'OK', 'ok-msg',
+                'GET', '/ok', NULL, NULL, 200, NULL, NULL,
+                'span', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'svc-a', NULL, NULL, NULL
+            );
+            -- 2) Legacy recording span (record_category set, sp.obs.mode absent) -> VISIBLE
+            INSERT INTO traces VALUES (
+                'sess-1', '11111111111111111111111111111111', 'sp-legacy-null', NULL, 'svc-a', NULL, 'ws-1',
+                'GET /legacy1', 'Server', TIMESTAMP '2026-12-19 00:00:03', TIMESTAMP '2026-12-19 00:00:04',
+                MAP {}, MAP {'service.name': 'svc-a'}, MAP {}, '[]', '[]', 'OK', 'legacy-null-msg',
+                'GET', '/legacy1', NULL, NULL, 200, NULL, NULL,
+                'span', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'svc-a', NULL, NULL, 'Servlet'
+            );
+            -- 3) Legacy recording span (sp.obs.mode = 'legacy') -> VISIBLE
+            INSERT INTO traces VALUES (
+                'sess-1', '11111111111111111111111111111111', 'sp-legacy-explicit', NULL, 'svc-a', NULL, 'ws-1',
+                'GET /legacy2', 'Server', TIMESTAMP '2026-12-19 00:00:05', TIMESTAMP '2026-12-19 00:00:06',
+                MAP {'sp.obs.mode': 'legacy'}, MAP {'service.name': 'svc-a'}, MAP {}, '[]', '[]', 'OK', 'legacy-explicit-msg',
+                'GET', '/legacy2', NULL, NULL, 200, NULL, NULL,
+                'span', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'svc-a', NULL, NULL, 'Servlet'
+            );
+            -- 4) Phase 2 direct_obs recording row -> MUST BE EXCLUDED (SB-P0-01)
+            INSERT INTO traces VALUES (
+                'sess-1', '11111111111111111111111111111111', 'sp-direct-obs', NULL, 'svc-a', NULL, 'ws-1',
+                'GET /direct', 'Server', TIMESTAMP '2026-12-19 00:00:07', TIMESTAMP '2026-12-19 00:00:08',
+                MAP {'sp.obs.mode': 'direct_obs'}, MAP {'service.name': 'svc-a'}, MAP {}, '[]', '[]', 'OK', 'direct-obs-msg',
+                'GET', '/direct', NULL, NULL, 200, NULL, NULL,
+                'span', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'svc-a', NULL, NULL, 'Servlet'
+            );
+            -- 5) Phase 2 obs_disabled recording row -> MUST BE EXCLUDED (SB-P0-01)
+            INSERT INTO traces VALUES (
+                'sess-1', '11111111111111111111111111111111', 'sp-obs-disabled', NULL, 'svc-a', NULL, 'ws-1',
+                'GET /disabled', 'Server', TIMESTAMP '2026-12-19 00:00:09', TIMESTAMP '2026-12-19 00:00:10',
+                MAP {'sp.obs.mode': 'obs_disabled'}, MAP {'service.name': 'svc-a'}, MAP {}, '[]', '[]', 'OK', 'obs-disabled-msg',
+                'GET', '/disabled', NULL, NULL, 200, NULL, NULL,
+                'span', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'svc-a', NULL, NULL, 'Servlet'
+            );
+            -- 6) Invalid/unknown sp.obs.mode -> MUST BE EXCLUDED fail-closed
+            INSERT INTO traces VALUES (
+                'sess-1', '11111111111111111111111111111111', 'sp-unknown-mode', NULL, 'svc-a', NULL, 'ws-1',
+                'GET /unknown', 'Server', TIMESTAMP '2026-12-19 00:00:11', TIMESTAMP '2026-12-19 00:00:12',
+                MAP {'sp.obs.mode': 'LEGACY'}, MAP {'service.name': 'svc-a'}, MAP {}, '[]', '[]', 'OK', 'unknown-msg',
+                'GET', '/unknown', NULL, NULL, 200, NULL, NULL,
+                'span', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'svc-a', NULL, NULL, 'Servlet'
+            );
+            "#,
+        )
+        .expect("seed traces");
+
+        let start_ns = chrono::DateTime::parse_from_rfc3339("2026-12-19T00:00:00Z")
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let end_ns = chrono::DateTime::parse_from_rfc3339("2026-12-19T00:01:00Z")
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let empty = BTreeMap::new();
+        let expected_spans = vec!["sp-pure-obs", "sp-legacy-null", "sp-legacy-explicit"];
+
+        // 1) Tempo unfiltered search scan
+        let search_sql = trace_scan_sql(
+            TraceScanParams {
+                tags: &empty,
+                selector: None,
+                min_duration_ns: None,
+                max_duration_ns: None,
+                start_ns: Some(start_ns),
+                end_ns: Some(end_ns),
+                limit: 20,
+            },
+            None,
+        )
+        .expect("search sql");
+        let mut stmt = conn.prepare(search_sql.as_str()).expect("prep search");
+        let got_search: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .expect("query search")
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(got_search, expected_spans);
+
+        // 2) Tempo trace lookup by ID (trace_id = Some) MUST ALSO enforce isolation!
+        let lookup_sql = trace_scan_sql(
+            TraceScanParams {
+                tags: &empty,
+                selector: None,
+                min_duration_ns: None,
+                max_duration_ns: None,
+                start_ns: Some(start_ns),
+                end_ns: Some(end_ns),
+                limit: 20,
+            },
+            Some("11111111111111111111111111111111"),
+        )
+        .expect("lookup sql");
+        let mut stmt = conn.prepare(lookup_sql.as_str()).expect("prep lookup");
+        let got_lookup: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .expect("query lookup")
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(got_lookup, expected_spans);
+
+        // 3) Tempo tag_values MUST NOT expose status_message from direct_obs / obs_disabled rows!
+        let tv_sql = tag_values_sql("statusMessage", Some(start_ns), Some(end_ns), 50)
+            .expect("tag_values sql");
+        let mut stmt = conn.prepare(tv_sql.as_str()).expect("prep tv");
+        let got_tv: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .expect("query tv")
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            got_tv,
+            vec!["legacy-explicit-msg", "legacy-null-msg", "ok-msg"]
+        );
+
+        // 4) Telemetry details_spans MUST enforce 3-state isolation
+        let details = crate::sql::telemetry::compile_details_sql(
+            &crate::sql::telemetry::TelemetryDetailsTarget {
+                kind: "trace".to_string(),
+                id: "11111111111111111111111111111111".to_string(),
+            },
+            &crate::sql::telemetry::TelemetryTimeRange {
+                from: "2026-12-19T00:00:00Z".to_string(),
+                to: "2026-12-19T00:01:00Z".to_string(),
+            },
+            50,
+        )
+        .expect("details sql");
+        let mut stmt = conn.prepare(&details.spans).expect("prep details");
+        let got_details: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(2))
+            .expect("query details")
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(got_details, expected_spans);
+
+        // 5) Telemetry trace search MUST count only the 3 visible spans
+        let trace_search = crate::sql::telemetry::compile_search_sql(
+            &crate::sql::telemetry::TelemetrySearchRequest {
+                version: 1,
+                scope: crate::sql::telemetry::TelemetrySearchScope::Traces,
+                time_range: Some(crate::sql::telemetry::TelemetryTimeRange {
+                    from: "2026-12-19T00:00:00Z".to_string(),
+                    to: "2026-12-19T00:01:00Z".to_string(),
+                }),
+                filter: None,
+                columns: vec![],
+                sort: vec![],
+                limit: Some(20),
+                cursor: None,
+            },
+        )
+        .expect("trace search sql");
+        let span_count: i64 = conn
+            .query_row(&trace_search, [], |r| r.get(6))
+            .expect("query trace search");
+        assert_eq!(span_count, 3);
     }
 }

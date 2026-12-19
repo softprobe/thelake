@@ -125,6 +125,9 @@ fn record_tag(map: &mut HashMap<String, (i64, i16)>, key: &str, ts_ns: i64, sour
 pub fn fold_tag_entries(batches: &[Vec<Span>]) -> Vec<TagEntry> {
     let mut map: HashMap<String, (i64, i16)> = HashMap::new();
     for span in batches.iter().flatten() {
+        if !crate::models::span::is_observation_visible_span(span) {
+            continue;
+        }
         let ts_ns = crate::models::event_time::to_ns(span.timestamp);
         for key in span.attributes.keys() {
             if key != INSTRUMENTATION_SCOPE_ATTRIBUTE && key != LINKS_ATTRIBUTE {
@@ -223,6 +226,9 @@ fn record_value(
 pub fn fold_tag_values(batches: &[Vec<Span>]) -> Vec<TagValueEntry> {
     let mut map: HashMap<(String, String), (i64, i16)> = HashMap::new();
     for span in batches.iter().flatten() {
+        if !crate::models::span::is_observation_visible_span(span) {
+            continue;
+        }
         let ts_ns = crate::models::event_time::to_ns(span.timestamp);
         for (key, value) in &span.attributes {
             if key != INSTRUMENTATION_SCOPE_ATTRIBUTE && key != LINKS_ATTRIBUTE {
@@ -1306,5 +1312,50 @@ mod tests {
             .unwrap();
         let refreshed = reader.list_values("custom.tag", 10_000, 10).await.unwrap();
         assert_eq!(refreshed, vec![listed[0].clone()]);
+    }
+
+    #[test]
+    fn fold_tag_entries_and_values_enforce_three_state_sp_obs_mode_isolation() {
+        let make_span = |id: &str, mode: Option<&str>, secret_key: &str, secret_val: &str| {
+            let mut s = span_at(id, 100);
+            s.app_id = format!("svc-{id}");
+            s.attributes
+                .insert(secret_key.to_string(), secret_val.to_string());
+            if let Some(m) = mode {
+                s.attributes.insert("sp.obs.mode".to_string(), m.to_string());
+            }
+            s
+        };
+
+        let batch = vec![
+            make_span("obs", None, "visible.obs.tag", "obs-val"),
+            make_span("legacy", Some("legacy"), "visible.legacy.tag", "legacy-val"),
+            make_span("direct", Some("direct_obs"), "hidden.direct.tag", "direct-val"),
+            make_span("disabled", Some("obs_disabled"), "hidden.disabled.tag", "disabled-val"),
+            make_span("empty", Some(""), "hidden.empty.tag", "empty-val"),
+            make_span("upper", Some("LEGACY"), "hidden.upper.tag", "upper-val"),
+        ];
+
+        let tag_names: Vec<String> = fold_tag_entries(&[batch.clone()])
+            .into_iter()
+            .map(|e| e.tag)
+            .collect();
+        assert!(tag_names.contains(&"visible.obs.tag".to_string()));
+        assert!(tag_names.contains(&"visible.legacy.tag".to_string()));
+        assert!(!tag_names.contains(&"hidden.direct.tag".to_string()));
+        assert!(!tag_names.contains(&"hidden.disabled.tag".to_string()));
+        assert!(!tag_names.contains(&"hidden.empty.tag".to_string()));
+        assert!(!tag_names.contains(&"hidden.upper.tag".to_string()));
+
+        let tag_vals: Vec<(String, String)> = fold_tag_values(&[batch])
+            .into_iter()
+            .map(|e| (e.tag, e.value))
+            .collect();
+        assert!(tag_vals.contains(&("visible.obs.tag".to_string(), "obs-val".to_string())));
+        assert!(tag_vals.contains(&("visible.legacy.tag".to_string(), "legacy-val".to_string())));
+        assert!(!tag_vals.iter().any(|(k, _)| k.starts_with("hidden.")));
+        assert!(!tag_vals
+            .iter()
+            .any(|(k, v)| k == "service.name" && (v == "svc-direct" || v == "svc-disabled")));
     }
 }

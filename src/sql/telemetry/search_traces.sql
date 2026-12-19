@@ -20,6 +20,7 @@ WITH window_spans AS (
     FROM traces
     WHERE {{where_prefix}}{{timestamp_filter}}
       AND COALESCE({{observation_type}}, '') <> 'recording'
+      AND COALESCE(CAST(attributes['sp.obs.mode'] AS VARCHAR), 'legacy') = 'legacy'
 ),
 grouped_traces AS (
     SELECT

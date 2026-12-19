@@ -21,6 +21,9 @@ const SESSION_SEARCH_SQL: &str = include_str!("session_search.sql");
 const TRACE_SUMMARY_SQL: &str = include_str!("trace_summary.sql");
 const TRACE_SPANS_SQL: &str = include_str!("trace_spans.sql");
 const SPAN_SEARCH_SQL: &str = include_str!("span_search.sql");
+const SPAN_DETAIL_SQL: &str = include_str!("span_detail.sql");
+const SCORES_FOR_SPAN_SQL: &str = include_str!("scores_for_span.sql");
+const SCORES_FOR_TRACE_SQL: &str = include_str!("scores_for_trace.sql");
 
 pub const DEFAULT_SEARCH_LIMIT: usize = 50;
 pub const DEFAULT_TRACE_LIMIT: usize = 100;
@@ -389,12 +392,13 @@ pub fn compile_span_detail_sql(
 ) -> Result<String, String> {
     let window = QueryWindow::try_new(from, to)?;
     let sid = sql_string_literal(span_id);
+    let projection = observation_projection(true);
     Ok(window
         .scan_with_timestamp_filter("", |bound| {
-            format!(
-                "SELECT {projection} FROM traces WHERE span_id = {sid} AND {bound} LIMIT 1",
-                projection = observation_projection(true),
-            )
+            SPAN_DETAIL_SQL
+                .replace("{{projection}}", &projection)
+                .replace("{{span_id}}", &sid)
+                .replace("{{timestamp_filter}}", bound)
         })
         .into_sql())
 }
@@ -535,7 +539,11 @@ fn session_score_window(
 /// Recording spans share `session_id` with LLM work but must not inflate
 /// session list / detail LLM aggregates or crowd out conversation traces.
 fn exclude_recording_observation_sql() -> String {
-    format!("COALESCE({}, '') <> 'recording'", expr_observation_type())
+    format!(
+        "COALESCE({}, '') <> 'recording' AND {}",
+        expr_observation_type(),
+        crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL
+    )
 }
 
 pub fn compile_scores_for_span_sql(
@@ -545,12 +553,15 @@ pub fn compile_scores_for_span_sql(
 ) -> Result<String, String> {
     let window = QueryWindow::try_new(from, to)?;
     let sid = sql_string_literal(span_id);
+    let cols = score_columns("CAST(metadata AS JSON)");
+    let traces_bound = window.timestamp_filter_sql("traces.");
     Ok(window
         .scan_with_timestamp_filter("", |bound| {
-            format!(
-                "SELECT {cols} FROM scores WHERE span_id = {sid} AND {bound} ORDER BY timestamp DESC, score_id DESC",
-                cols = score_columns("CAST(metadata AS JSON)"),
-            )
+            SCORES_FOR_SPAN_SQL
+                .replace("{{score_columns}}", &cols)
+                .replace("{{span_id}}", &sid)
+                .replace("{{timestamp_filter}}", bound)
+                .replace("{{traces_timestamp_filter}}", &traces_bound)
         })
         .into_sql())
 }
@@ -562,15 +573,13 @@ pub fn compile_scores_for_trace_sql(
 ) -> Result<String, String> {
     let window = QueryWindow::try_new(from, to)?;
     let tid = sql_string_literal(trace_id);
+    let cols = score_columns("CAST(metadata AS JSON)");
     Ok(window
         .scan_with_timestamp_filter("", |bound| {
-            let identity = format!(
-                "(trace_id = {tid} OR span_id IN (SELECT span_id FROM traces WHERE trace_id = {tid} AND {bound}))"
-            );
-            format!(
-                "SELECT {cols} FROM scores WHERE {identity} AND {bound} ORDER BY timestamp DESC, score_id DESC",
-                cols = score_columns("CAST(metadata AS JSON)"),
-            )
+            SCORES_FOR_TRACE_SQL
+                .replace("{{score_columns}}", &cols)
+                .replace("{{trace_id}}", &tid)
+                .replace("{{timestamp_filter}}", bound)
         })
         .into_sql())
 }
@@ -1341,5 +1350,83 @@ mod tests {
             sql.contains("WHERE session_id = 'ses_direct'"),
             "expected direct session_id predicate for Parquet/DuckLake pruning, got: {sql}"
         );
+    }
+
+    #[test]
+    fn scores_for_trace_excludes_scores_attached_to_hidden_sp_obs_mode_spans_in_duckdb() {
+        let conn = duckdb::Connection::open_in_memory().expect("open duckdb");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE traces (
+                trace_id VARCHAR,
+                span_id VARCHAR,
+                timestamp TIMESTAMP_NS,
+                attributes VARIANT
+            );
+            CREATE TABLE scores (
+                score_id VARCHAR,
+                timestamp TIMESTAMP_NS,
+                trace_id VARCHAR,
+                span_id VARCHAR,
+                session_id VARCHAR,
+                name VARCHAR,
+                data_type VARCHAR,
+                numeric_value DOUBLE,
+                string_value VARCHAR,
+                boolean_value BOOLEAN,
+                source VARCHAR,
+                comment VARCHAR,
+                config_id VARCHAR,
+                author_id VARCHAR,
+                metadata VARIANT
+            );
+            INSERT INTO traces VALUES
+              ('tr-mix', 'sp-vis', TIMESTAMP_NS '2026-07-18 12:00:00', JSON '{}'::VARIANT),
+              ('tr-mix', 'sp-hid', TIMESTAMP_NS '2026-07-18 12:00:01', JSON '{"sp.obs.mode": "obs_disabled"}'::VARIANT),
+              ('tr-mix', 'sp-hid-old', TIMESTAMP_NS '2026-07-17 12:00:00', JSON '{"sp.obs.mode": "obs_disabled"}'::VARIANT);
+            INSERT INTO scores VALUES
+              ('sc-trace', TIMESTAMP_NS '2026-07-18 12:00:02', 'tr-mix', NULL, NULL, 'q', 'NUMERIC', 1.0, NULL, NULL, 'API', NULL, NULL, NULL, JSON '{}'::VARIANT),
+              ('sc-vis-both', TIMESTAMP_NS '2026-07-18 12:00:03', 'tr-mix', 'sp-vis', NULL, 'q', 'NUMERIC', 1.0, NULL, NULL, 'API', NULL, NULL, NULL, JSON '{}'::VARIANT),
+              ('sc-vis-span', TIMESTAMP_NS '2026-07-18 12:00:04', NULL, 'sp-vis', NULL, 'q', 'NUMERIC', 1.0, NULL, NULL, 'API', NULL, NULL, NULL, JSON '{}'::VARIANT),
+              ('sc-hid-both', TIMESTAMP_NS '2026-07-18 12:00:05', 'tr-mix', 'sp-hid', NULL, 'q', 'NUMERIC', 0.0, NULL, NULL, 'API', NULL, NULL, NULL, JSON '{}'::VARIANT),
+              ('sc-hid-span', TIMESTAMP_NS '2026-07-18 12:00:06', NULL, 'sp-hid', NULL, 'q', 'NUMERIC', 0.0, NULL, NULL, 'API', NULL, NULL, NULL, JSON '{}'::VARIANT),
+              ('sc-hid-old-span', TIMESTAMP_NS '2026-07-18 12:00:07', 'tr-mix', 'sp-hid-old', NULL, 'q', 'NUMERIC', 0.0, NULL, NULL, 'API', NULL, NULL, NULL, JSON '{}'::VARIANT),
+              ('sc-other-trace-same-span-id', TIMESTAMP_NS '2026-07-18 12:00:08', 'tr-other', 'sp-vis', NULL, 'q', 'NUMERIC', 0.0, NULL, NULL, 'API', NULL, NULL, NULL, JSON '{}'::VARIANT);
+            "#,
+        )
+        .expect("seed");
+        let from = Utc.with_ymd_and_hms(2026, 7, 18, 0, 0, 0).unwrap();
+        let to = Utc.with_ymd_and_hms(2026, 7, 19, 0, 0, 0).unwrap();
+        let sql = compile_scores_for_trace_sql("tr-mix", from, to).expect("scores sql");
+        let mut stmt = conn.prepare(&sql).expect("prepare");
+        let mut ids: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>("score_id"))
+            .expect("query")
+            .map(|r| r.unwrap())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["sc-trace", "sc-vis-both", "sc-vis-span"]);
+
+        let span_sql = compile_scores_for_span_sql("sp-vis", from, to).expect("span scores sql");
+        let mut span_stmt = conn.prepare(&span_sql).expect("prepare span scores");
+        let mut span_ids: Vec<String> = span_stmt
+            .query_map([], |r| r.get::<_, String>("score_id"))
+            .expect("query span scores")
+            .map(|r| r.unwrap())
+            .collect();
+        span_ids.sort();
+        assert_eq!(span_ids, vec!["sc-vis-both", "sc-vis-span"]);
+
+        let hidden_span_sql =
+            compile_scores_for_span_sql("sp-hid", from, to).expect("hidden span scores sql");
+        let mut hidden_stmt = conn
+            .prepare(&hidden_span_sql)
+            .expect("prepare hidden span scores");
+        let hidden_ids: Vec<String> = hidden_stmt
+            .query_map([], |r| r.get::<_, String>("score_id"))
+            .expect("query hidden span scores")
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(hidden_ids.is_empty());
     }
 }

@@ -48,6 +48,27 @@ pub use schema::{
 
 const USAGE_LEAF_CTE_SQL: &str = include_str!("usage_leaf_cte.sql");
 
+/// Spec B §5.4 3-state mixed-fleet observation isolation predicate (`SB-P0-01`).
+///
+/// Works on both base `traces` (without promoted `record_category`) and
+/// `mocker-v1`-promoted `traces`: pure observation spans (`sp.obs.mode` absent)
+/// and legacy recording spans (`sp.obs.mode` absent or exact `'legacy'`) pass,
+/// while Phase 2 `direct_obs`, `obs_disabled`, empty, case-variant, or unknown
+/// non-legacy recording rows are strictly excluded fail-closed.
+pub const MIXED_FLEET_OBS_ISOLATION_SQL: &str =
+    "COALESCE(CAST(attributes['sp.obs.mode'] AS VARCHAR), 'legacy') = 'legacy'";
+
+/// Schema-aware variant of [`MIXED_FLEET_OBS_ISOLATION_SQL`] when the caller
+/// knows whether the promoted `record_category` column is present on `traces`.
+/// Matches Spec B §5.4 verbatim (`SB-P0-01`).
+pub fn mixed_fleet_obs_isolation_sql(has_record_category_column: bool) -> &'static str {
+    if has_record_category_column {
+        "(record_category IS NULL OR COALESCE(CAST(attributes['sp.obs.mode'] AS VARCHAR), 'legacy') = 'legacy')"
+    } else {
+        MIXED_FLEET_OBS_ISOLATION_SQL
+    }
+}
+
 pub(crate) fn render_usage_leaf_ctes(scope_col: &str, dedup_order_col: &str) -> String {
     USAGE_LEAF_CTE_SQL
         .replace("{{scope_col}}", scope_col)

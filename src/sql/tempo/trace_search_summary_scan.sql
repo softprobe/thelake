@@ -4,7 +4,7 @@ WITH filter_base AS (
         CAST(epoch_ns(timestamp) AS BIGINT) AS start_time_unix_nano,
         CAST(epoch_ns(end_timestamp) AS BIGINT) AS end_time_unix_nano{{filter_extra_columns}}
     FROM traces
-    WHERE {{trace_id_prefix}}{{timestamp_filter}}{{default_observation_filter}}
+    WHERE {{trace_id_prefix}}{{timestamp_filter}}{{obs_isolation_filter}}{{default_observation_filter}}
 ),
 matching_traces AS (
     SELECT DISTINCT trace_id
@@ -14,7 +14,7 @@ matching_traces AS (
 qualified_traces AS (
     SELECT trace_id
     FROM traces
-    WHERE {{trace_id_prefix}}{{timestamp_filter}}{{default_observation_filter}}
+    WHERE {{trace_id_prefix}}{{timestamp_filter}}{{obs_isolation_filter}}{{default_observation_filter}}
       AND trace_id IN (SELECT trace_id FROM matching_traces)
     GROUP BY trace_id
     HAVING {{duration_predicate}}
@@ -44,7 +44,7 @@ SELECT
     session_attr_id,
     service_name
 FROM traces
-WHERE {{trace_id_prefix}}{{timestamp_filter}}{{default_observation_filter}}
+WHERE {{trace_id_prefix}}{{timestamp_filter}}{{obs_isolation_filter}}{{default_observation_filter}}
   AND trace_id IN (SELECT trace_id FROM qualified_traces)
 ORDER BY trace_id ASC, start_time_unix_nano ASC, span_id ASC
 LIMIT {{cap}}
