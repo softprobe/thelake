@@ -7,7 +7,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from itertools import groupby
 
-from .occurrences import Plan, day
+from .occurrences import Plan, allowed, day
 from .ontology import Invalid
 
 
@@ -15,21 +15,27 @@ def norm(name):
     return " ".join(re.findall(r"\w+", name.casefold()))
 
 
-def sport(name):
-    # Resolve simple English activity forms without merging unrelated event names.
-    key = re.sub(r"^(?:play|playing) | competitive(?:ly)?$", "", norm(name))
-    if key.endswith("ing") and len(key) > 5:
-        key = key[:-3]
-        if key[-1] == key[-2]:
-            key = key[:-1]
-    return key
-
-
-def calculation(rows, plan, as_of):
+def calculation(rows, plan, as_of, definition):
     if not isinstance(plan, Plan):
         raise Invalid("invalid event query")
-    if plan.mode == "search" or plan.kind == "statement":
+    concept = definition.get("concepts", {}).get(plan.kind)
+    if plan.kind != "statement" and not concept:
+        raise Invalid("undeclared concept")
+    if plan.mode == "search":
         return None
+    if not allowed(plan, concept):
+        raise Invalid("undeclared query")
+
+    def label(name):
+        if concept["identity"] == "name":
+            return name.strip()
+        key = norm(name)
+        for prefix in concept["strip_prefix"]:
+            key = key.removeprefix(norm(prefix) + " ")
+        for suffix in concept["strip_suffix"]:
+            key = key.removesuffix(" " + norm(suffix))
+        return concept["aliases"].get(key, key)
+
     entries = []
     for r in sorted(rows, key=lambda r: (r["valid_from"], r["known_from"], r["id"])):
         v = json.loads(r["value"])
@@ -45,24 +51,35 @@ def calculation(rows, plan, as_of):
 
     if not entries:
         return None
-    if plan.mode == "count" and plan.kind == "competition":
-        activities = {sport(v["name"]): v["name"] for v, _ in entries}
+    if plan.mode == "count":
+        values = {label(v["name"]): v["name"] for v, _ in entries}
         return result(
-            f"{len(activities)} distinct competitive sports: "
-            + ", ".join(activities.values()),
+            f"{len(values)} distinct {plan.kind} labels: " + ", ".join(values.values()),
             entries,
         )
-    if plan.mode == "total" and plan.kind == "fundraiser":
+    if plan.mode == "total":
+        unit = concept["currency"]
+        exact = concept["identity"] == "name"
         groups = defaultdict(list)
         for v, r in entries:
-            beneficiary = re.sub(r"^(?:(?:the|a|an|local) )+", "", norm(v["name"]))
-            groups[(r["task_id"], beneficiary)].append((v, r))
+            if v.get("currency") != unit:
+                return result("Conflicting units. Total unknown.", entries)
+            groups[("" if exact else r["task_id"], label(v["name"]))].append((v, r))
         total = Decimal(0)
         lower = False
         count = 0
         ambiguous = False
         for observations in groups.values():
-            # Repeated support for a beneficiary is not proof of a second event.
+            if exact:
+                amounts = {Decimal(v["amount"]) for v, _ in observations}
+                if len(amounts) != 1 or any(v["lower"] for v, _ in observations):
+                    return result(
+                        "Conflicting or imprecise amounts. Total unknown.", entries
+                    )
+                total += amounts.pop()
+                count += 1
+                continue
+            # Repeated support for a label is not proof of a second event.
             days = {v["day"] for v, _ in observations if v["day"]}
             if len(days) > 1 and any(not v["day"] for v, _ in observations):
                 return result("Unknown total: unresolved event dates.", entries)
@@ -82,33 +99,27 @@ def calculation(rows, plan, as_of):
                 lower |= any(v["lower"] for v, _ in group)
         if ambiguous:
             return result(
-                f"Exact total unknown. At least ${total} was reported across {count} distinct beneficiary/date groups. Some reports may describe the same event.",
+                f"Exact total unknown. At least {unit} {total} was reported across {count} distinct label/date groups. Some reports may describe the same event.",
                 entries,
             )
         return result(
-            f"Reported fundraising total: {'at least ' if lower else ''}${total} across {count} events.",
+            f"Reported total: {'at least ' if lower else ''}{unit} {total} across {count} event{'s' if count != 1 else ''}.",
             entries,
         )
 
     def named(name):
-        def label(value):
-            key = re.sub(r"^(?:the|an|a) ", "", norm(value))
-            if plan.kind == "routine":
-                key = re.sub(r"^(?:play|playing) | sessions?$", "", key)
-            return key
-
         key = label(name)
         return [(v, r) for v, r in entries if key and label(v["name"]) == key]
 
-    if plan.mode in ("compare", "latest") and plan.kind in ("routine", "move"):
-        candidates = named(plan.name) if plan.kind == "routine" else entries
+    if plan.mode in ("compare", "latest"):
+        candidates = named(plan.name) if concept["periodic"] else entries
         scoped = [pair for pair in candidates if pair[1]["task_id"]]
         states = []
         for _, batch in groupby(
             scoped or candidates, key=lambda pair: pair[1]["known_from"]
         ):
             alternatives = list(batch)
-            keys = {v.get("frequency", norm(v["name"])) for v, _ in alternatives}
+            keys = {v.get("frequency", label(v["name"])) for v, _ in alternatives}
             if len(keys) > 1:
                 return result(
                     "Conflicting states within a report. Current state unknown.",
@@ -129,9 +140,9 @@ def calculation(rows, plan, as_of):
                 "P1D": "daily",
                 "P1M": "monthly",
             }
-            if plan.kind == "routine":
+            if concept["periodic"]:
                 return f"{v['name']} {freq[v['frequency']]} ({r['content']})"
-            return f"{v['who'] or 'User'} moved to {v['name']} (reported {day(r['valid_from'])})"
+            return f"{v['who'] or 'User'} reported {v['name']} (reported {day(r['valid_from'])})"
 
         texts = [describe(*group[-1]) for _, group in selected]
         current = "Current: " + texts[-1]
@@ -143,7 +154,7 @@ def calculation(rows, plan, as_of):
                 + current
             )
         return result(current, [pair for _, group in selected for pair in group])
-    if plan.mode == "elapsed" and plan.kind in ("occurrence", "acquisition"):
+    if plan.mode == "elapsed":
 
         def last(name):
             matches = named(name)

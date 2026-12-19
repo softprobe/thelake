@@ -12,6 +12,7 @@ from rdflib import BNode, Graph, Literal, Namespace, URIRef
 from rdflib.compare import isomorphic
 from rdflib.namespace import OWL, RDF, RDFS, SH, SKOS
 
+from .concepts import Concept
 from .ontology import Closed, Invalid, digest
 
 S = Namespace("https://schema.org/")
@@ -50,11 +51,22 @@ class Profile(Closed):
     ]
     vocabulary: str
     shapes: str
+    concepts: dict[str, Concept] | None = None
 
     @model_validator(mode="after")
     def validate_documents(self):
         if not self.name.strip() or not self.version.strip():
             raise ValueError("missing profile identity")
+        if self.concepts is not None:
+            if self.root != str(S.Claim) or not 1 <= len(self.concepts) <= 64:
+                raise ValueError(
+                    "concepts require a Claim profile with 1 to 64 concepts"
+                )
+            if any(
+                not k.isidentifier() or len(k) > 64 or k == "statement"
+                for k in self.concepts
+            ):
+                raise ValueError("invalid concept key")
         vocabulary = turtle(self.vocabulary)
         for subject, predicate, target in vocabulary:
             if predicate in {
@@ -184,6 +196,17 @@ class Interpretation:
     excluded: bool
 
 
+def check_shapes(graph, profile):
+    valid, _, _ = validate(
+        graph,
+        shacl_graph=turtle(profile["shapes"]),
+        inference="none",
+        advanced=False,
+    )
+    if not valid:
+        raise Invalid("SHACL validation failed")
+
+
 def validate_batch(job, proposals):
     if not isinstance(proposals, list) or len(proposals) > 64:
         raise Invalid("expected a bounded list of graphs")
@@ -222,14 +245,7 @@ def validate_batch(job, proposals):
         roots = list(graph.subjects(RDF.type, URIRef(profile["root"])))
         if len(roots) != 1:
             raise Invalid("one root per revision required")
-        valid, _, _ = validate(
-            graph,
-            shacl_graph=turtle(profile["shapes"]),
-            inference="none",
-            advanced=False,
-        )
-        if not valid:
-            raise Invalid("SHACL validation failed")
+        check_shapes(graph, profile)
         if travel:
             codes = list(graph.objects(None, S.iataCode))
             if len(codes) != 1 or not re.fullmatch("[A-Z]{3}", str(codes[0])):
@@ -286,8 +302,11 @@ def materialize(record, job, rid):
         def node(term):
             if not isinstance(term, BNode):
                 return term
+            if job.ontology.get("concepts"):
+                # Each compiled claim uses a distinct stable blank node per role.
+                return iri(job.workspace, "node", rid, str(term))
             kind = str(next(record.graph.objects(term, RDF.type)))
-            if kind == str(S.Airport):
+            if job.ontology["root"] == str(S.WantAction) and kind == str(S.Airport):
                 return iri(job.workspace, "airport", record.value)
             return iri(
                 job.workspace,
@@ -298,5 +317,7 @@ def materialize(record, job, rid):
             )
 
         graph.add((node(s), p, node(o)))
+    if job.ontology["root"] == str(S.Claim):
+        check_shapes(graph, job.ontology)
     inferred = entail(graph, turtle(job.ontology["vocabulary"]))
     return graph, inferred

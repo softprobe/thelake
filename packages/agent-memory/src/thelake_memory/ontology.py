@@ -96,7 +96,7 @@ def validate_profile(data):
     if isinstance(data, dict) and data.get("specVersion") == "blackbox.ontology.v2":
         from .rdf import Profile
 
-        return Profile.model_validate(data).model_dump()
+        return Profile.model_validate(data).model_dump(exclude_none=True)
     return Ontology.model_validate(data).model_dump(by_alias=True)
 
 

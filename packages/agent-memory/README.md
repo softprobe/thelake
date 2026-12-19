@@ -120,3 +120,9 @@ if "calculation" in result:
 ```
 
 Current and previous states follow the order of source reports. Task-specific states take precedence over the default. Distinct participation and totals consider all applicable evidence across the default and requested task. Same-source conflicts, ambiguous recurrences and unknown occurrence dates cannot establish an exact answer. The profile handles English, explicit dollar amounts and a small set of calendar expressions. It normalizes activity labels locally. Identifier equivalence across organizations, currency conversions, full capture and exhaustive event identity resolution are outside this profile.
+
+### Versioned concept mappings
+
+A Claim profile can declare a `concepts` mapping. Each entry supplies its RDF class, participant and name properties, optional target class, typed capabilities and query operations. The mapping keys are the allowed `Claim.kind` and `Plan.kind` values for that installed build. The built-in `statement` preserves attributed source text. Field names and predicates come from the profile. Always load the same definition on every writer and reader. The name and version are immutable across edits, including extraction examples.
+
+Use `load_ontology`, `Store.install`, `process_one` and a scoped reader. A transaction ID is a stronger identity than its amount. Declare identity by name for stable identifiers and by name and day for dated observations. The total operator keeps conflicting values and currency units unresolved. Additional domain semantics require explicit operators. See the [finance example](https://github.com/softprobe/blackbox/blob/agent-storage/memory/examples/finance.yaml).

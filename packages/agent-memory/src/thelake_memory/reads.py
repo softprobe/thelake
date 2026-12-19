@@ -428,7 +428,7 @@ class Reads:
 
                 if not rdf or definition["root"] != str(S.Claim):
                     raise Invalid("event plan requires claim profile")
-                computed = calculation(rows, plan, as_of)
+                computed = calculation(rows, plan, as_of, definition)
                 if not computed and plan.focus != "both":
                     rows = [
                         r

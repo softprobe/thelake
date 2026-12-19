@@ -23,6 +23,38 @@ shapes: |
   @prefix sh: <http://www.w3.org/ns/shacl#> .
   [] a sh:NodeShape ; sh:targetClass s:Claim ;
     sh:property [ sh:path s:text ; sh:minCount 1 ] .
+concepts:
+  routine:
+    type: https://schema.org/Event
+    role: https://schema.org/attendee
+    periodic: true
+    queries: [latest,compare]
+    strip_suffix: [sessions]
+  move:
+    type: https://schema.org/MoveAction
+    role: https://schema.org/agent
+    label: https://schema.org/toLocation
+    target: https://schema.org/Place
+    queries: [latest,compare]
+  competition:
+    type: https://schema.org/SportsEvent
+    role: https://schema.org/competitor
+    label: https://schema.org/sport
+    require: [competed]
+    queries: [count]
+  fundraiser:
+    type: https://schema.org/Event
+    role: https://schema.org/attendee
+    currency: '$'
+    queries: [total]
+  acquisition:
+    type: https://schema.org/ReceiveAction
+    role: https://schema.org/agent
+    queries: [elapsed]
+  occurrence:
+    type: https://schema.org/Event
+    role: https://schema.org/attendee
+    queries: [elapsed]
 """
 
 
