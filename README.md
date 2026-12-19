@@ -237,7 +237,7 @@ Contracts:
 - Instrumentation: [`docs/how-to/instrumentation.md`](docs/how-to/instrumentation.md)
 - Web recording: [how-to § recording](docs/how-to/instrumentation.md#web-session-recording-rrweb),
   [SDK guide](docs/sdk/web-session-replay.md)
-- [Agent memory and ontology storage](packages/agent-memory/README.md)
+- [Blackbox agent memory](https://github.com/softprobe/blackbox/tree/de8a89f1c972899b842c161d368493556a33f83a/memory) stores its journal and ontology in a separate database. TheLake stores the original traces and logs.
 - Promotion: [`docs/how-to/promotion.md`](docs/how-to/promotion.md)
 - Attributes: [`docs/architecture/attribute-storage.md`](docs/architecture/attribute-storage.md)
 
