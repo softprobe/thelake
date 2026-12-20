@@ -1205,12 +1205,62 @@ LIMIT 1;"#
         F: FnOnce(TelemetryColumnsManifest) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
+        self.apply_telemetry_promotion_guarded_inner(
+            metadata_schema,
+            spec,
+            target_tables,
+            false,
+            apply_ddl,
+        )
+        .await
+    }
+
+    /// Apply a strict column-delta telemetry promotion inside the Postgres transaction lock so
+    /// concurrent approvals never carry a stale snapshot of unrelated existing columns (R2 P1-15).
+    pub(crate) async fn apply_telemetry_promotion_delta_guarded<F, Fut>(
+        &self,
+        metadata_schema: &str,
+        delta: &TelemetryColumnsManifest,
+        target_tables: &[String],
+        apply_ddl: F,
+    ) -> Result<String>
+    where
+        F: FnOnce(TelemetryColumnsManifest) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        self.apply_telemetry_promotion_guarded_inner(
+            metadata_schema,
+            delta,
+            target_tables,
+            true,
+            apply_ddl,
+        )
+        .await
+    }
+
+    async fn apply_telemetry_promotion_guarded_inner<F, Fut>(
+        &self,
+        metadata_schema: &str,
+        spec: &TelemetryColumnsManifest,
+        target_tables: &[String],
+        strict_delta: bool,
+        apply_ddl: F,
+    ) -> Result<String>
+    where
+        F: FnOnce(TelemetryColumnsManifest) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
         Self::lock_promotion_tx(&tx, metadata_schema, "telemetry_columns").await?;
         let existing = Self::load_active_telemetry_manifests_tx(&tx, metadata_schema).await?;
-        let merged = crate::promotion::merge_telemetry_promotion_preserving_custom(&existing, spec)
-            .map_err(anyhow::Error::new)?;
+        let merged = if strict_delta {
+            crate::promotion::merge_telemetry_promotion_delta(&existing, spec)
+                .map_err(anyhow::Error::new)?
+        } else {
+            crate::promotion::merge_telemetry_promotion_preserving_custom(&existing, spec)
+                .map_err(anyhow::Error::new)?
+        };
         let merged_yaml = crate::promotion::telemetry_columns_manifest_to_yaml(&merged);
         let activation = telemetry_spec_activation(&merged_yaml, target_tables);
         let merged_for_ddl = merged.clone();

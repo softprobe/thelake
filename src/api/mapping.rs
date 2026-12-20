@@ -289,13 +289,14 @@ pub fn rows_to_objects(columns: &[String], rows: &[Vec<Value>]) -> Vec<Value> {
         .collect()
 }
 
-/// Read-side observation payload suppression & compact status projection (§4.1.B, §5.2.4).
+/// Read-side observation payload suppression & compact status projection (§4.1.B, §5.2.4, R2 P0-04).
 ///
-/// Guarantees observation detail endpoints never leak suppressed/omitted HTTP bodies or headers
-/// (including encrypted `AuthorizedRecording` rows carrying `payload.capture="policy_suppressed"`),
-/// while surfacing compact field-level omission/suppression status from `attributes` and `events`.
-pub(crate) fn apply_observation_payload_suppression_to_events(
-    attributes: &HashMap<String, String>,
+/// Guarantees observation detail endpoints never leak suppressed/omitted HTTP bodies, headers, or
+/// dedicated recording Target attributes (`sp_target_req`, `sp_target_resp`, etc.) — including
+/// `AuthorizedRecording` rows carrying `payload.capture="policy_suppressed"` or `payload.omitted_reason` —
+/// while preserving raw stored recording bytes for authorized recording consumers (`mocker_by_*`).
+pub(crate) fn apply_observation_payload_suppression_to_detail(
+    attributes: &mut HashMap<String, String>,
     events: &mut [Value],
 ) {
     use crate::payload_policy::{canonical_events, status_keys, PayloadPolicy};
@@ -307,24 +308,76 @@ pub(crate) fn apply_observation_payload_suppression_to_events(
         .get(status_keys::PAYLOAD_HEADERS_CAPTURE)
         .is_some_and(|v| PayloadPolicy::is_headers_capture_disabled_value(v));
 
-    if !global_suppressed && !headers_disabled {
-        return;
-    }
+    let mut req_body_omitted = false;
+    let mut req_headers_omitted = false;
+    let mut resp_body_omitted = false;
+    let mut resp_headers_omitted = false;
 
     for ev in events.iter_mut() {
         let Some(ev_obj) = ev.as_object_mut() else {
             continue;
         };
+        let ev_name = ev_obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
         let Some(ev_attrs) = ev_obj.get_mut("attributes").and_then(Value::as_object_mut) else {
             continue;
         };
+
+        let body_omitted = ev_attrs
+            .get(status_keys::PAYLOAD_OMITTED_REASON)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let hdr_omitted = ev_attrs
+            .get(status_keys::PAYLOAD_HEADERS_OMITTED_REASON)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+
+        if ev_name == canonical_events::HTTP_REQUEST {
+            req_body_omitted |= body_omitted;
+            req_headers_omitted |= hdr_omitted;
+        } else if ev_name == canonical_events::HTTP_RESPONSE {
+            resp_body_omitted |= body_omitted;
+            resp_headers_omitted |= hdr_omitted;
+        }
+
         if global_suppressed {
-            for key in PayloadPolicy::LEGACY_PAYLOAD_ATTRIBUTES {
-                ev_attrs.remove(*key);
+            ev_attrs.retain(|k, _| !PayloadPolicy::is_suppressed_read_payload_or_target_key(k));
+        } else {
+            if headers_disabled || hdr_omitted {
+                ev_attrs.remove(canonical_events::HTTP_REQUEST_HEADERS);
+                ev_attrs.remove(canonical_events::HTTP_RESPONSE_HEADERS);
             }
-        } else if headers_disabled {
-            ev_attrs.remove(canonical_events::HTTP_REQUEST_HEADERS);
-            ev_attrs.remove(canonical_events::HTTP_RESPONSE_HEADERS);
+            if body_omitted {
+                ev_attrs.retain(|k, _| {
+                    !PayloadPolicy::is_suppressed_request_body_or_target_key(k)
+                        && !PayloadPolicy::is_suppressed_response_body_or_target_key(k)
+                        && k != canonical_events::DB_QUERY_TEXT
+                        && k != "db.statement"
+                        && k != canonical_events::RPC_REQUEST_BODY
+                        && k != canonical_events::RPC_RESPONSE_BODY
+                        && k != canonical_events::MESSAGING_MESSAGE_BODY
+                });
+            }
+        }
+    }
+
+    if global_suppressed {
+        attributes.retain(|k, _| !PayloadPolicy::is_suppressed_read_payload_or_target_key(k));
+    } else {
+        if headers_disabled || req_headers_omitted {
+            attributes.remove(canonical_events::HTTP_REQUEST_HEADERS);
+        }
+        if headers_disabled || resp_headers_omitted {
+            attributes.remove(canonical_events::HTTP_RESPONSE_HEADERS);
+        }
+        if req_body_omitted {
+            attributes.retain(|k, _| !PayloadPolicy::is_suppressed_request_body_or_target_key(k));
+        }
+        if resp_body_omitted {
+            attributes.retain(|k, _| !PayloadPolicy::is_suppressed_response_body_or_target_key(k));
         }
     }
 }
@@ -396,24 +449,43 @@ fn apply_observation_payload_suppression_to_span_object(object: &mut Map<String,
             }
 
             if global_suppressed {
-                for key in PayloadPolicy::LEGACY_PAYLOAD_ATTRIBUTES {
-                    ev_attrs.remove(*key);
-                }
+                ev_attrs.retain(|k, _| !PayloadPolicy::is_suppressed_read_payload_or_target_key(k));
             } else {
                 if headers_disabled || hdr_omitted.is_some() {
                     ev_attrs.remove(canonical_events::HTTP_REQUEST_HEADERS);
                     ev_attrs.remove(canonical_events::HTTP_RESPONSE_HEADERS);
                 }
                 if body_omitted.is_some() {
-                    for alias in PayloadPolicy::HTTP_BODY_ALIASES {
-                        ev_attrs.remove(*alias);
-                    }
-                    ev_attrs.remove(canonical_events::DB_QUERY_TEXT);
-                    ev_attrs.remove("db.statement");
-                    ev_attrs.remove(canonical_events::RPC_REQUEST_BODY);
-                    ev_attrs.remove(canonical_events::RPC_RESPONSE_BODY);
-                    ev_attrs.remove(canonical_events::MESSAGING_MESSAGE_BODY);
+                    ev_attrs.retain(|k, _| {
+                        !PayloadPolicy::is_suppressed_request_body_or_target_key(k)
+                            && !PayloadPolicy::is_suppressed_response_body_or_target_key(k)
+                            && k != canonical_events::DB_QUERY_TEXT
+                            && k != "db.statement"
+                            && k != canonical_events::RPC_REQUEST_BODY
+                            && k != canonical_events::RPC_RESPONSE_BODY
+                            && k != canonical_events::MESSAGING_MESSAGE_BODY
+                    });
                 }
+            }
+        }
+    }
+
+    // Scrub suppressed payload & dedicated Target attributes from top-level `attributes` too (R2 P0-04).
+    if let Some(Value::Object(attrs)) = object.get_mut("attributes") {
+        if global_suppressed {
+            attrs.retain(|k, _| !PayloadPolicy::is_suppressed_read_payload_or_target_key(k));
+        } else {
+            if headers_disabled || req_headers_omitted.is_some() {
+                attrs.remove(canonical_events::HTTP_REQUEST_HEADERS);
+            }
+            if headers_disabled || resp_headers_omitted.is_some() {
+                attrs.remove(canonical_events::HTTP_RESPONSE_HEADERS);
+            }
+            if req_body_omitted.is_some() {
+                attrs.retain(|k, _| !PayloadPolicy::is_suppressed_request_body_or_target_key(k));
+            }
+            if resp_body_omitted.is_some() {
+                attrs.retain(|k, _| !PayloadPolicy::is_suppressed_response_body_or_target_key(k));
             }
         }
     }

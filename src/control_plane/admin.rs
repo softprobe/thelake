@@ -49,6 +49,28 @@ impl AdminEngine {
             .await
     }
 
+    /// Strict delta promotion apply for recommendation approval: merges only the newly approved
+    /// column(s) against the latest active manifest inside the Postgres transaction lock (R2 P1-15).
+    pub async fn apply_and_record_telemetry_promotion_delta(
+        &self,
+        delta: &TelemetryColumnsManifest,
+        target_tables: &[String],
+    ) -> Result<String> {
+        self.resolver
+            .apply_telemetry_promotion_delta_guarded(
+                self.writer.metadata_schema(),
+                delta,
+                target_tables,
+                |merged_spec| async move {
+                    self.writer
+                        .apply_telemetry_column_promotion(&merged_spec)
+                        .await
+                        .map(|_| ())
+                },
+            )
+            .await
+    }
+
     pub async fn apply_business_promotion_guarded(
         &self,
         manifest_yaml: &str,

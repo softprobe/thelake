@@ -12,6 +12,8 @@ mod size_bucket;
 mod tests;
 
 pub use ids::{instrument_customer_workspace, is_reserved_workspace_id, OPS_WORKSPACE_ID};
+#[cfg(test)]
+pub(crate) use instruments::global_diag_counter_test_lock;
 pub use instruments::{
     ingest_evicted_non_canonical_events_total, ingest_mq_batch_metadata_anomaly_total,
     maintenance_step, promotion_soft_failures_total, query_stage, record_export_drop,

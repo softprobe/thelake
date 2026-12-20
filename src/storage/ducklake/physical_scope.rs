@@ -240,11 +240,15 @@ impl PhysicalScope {
         format!("{}.{}", self.catalog_prefix(), bare_table)
     }
 
+    /// Cross-process and in-process catalog serialization key scoped strictly by the physical
+    /// catalog namespace (`metadata_path | metadata_schema`) so concurrent callers attaching the
+    /// same catalog under different aliases serialize on the exact same advisory lock (R2 P0-03).
+    pub(crate) fn catalog_lock_key(&self) -> String {
+        format!("{}|{}", self.metadata_path, self.metadata_schema)
+    }
+
     pub(crate) fn attach_serialization_key(&self) -> String {
-        format!(
-            "{}|{}|{}|{}",
-            self.metadata_path, self.metadata_schema, self.data_path, self.catalog_alias
-        )
+        self.catalog_lock_key()
     }
 
     pub(crate) fn writer_pool_key(&self) -> String {

@@ -481,7 +481,17 @@ impl DirectCatalogRegistrar {
                 ],
             )
             .await
-            .context("direct catalog insert_data_file failed")?;
+            .map_err(|err| {
+                if let Some(db) = err.as_db_error() {
+                    anyhow::anyhow!(
+                        "direct catalog insert_data_file failed: {}: {}",
+                        db.code().code(),
+                        db.message()
+                    )
+                } else {
+                    anyhow::anyhow!("direct catalog insert_data_file failed: {err}")
+                }
+            })?;
 
             total_records += record_count;
             next_row_id += record_count;

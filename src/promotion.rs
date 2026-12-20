@@ -292,10 +292,27 @@ pub fn telemetry_spec_activation(
     manifest_yaml: &str,
     target_tables: &[String],
 ) -> PromotionSpecActivation {
-    let canonical_tables = canonicalize_telemetry_table_names(target_tables);
+    // R2 P1-09: Canonicalize YAML table ordering BEFORE hashing so raw `[traces, logs]` and
+    // `[logs, traces]` inputs always yield identical `spec_id`, `manifest_hash`, and `target_tables`.
+    let (canonical_yaml, canonical_tables) = match parse_promotion_manifest(manifest_yaml) {
+        Ok(PromotionManifest::TelemetryColumns(parsed)) => {
+            let yaml = telemetry_columns_manifest_to_yaml(&parsed);
+            let tables = parsed
+                .target
+                .tables
+                .iter()
+                .map(|t| telemetry_table_bare_name(t).to_string())
+                .collect::<Vec<_>>();
+            (yaml, tables)
+        }
+        _ => (
+            manifest_yaml.to_string(),
+            canonicalize_telemetry_table_names(target_tables),
+        ),
+    };
     PromotionSpecActivation {
-        spec_id: telemetry_spec_id(manifest_yaml),
-        manifest_hash: promotion_manifest_hash(manifest_yaml),
+        spec_id: telemetry_spec_id(&canonical_yaml),
+        manifest_hash: promotion_manifest_hash(&canonical_yaml),
         target_kind: "telemetry_columns",
         target_tables: canonical_tables.join(","),
     }
@@ -436,6 +453,14 @@ pub async fn load_active_telemetry_columns_manifests(
         if let Some(m) = telemetry_manifest_from_row(&spec_id, &manifest_json)? {
             out.push(m);
         }
+    }
+    // Fail closed if active manifests targeting overlapping tables contain conflicting definitions
+    // for the same column name (R2 P1-09).
+    if let Err(err) = validate_active_telemetry_manifests_consistent(&out) {
+        return Err(PromotionSpecLoadError::InvalidRowManifest {
+            spec_id: "active_telemetry_manifests".to_string(),
+            source: err,
+        });
     }
     Ok(out)
 }
@@ -960,13 +985,87 @@ pub fn extract_manifest_column_names_raw(manifest_yaml: &str) -> Vec<String> {
     names
 }
 
+/// Validate that the COMPLETE set of active `telemetry_columns` manifests has zero conflicting
+/// definitions (type, nullability, or source) for any column name across overlapping target tables
+/// (R2 P1-09).
+pub fn validate_active_telemetry_manifests_consistent(
+    manifests: &[TelemetryColumnsManifest],
+) -> Result<(), PromotionValidationError> {
+    for table in [TelemetryTable::Logs, TelemetryTable::Traces] {
+        let mut seen: HashMap<String, &PromotionColumn> = HashMap::new();
+        for manifest in manifests {
+            if !manifest.target.tables.contains(&table) {
+                continue;
+            }
+            for col in &manifest.columns {
+                let key = col.name.to_ascii_lowercase();
+                if let Some(prev) = seen.get(&key) {
+                    if prev.data_type != col.data_type {
+                        return Err(PromotionValidationError::new(
+                            "column_type_conflict",
+                            format!("columns.{}", col.name),
+                            format!(
+                                "column '{}' has conflicting active types {:?} vs {:?} on {:?}",
+                                col.name, prev.data_type, col.data_type, table
+                            ),
+                        ));
+                    }
+                    if prev.nullable != col.nullable {
+                        return Err(PromotionValidationError::new(
+                            "column_nullability_conflict",
+                            format!("columns.{}", col.name),
+                            format!(
+                                "column '{}' has conflicting active nullability {} vs {} on {:?}",
+                                col.name, prev.nullable, col.nullable, table
+                            ),
+                        ));
+                    }
+                    if prev.source != col.source {
+                        return Err(PromotionValidationError::new(
+                            "merge_conflicting_duplicate_column",
+                            format!("columns.{}", col.name),
+                            format!(
+                                "column '{}' has conflicting active sources across overlapping manifests on {:?}",
+                                col.name, table
+                            ),
+                        ));
+                    }
+                } else {
+                    seen.insert(key, col);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Merge an incoming `telemetry_columns` manifest with existing active manifests targeting the
 /// exact same table set, preserving compatible non-overlapping workspace custom columns and
-/// rejecting type/nullability conflicts (and incompatible duplicate sources across overlapping
-/// active table families) before DDL or activation (§4.1.A Step 5).
+/// rejecting type/nullability conflicts (and incompatible duplicate definitions across the
+/// COMPLETE resulting active manifest set including preserved columns) before DDL or activation
+/// (§4.1.A Step 5, R2 P1-09).
 pub fn merge_telemetry_promotion_preserving_custom(
     existing: &[TelemetryColumnsManifest],
     incoming: &TelemetryColumnsManifest,
+) -> Result<TelemetryColumnsManifest, PromotionValidationError> {
+    merge_telemetry_promotion_inner(existing, incoming, true)
+}
+
+/// Strict delta merge used by recommendation approval inside the promotion transaction lock:
+/// appends only the requested column(s) onto the live same-family manifest WITHOUT overwriting
+/// any existing column's source (and NEVER carrying a stale pre-lock snapshot of unrelated
+/// columns) (R2 P1-15).
+pub fn merge_telemetry_promotion_delta(
+    existing: &[TelemetryColumnsManifest],
+    delta: &TelemetryColumnsManifest,
+) -> Result<TelemetryColumnsManifest, PromotionValidationError> {
+    merge_telemetry_promotion_inner(existing, delta, false)
+}
+
+fn merge_telemetry_promotion_inner(
+    existing: &[TelemetryColumnsManifest],
+    incoming: &TelemetryColumnsManifest,
+    allow_same_family_source_update: bool,
 ) -> Result<TelemetryColumnsManifest, PromotionValidationError> {
     validate_telemetry_column_additive(incoming)?;
     let canonical_incoming_tables = canonicalize_telemetry_tables(&incoming.target.tables);
@@ -976,7 +1075,7 @@ pub fn merge_telemetry_promotion_preserving_custom(
         .collect();
     let mut columns: Vec<PromotionColumn> = Vec::new();
     let mut index_by_name: HashMap<String, usize> = HashMap::new();
-    let mut overlapping_columns: HashMap<String, Vec<PromotionColumn>> = HashMap::new();
+    let mut other_active_families: Vec<TelemetryColumnsManifest> = Vec::new();
 
     for manifest in existing {
         let table_set: HashSet<&'static str> = manifest
@@ -994,55 +1093,13 @@ pub fn merge_telemetry_promotion_preserving_custom(
                 index_by_name.insert(key, columns.len());
                 columns.push(col.clone());
             }
-        } else if !table_set.is_disjoint(&incoming_tables) {
-            // Different active family that shares at least one target table (e.g. `[traces]` vs
-            // `[logs, traces]`). Both families remain active simultaneously, so any column shared
-            // between them must have an identical type, nullability, and source definition.
-            for col in &manifest.columns {
-                overlapping_columns
-                    .entry(col.name.to_ascii_lowercase())
-                    .or_default()
-                    .push(col.clone());
-            }
+        } else {
+            other_active_families.push(manifest.clone());
         }
     }
 
     for (idx, col) in incoming.columns.iter().enumerate() {
         let key = col.name.to_ascii_lowercase();
-        if let Some(overlaps) = overlapping_columns.get(&key) {
-            for overlap in overlaps {
-                if overlap.data_type != col.data_type {
-                    return Err(PromotionValidationError::new(
-                        "column_type_conflict",
-                        format!("columns[{idx}].type"),
-                        format!(
-                            "column '{}' has active type {:?} in an overlapping table family, conflicting with requested type {:?}",
-                            col.name, overlap.data_type, col.data_type
-                        ),
-                    ));
-                }
-                if overlap.nullable != col.nullable {
-                    return Err(PromotionValidationError::new(
-                        "column_nullability_conflict",
-                        format!("columns[{idx}].nullable"),
-                        format!(
-                            "column '{}' has active nullable={} in an overlapping table family, conflicting with requested nullable={}",
-                            col.name, overlap.nullable, col.nullable
-                        ),
-                    ));
-                }
-                if overlap.source != col.source {
-                    return Err(PromotionValidationError::new(
-                        "merge_conflicting_duplicate_column",
-                        format!("columns[{idx}].source"),
-                        format!(
-                            "column '{}' is already declared with a different source in an overlapping active table family",
-                            col.name
-                        ),
-                    ));
-                }
-            }
-        }
         if let Some(&pos) = index_by_name.get(&key) {
             let prev = &columns[pos];
             if prev.data_type != col.data_type {
@@ -1065,6 +1122,16 @@ pub fn merge_telemetry_promotion_preserving_custom(
                     ),
                 ));
             }
+            if !allow_same_family_source_update && prev.source != col.source {
+                return Err(PromotionValidationError::new(
+                    "merge_conflicting_duplicate_column",
+                    format!("columns[{idx}].source"),
+                    format!(
+                        "column '{}' is already declared with a different source in the active manifest",
+                        col.name
+                    ),
+                ));
+            }
             columns[pos] = col.clone();
         } else {
             index_by_name.insert(key, columns.len());
@@ -1079,6 +1146,14 @@ pub fn merge_telemetry_promotion_preserving_custom(
         columns,
     };
     validate_telemetry_column_additive(&merged)?;
+
+    // Validate the COMPLETE post-apply active manifest set (other active families + merged family,
+    // including preserved custom columns!) so no conflicting overlapping definitions can ever be
+    // activated or survive an unrelated update (R2 P1-09).
+    let mut resulting_active = other_active_families;
+    resulting_active.push(merged.clone());
+    validate_active_telemetry_manifests_consistent(&resulting_active)?;
+
     Ok(merged)
 }
 
@@ -2440,6 +2515,7 @@ columns:
             provenance: crate::payload_policy::IngestProvenance::Observation,
         };
 
+        let _diag_lock = crate::self_monitoring::global_diag_counter_test_lock();
         let before = crate::self_monitoring::promotion_soft_failures_total();
         assert_eq!(
             super::extract_telemetry_promoted_value(

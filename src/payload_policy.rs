@@ -257,6 +257,44 @@ impl PayloadPolicy {
         "sp_target_resp",
     ];
 
+    /// Dedicated request-side Target aliases scrubbed on read-side observation suppression (R2 P0-04).
+    pub const SUPPRESSED_REQUEST_TARGET_KEYS: &'static [&'static str] = &[
+        "sp_target_request_json",
+        "sp.target.request.json",
+        "sp_target_req",
+        "sp.target.req",
+        "sp_request_body",
+    ];
+
+    /// Dedicated response-side Target aliases scrubbed on read-side observation suppression (R2 P0-04).
+    pub const SUPPRESSED_RESPONSE_TARGET_KEYS: &'static [&'static str] = &[
+        "sp_target_response_json",
+        "sp.target.response.json",
+        "sp_target_resp",
+        "sp.target.resp",
+        "sp_response_body",
+    ];
+
+    /// True if `key` is a payload or dedicated Target key that MUST be scrubbed from observation
+    /// detail views whenever global payload suppression (`payload.capture` = `disabled` /
+    /// `policy_suppressed`) applies (§1.2, §3.2, §4.1.B, R2 P0-04).
+    pub fn is_suppressed_read_payload_or_target_key(key: &str) -> bool {
+        Self::is_legacy_payload_attribute(key)
+            || Self::UNAUTHORIZED_TARGET_ATTRIBUTES.contains(&key)
+            || Self::SUPPRESSED_REQUEST_TARGET_KEYS.contains(&key)
+            || Self::SUPPRESSED_RESPONSE_TARGET_KEYS.contains(&key)
+    }
+
+    pub fn is_suppressed_request_body_or_target_key(key: &str) -> bool {
+        Self::HTTP_REQUEST_BODY_ALIASES.contains(&key)
+            || Self::SUPPRESSED_REQUEST_TARGET_KEYS.contains(&key)
+    }
+
+    pub fn is_suppressed_response_body_or_target_key(key: &str) -> bool {
+        Self::HTTP_RESPONSE_BODY_ALIASES.contains(&key)
+            || Self::SUPPRESSED_RESPONSE_TARGET_KEYS.contains(&key)
+    }
+
     /// Recording category discriminator attribute keys stripped from `Observation` spans before
     /// Step 5 promotion (§1.2, §4.1.A Step 3).
     pub const RECORDING_CATEGORY_ATTRIBUTE_KEYS: &'static [&'static str] =

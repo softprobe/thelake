@@ -365,9 +365,10 @@ pub fn normalize_observation_span(span: &mut Span, raw_truncated_span_attrs: &Ha
         span.http_response_status_code = status_code_str.parse::<i32>().ok();
     }
 
-    // Enforce normalized per-value byte cap (512 KiB) on all non-canonical diagnostic events (P1-04).
+    // Enforce normalized per-value byte cap (512 KiB; status keys <= 1 KiB) on all non-canonical
+    // diagnostic events with ZERO `__softprobe.*` exemption (R2 P1-04).
     for ev in &mut non_canonical_events {
-        enforce_normalized_attr_value_caps(&mut ev.attributes);
+        enforce_normalized_external_attr_value_caps(&mut ev.attributes);
     }
 
     // Step 3d: Reassemble canonical + non-canonical events with <= 128 cap preserving all canonical events.
@@ -404,12 +405,13 @@ pub fn normalize_observation_span(span: &mut Span, raw_truncated_span_attrs: &Ha
         span.attributes.remove(*key);
     }
 
-    // Enforce normalized attribute count (<= 256) and per-value byte cap (<= 512 KiB) across both
-    // `span.attributes` and `span.resource_attributes` without dropping protected keys (P1-04).
+    // Enforce normalized attribute count (<= 256) and per-value byte cap (<= 512 KiB; status keys
+    // <= 1 KiB) across both `span.attributes` (exempting ONLY trusted internal carriers) and
+    // `span.resource_attributes` (ZERO `__softprobe.*` exemption) (R2 P1-04).
     enforce_normalized_span_attr_cap(&mut span.attributes);
-    enforce_normalized_attr_value_caps(&mut span.attributes);
+    enforce_normalized_span_attr_value_caps(&mut span.attributes);
     enforce_normalized_resource_attr_cap(&mut span.resource_attributes);
-    enforce_normalized_attr_value_caps(&mut span.resource_attributes);
+    enforce_normalized_external_attr_value_caps(&mut span.resource_attributes);
 }
 
 fn strip_spoofed_provenance_attrs(span: &mut Span) {
@@ -783,7 +785,23 @@ fn normalize_mq_events(
         }
     }
 
-    // Respect per-event `payload.omitted_reason` on incoming MQ events before accounting.
+    // R2 P1-05: Capture an immutable snapshot of original inbound body presence BEFORE stripping
+    // bodies for `payload.omitted_reason` or global suppression so Branch B accounting always uses
+    // the exact pre-mutation inbound body-presence facts (e.g., max(existing, inbound_metadata_only)
+    // + newly_removed_present_bodies).
+    let had_inbound_body: Vec<bool> = incoming_mq_events
+        .iter()
+        .map(|ev| {
+            ev.attributes
+                .contains_key(canonical_events::MESSAGING_MESSAGE_BODY)
+        })
+        .collect();
+    let inbound_metadata_only_events: i64 =
+        had_inbound_body.iter().filter(|&&has| !has).count() as i64;
+    let total_inbound_present_bodies: i64 =
+        had_inbound_body.iter().filter(|&&has| has).count() as i64;
+
+    // Respect per-event `payload.omitted_reason` on incoming MQ events after snapshotting inbound presence.
     for ev in &mut incoming_mq_events {
         if is_non_empty_attr(&ev.attributes, status_keys::PAYLOAD_OMITTED_REASON) {
             ev.attributes
@@ -869,32 +887,18 @@ fn normalize_mq_events(
     // Branch B: All other batch MQ inputs — increment anomaly metric without rejecting Span.
     crate::self_monitoring::record_ingest_mq_batch_metadata_anomaly();
 
-    let incoming_metadata_only_events: i64 = incoming_mq_events
-        .iter()
-        .filter(|ev| {
-            !ev.attributes
-                .contains_key(canonical_events::MESSAGING_MESSAGE_BODY)
-        })
-        .count() as i64;
     let existing_omitted = match raw_existing_omitted {
         Some(Ok(v)) => v.max(0),
         _ => 0,
     };
-    let prior_omitted = existing_omitted.max(incoming_metadata_only_events);
+    let prior_omitted = existing_omitted.max(inbound_metadata_only_events);
 
     if global_suppressed {
-        let all_inbound_present_bodies: i64 = incoming_mq_events
-            .iter()
-            .filter(|ev| {
-                ev.attributes
-                    .contains_key(canonical_events::MESSAGING_MESSAGE_BODY)
-            })
-            .count() as i64;
         return (
             Vec::new(),
             MqBatchSettlement::BranchB {
                 prior_omitted,
-                newly_removed_present_bodies: all_inbound_present_bodies,
+                newly_removed_present_bodies: total_inbound_present_bodies,
             },
         );
     }
@@ -905,13 +909,23 @@ fn normalize_mq_events(
             .min(budgets::NORMALIZED_MAX_MQ_EVENTS),
     );
     let mut newly_removed_present_bodies: i64 = 0;
-    for (idx, ev) in incoming_mq_events.into_iter().enumerate() {
+    for (idx, (ev, had_body)) in incoming_mq_events
+        .into_iter()
+        .zip(had_inbound_body)
+        .enumerate()
+    {
         if idx < budgets::NORMALIZED_MAX_MQ_EVENTS {
+            if had_body
+                && !ev
+                    .attributes
+                    .contains_key(canonical_events::MESSAGING_MESSAGE_BODY)
+            {
+                // Inbound body was stripped due to per-event `payload.omitted_reason`.
+                newly_removed_present_bodies = newly_removed_present_bodies.saturating_add(1);
+            }
             retained.push(ev);
-        } else if ev
-            .attributes
-            .contains_key(canonical_events::MESSAGING_MESSAGE_BODY)
-        {
+        } else if had_body {
+            // Inbound body was dropped by the 64-event MQ cardinality cap.
             newly_removed_present_bodies = newly_removed_present_bodies.saturating_add(1);
         }
     }
@@ -967,31 +981,71 @@ fn finalize_mq_batch_omitted_count(
 }
 
 const TRUNCATED_FLAG_BYTES: usize = status_keys::PAYLOAD_TRUNCATED.len() + "true".len();
+/// Tight upper bound for canonical payload status values (`payload.omitted_reason`, etc.) and MQ
+/// message identifiers/indices so protected metadata can NEVER bypass hard event/aggregate budgets
+/// (R2 P1-03, P1-04).
+const MAX_PROTECTED_STATUS_OR_ID_VALUE_BYTES: usize = 1_024;
 
-fn enforce_normalized_attr_value_caps(attrs: &mut HashMap<String, String>) {
+fn is_trusted_internal_span_carrier(key: &str) -> bool {
+    key == crate::models::span::INSTRUMENTATION_SCOPE_ATTRIBUTE
+        || key == crate::models::span::LINKS_ATTRIBUTE
+        || key.starts_with(crate::models::span::RESERVED_PROMOTED_ATTRIBUTE_PREFIX)
+}
+
+fn cap_single_attr_value(key: &str, value: &mut String, max_bytes: usize) {
+    let (bounded, was_truncated) = truncate_stored_attr_value(value, max_bytes);
+    if was_truncated {
+        *value = bounded;
+    }
+    let _ = key;
+}
+
+/// Cap values in `span.attributes`, exempting ONLY trusted internal carriers (`__softprobe.links`,
+/// `__softprobe.instrumentation_scope`, `__softprobe.promoted.*`) created by TheLake itself.
+fn enforce_normalized_span_attr_value_caps(attrs: &mut HashMap<String, String>) {
     for (key, value) in attrs.iter_mut() {
-        if key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX) {
+        if is_trusted_internal_span_carrier(key) {
             continue;
         }
-        let (bounded, was_truncated) =
-            truncate_stored_attr_value(value, budgets::NORMALIZED_DEFAULT_VALUE_MAX_BYTES);
-        if was_truncated {
-            *value = bounded;
-        }
+        let limit = if PayloadPolicy::is_payload_status_key(key) {
+            MAX_PROTECTED_STATUS_OR_ID_VALUE_BYTES
+        } else {
+            budgets::NORMALIZED_DEFAULT_VALUE_MAX_BYTES
+        };
+        cap_single_attr_value(key, value, limit);
+    }
+}
+
+/// Cap ALL values in externally supplied maps (`resource_attributes`, non-canonical diagnostic
+/// Events) with ZERO `__softprobe.*` exemption (R2 P1-04).
+fn enforce_normalized_external_attr_value_caps(attrs: &mut HashMap<String, String>) {
+    for (key, value) in attrs.iter_mut() {
+        let limit = if PayloadPolicy::is_payload_status_key(key) {
+            MAX_PROTECTED_STATUS_OR_ID_VALUE_BYTES
+        } else {
+            budgets::NORMALIZED_DEFAULT_VALUE_MAX_BYTES
+        };
+        cap_single_attr_value(key, value, limit);
     }
 }
 
 fn enforce_single_body_event_cap(ev: &mut SpanEvent, body_key: &str) {
-    // Enforce normalized default cap (512 KiB) on all non-body attributes too (P1-04).
+    // Enforce strict caps on ALL non-body attributes too — including status keys (<= 1 KiB) and
+    // MQ `messaging.message.id`/`index` (<= 1 KiB) so protected metadata cannot bypass budgets
+    // (R2 P1-03, P1-04).
     for (k, v) in ev.attributes.iter_mut() {
-        if k == body_key || PayloadPolicy::is_payload_status_key(k) {
+        if k == body_key {
             continue;
         }
-        let (bounded, was_truncated) =
-            truncate_stored_attr_value(v, budgets::NORMALIZED_DEFAULT_VALUE_MAX_BYTES);
-        if was_truncated {
-            *v = bounded;
-        }
+        let limit = if PayloadPolicy::is_payload_status_key(k)
+            || k == canonical_events::MESSAGING_MESSAGE_ID
+            || k == canonical_events::MESSAGING_MESSAGE_INDEX
+        {
+            MAX_PROTECTED_STATUS_OR_ID_VALUE_BYTES
+        } else {
+            budgets::NORMALIZED_DEFAULT_VALUE_MAX_BYTES
+        };
+        cap_single_attr_value(k, v, limit);
     }
     if let Some(body) = ev.attributes.get(body_key).cloned() {
         let (trimmed, was_truncated) =
@@ -1108,17 +1162,67 @@ fn enforce_http_event_caps(ev: &mut SpanEvent, body_key: &str, headers_key: &str
         }
     }
 
-    // Final hard bound: if rogue non-payload metadata still pushes this HTTP Event above 544 KiB,
-    // deterministically trim/drop non-payload extra metadata (preserving status/omission keys!).
+    // Final release-mode hard bound (R2 P1-03): if rogue metadata still pushes this HTTP Event
+    // above 544 KiB, trim/drop extra metadata, then fall back to stripping remaining body/headers
+    // or shrinking oversized non-essential keys until `event_payload_bytes(ev) <= cap` holds in
+    // release builds as well as debug builds.
     if event_payload_bytes(ev) > cap {
         let excess = event_payload_bytes(ev) - cap;
         trim_canonical_event_extra_metadata(ev, &[body_key, headers_key], excess);
+    }
+    if event_payload_bytes(ev) > cap {
+        ev.attributes.remove(headers_key);
+        ev.attributes.insert(
+            status_keys::PAYLOAD_HEADERS_OMITTED_REASON.to_string(),
+            status_keys::OMITTED_BUDGET_EXCEEDED.to_string(),
+        );
+    }
+    if event_payload_bytes(ev) > cap {
+        let excess = event_payload_bytes(ev) - cap;
+        trim_event_body_accounting_for_status(ev, body_key, excess);
+        if event_payload_bytes(ev) > cap {
+            ev.attributes.remove(body_key);
+        }
+    }
+    if event_payload_bytes(ev) > cap {
+        let excess = event_payload_bytes(ev) - cap;
+        force_trim_any_event_attributes(ev, excess);
     }
     debug_assert!(
         event_payload_bytes(ev) <= cap,
         "HTTP event exceeded hard 544 KiB cap: {}",
         event_payload_bytes(ev)
     );
+}
+
+/// Release-mode absolute last-resort byte trim guaranteeing an Event never exceeds its hard cap
+/// even under adversarial pathological inputs (R2 P1-03).
+fn force_trim_any_event_attributes(ev: &mut SpanEvent, mut excess: usize) {
+    if excess == 0 {
+        return;
+    }
+    let mut keys: Vec<String> = ev.attributes.keys().cloned().collect();
+    keys.sort();
+    for key in keys.into_iter().rev() {
+        if excess == 0 {
+            break;
+        }
+        let Some(val) = ev.attributes.get(&key).cloned() else {
+            continue;
+        };
+        let plain_len = crate::models::decode_stored_text(&val).len();
+        if plain_len > excess {
+            let (bounded, _) = truncate_stored_attr_value(&val, plain_len - excess);
+            let new_plain = crate::models::decode_stored_text(&bounded).len();
+            let saved = plain_len.saturating_sub(new_plain);
+            ev.attributes.insert(key, bounded);
+            excess = excess.saturating_sub(saved);
+        } else {
+            let saved = key.len().saturating_add(plain_len);
+            ev.attributes.remove(&key);
+            excess = excess.saturating_sub(saved);
+        }
+    }
 }
 
 fn apply_header_shrink(ev: &mut SpanEvent, headers_key: &str, headers: &str, max_bytes: usize) {
@@ -1324,6 +1428,46 @@ fn enforce_span_aggregate_payload_budget(
             canonical_events::HTTP_REQUEST_HEADERS,
         ]
     );
+
+    // 5) Release-mode hard aggregate invariant (R2 P1-03): if adversarial protected attributes still
+    //    push aggregate bytes over `cap`, shed protected MQ IDs/non-index attrs from tail downwards
+    //    and then any remaining event attrs until `total_bytes <= cap` holds unconditionally.
+    for idx in (0..mq_events.len()).rev() {
+        let current = total_bytes(
+            &http_req, &http_resp, &db_query, &rpc_req, &rpc_resp, mq_events,
+        );
+        if current <= cap {
+            break;
+        }
+        trim_canonical_event_extra_metadata(
+            &mut mq_events[idx],
+            &[canonical_events::MESSAGING_MESSAGE_INDEX],
+            current - cap,
+        );
+        let after = total_bytes(
+            &http_req, &http_resp, &db_query, &rpc_req, &rpc_resp, mq_events,
+        );
+        if after > cap {
+            force_trim_any_event_attributes(&mut mq_events[idx], after - cap);
+        }
+    }
+    macro_rules! force_trim_stage {
+        ($ev_opt:ident) => {
+            let current = total_bytes(
+                &http_req, &http_resp, &db_query, &rpc_req, &rpc_resp, mq_events,
+            );
+            if current > cap {
+                if let Some(ev) = $ev_opt.as_deref_mut() {
+                    force_trim_any_event_attributes(ev, current - cap);
+                }
+            }
+        };
+    }
+    force_trim_stage!(rpc_resp);
+    force_trim_stage!(rpc_req);
+    force_trim_stage!(db_query);
+    force_trim_stage!(http_resp);
+    force_trim_stage!(http_req);
 
     debug_assert!(
         total_bytes(&http_req, &http_resp, &db_query, &rpc_req, &rpc_resp, mq_events) <= cap,

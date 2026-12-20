@@ -413,6 +413,14 @@ pub fn record_export_drop() {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn global_diag_counter_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub fn ingest_mq_batch_metadata_anomaly_total() -> u64 {
     INGEST_MQ_BATCH_METADATA_ANOMALY_TOTAL.load(Ordering::Relaxed)
 }

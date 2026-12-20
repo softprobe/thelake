@@ -45,7 +45,7 @@ impl DuckLakeWriter {
         let spec_cloned = spec.clone();
         self.pool
             .with_writer(move |conn| {
-                super::attach::with_scope_ddl_lock(conn, &scope, || {
+                super::attach::with_scope_ddl_lock(&scope, |_pg_tx| {
                     for table in &spec_cloned.target.tables {
                         let table_name = match table {
                             TelemetryTable::Traces => "traces",
@@ -111,7 +111,7 @@ impl DuckLakeWriter {
             .map_err(|err| anyhow!("business table promotion validation failed: {err}"))?;
         self.pool
             .with_writer(move |conn| {
-                super::attach::with_scope_ddl_lock(conn, &scope, || {
+                super::attach::with_scope_ddl_lock(&scope, |_pg_tx| {
                     for ddl in &ddls {
                         conn.execute_batch(ddl).map_err(|err| {
                             anyhow!("business table promotion failed with prefix {prefix}: {err}")

@@ -693,48 +693,34 @@ fn spans_to_record_batch_inner(
             .collect::<Result<Vec<_>>>()?,
     ));
 
-    // HTTP body fields (extracted from span events / aliases; unescaped once from stored representation).
+    // Physical HTTP model fields are already plain decoded text (decoded once during Step 4
+    // observation normalization or AuthorizedRecording event extraction); NEVER decode a second time
+    // or literal values starting with `\u{001e}j:` / `\u{001e}s:` would be corrupted (R2 P1-07).
     let http_request_methods: ArrayRef = Arc::new(StringArray::from(
         spans
             .iter()
-            .map(|s| {
-                s.http_request_method
-                    .as_deref()
-                    .map(crate::models::decode_stored_text)
-            })
+            .map(|s| s.http_request_method.as_deref())
             .collect::<Vec<_>>(),
     ));
 
     let http_request_paths: ArrayRef = Arc::new(StringArray::from(
         spans
             .iter()
-            .map(|s| {
-                s.http_request_path
-                    .as_deref()
-                    .map(crate::models::decode_stored_text)
-            })
+            .map(|s| s.http_request_path.as_deref())
             .collect::<Vec<_>>(),
     ));
 
     let http_request_headers: ArrayRef = Arc::new(StringArray::from(
         spans
             .iter()
-            .map(|s| {
-                s.http_request_headers
-                    .as_deref()
-                    .map(crate::models::decode_stored_text)
-            })
+            .map(|s| s.http_request_headers.as_deref())
             .collect::<Vec<_>>(),
     ));
 
     let http_request_bodies: ArrayRef = Arc::new(StringArray::from(
         spans
             .iter()
-            .map(|s| {
-                s.http_request_body
-                    .as_deref()
-                    .map(crate::models::decode_stored_text)
-            })
+            .map(|s| s.http_request_body.as_deref())
             .collect::<Vec<_>>(),
     ));
 
@@ -748,22 +734,14 @@ fn spans_to_record_batch_inner(
     let http_response_headers: ArrayRef = Arc::new(StringArray::from(
         spans
             .iter()
-            .map(|s| {
-                s.http_response_headers
-                    .as_deref()
-                    .map(crate::models::decode_stored_text)
-            })
+            .map(|s| s.http_response_headers.as_deref())
             .collect::<Vec<_>>(),
     ));
 
     let http_response_bodies: ArrayRef = Arc::new(StringArray::from(
         spans
             .iter()
-            .map(|s| {
-                s.http_response_body
-                    .as_deref()
-                    .map(crate::models::decode_stored_text)
-            })
+            .map(|s| s.http_response_body.as_deref())
             .collect::<Vec<_>>(),
     ));
 

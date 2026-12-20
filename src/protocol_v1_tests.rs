@@ -341,6 +341,7 @@ mod protocol_v1_tests_body {
 
     #[test]
     fn golden_otlp_spans_json_end_to_end_ingest_normalization_and_visibility() {
+        let _diag_lock = crate::self_monitoring::global_diag_counter_test_lock();
         let golden = load_golden_json("golden_otlp_spans.json");
         let cases = golden["cases"].as_array().expect("cases array");
         assert_eq!(cases.len(), 6);
@@ -592,6 +593,7 @@ mod protocol_v1_tests_body {
 
     #[test]
     fn g4_g14_mq_three_branch_accounting_zero_removal_and_saturation() {
+        let _diag_lock = crate::self_monitoring::global_diag_counter_test_lock();
         let empty_trunc = HashSet::new();
 
         // Branch 0: compliant single-message MQ span -> 0 anomalies, existing_omitted=0 removed.
@@ -808,6 +810,7 @@ mod protocol_v1_tests_body {
 
     #[test]
     fn g8_http_headers_json_shrink_max_http_event_lossless_and_128_event_eviction() {
+        let _diag_lock = crate::self_monitoring::global_diag_counter_test_lock();
         // 1) Valid-JSON header shrinking & <2B budget_exceeded omission (headers-only reason, never body reason!).
         let mut big_map = serde_json::Map::new();
         for i in 0..400 {
@@ -1018,6 +1021,7 @@ mod protocol_v1_tests_body {
 
     #[test]
     fn g9_promotion_soft_failure_disabled_arrow_fallback_and_blocked_target_promotion() {
+        let _diag_lock = crate::self_monitoring::global_diag_counter_test_lock();
         let int_promo = PromotionColumn {
             name: "order_amount".to_string(),
             data_type: PromotionDataType::Int64,
@@ -1914,7 +1918,8 @@ mod protocol_v1_tests_body {
                     .expect("add record_environment");
             }
 
-            let cols = crate::sql::probe_traces_visibility_columns(&conn, "traces");
+            let cols = crate::sql::probe_traces_visibility_columns(&conn, "traces")
+                .expect("probe traces visibility columns");
             assert_eq!(cols.has_record_replay_id, has_rid);
             assert_eq!(cols.has_record_environment, has_env);
 
@@ -2504,6 +2509,7 @@ mod protocol_v1_tests_body {
     /// suppressed MQ batches still execute full-inbound Branch B anomaly accounting.
     #[test]
     fn codex_p1_05_mq_metadata_only_event_merge_and_pre_suppression_accounting() {
+        let _diag_lock = crate::self_monitoring::global_diag_counter_test_lock();
         // Repro A: Single metadata-only `messaging.message` Event + legacy body attribute.
         let mut s_a = span_at("mq-meta-only", 1_764_790_000);
         s_a.attributes.insert(
@@ -2897,6 +2903,7 @@ columns:
     /// suppressed bodies emit SQL NULL with 0 soft-failure increments.
     #[test]
     fn codex_p1_10_missing_json_path_increments_soft_failures() {
+        let _diag_lock = crate::self_monitoring::global_diag_counter_test_lock();
         let col = PromotionColumn {
             name: "order_amount".to_string(),
             data_type: PromotionDataType::Int64,
@@ -2981,5 +2988,853 @@ columns:
             assert!(PayloadPolicy::HTTP_BODY_ALIASES.contains(alias));
             assert!(PayloadPolicy::LEGACY_PAYLOAD_ATTRIBUTES.contains(alias));
         }
+    }
+
+    /// Codex R2 P0-01: Full 25-codepoint Unicode White_Space (incl. U+0085 NEL, excl. U+FEFF BOM)
+    /// and strict ASCII integer grammar for replay env (`"2.4"`, `"2.0"`, `"2e0"` visible; `"02"`,
+    /// `"+2"` hidden) across ALL 12 replay keys × BOTH attribute bags in DuckDB 2.0.1 vs Rust!
+    #[test]
+    fn codex_r2_p0_01_full_unicode_whitespace_bom_and_integer_env_parity_matrix() {
+        let conn = Connection::open_in_memory().expect("duckdb");
+        conn.execute_batch(crate::sql::schema::TRACES_DDL)
+            .expect("traces ddl");
+        let ts = Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap();
+        let ts_iso = ts.to_rfc3339();
+
+        let ws_samples: &[(&str, &str)] = &[
+            ("nel", "\u{0085}"),
+            ("bom", "\u{FEFF}"),
+            ("tab_nl", "\t\n"),
+            ("cr_vt_ff", "\r\x0b\x0c"),
+            ("nbsp", "\u{00A0}"),
+            ("em_space", "\u{2003}"),
+            ("ideographic", "\u{3000}"),
+        ];
+
+        let mut expected_visible = HashSet::new();
+        let mut idx = 0usize;
+
+        let mut add_case = |bag_is_resource: bool, key: &str, value: &str| {
+            idx += 1;
+            let span_id = format!("r2p01-{idx:04}");
+            let mut s = span_at("ses-r2p01", ts.timestamp());
+            s.span_id = span_id.clone();
+            if bag_is_resource {
+                s.resource_attributes
+                    .insert(key.to_string(), value.to_string());
+            } else {
+                s.attributes.insert(key.to_string(), value.to_string());
+            }
+            let rust_vis = crate::models::span::is_observation_visible_span(&s);
+            if rust_vis {
+                expected_visible.insert(span_id.clone());
+            }
+            let attrs_json = serde_json::to_string(&s.attributes).unwrap();
+            let res_json = serde_json::to_string(&s.resource_attributes).unwrap();
+            conn.execute(
+                "INSERT INTO traces (session_id, trace_id, span_id, app_id, message_type, timestamp, end_timestamp, attributes, resource_attributes, events, ingest_provenance) \
+                 VALUES ('ses-r2p01', 'tr-r2p01', ?, 'svc', 'op', CAST(? AS TIMESTAMP_NS), CAST(? AS TIMESTAMP_NS), CAST(? AS JSON)::VARIANT, CAST(? AS JSON)::VARIANT, JSON '[]'::VARIANT, 'OBSERVATION')",
+                duckdb::params![span_id, ts_iso, ts_iso, attrs_json, res_json],
+            )
+            .expect("insert parity row");
+            rust_vis
+        };
+
+        for bag_is_resource in [false, true] {
+            // All 6 replay ID keys × whitespace-only vs BOM-only vs wrapped token
+            for key in visibility::REPLAY_ID_KEYS {
+                for (name, ws) in ws_samples {
+                    let vis_only = add_case(bag_is_resource, key, ws);
+                    if *name == "bom" {
+                        assert!(
+                            !vis_only,
+                            "U+FEFF BOM is NOT whitespace, so BOM-only replay ID must hide"
+                        );
+                    } else {
+                        assert!(
+                            vis_only,
+                            "whitespace-only {name} replay ID must stay visible"
+                        );
+                    }
+                    let vis_wrapped = add_case(bag_is_resource, key, &format!("{ws}rep-1{ws}"));
+                    assert!(!vis_wrapped);
+                }
+            }
+            // All 2 replay mode keys × whitespace/BOM wrapping
+            for key in visibility::REPLAY_MODE_KEYS {
+                for (name, ws) in ws_samples {
+                    let vis = add_case(bag_is_resource, key, &format!("{ws}Replay{ws}"));
+                    if *name == "bom" {
+                        assert!(
+                            vis,
+                            "U+FEFF BOM around Replay must stay visible (not trimmed)"
+                        );
+                    } else {
+                        assert!(!vis, "whitespace {name} around Replay must hide");
+                    }
+                }
+            }
+            // All 4 replay env keys × whitespace/BOM wrapping AND strict integer grammar
+            for key in visibility::REPLAY_ENVIRONMENT_KEYS {
+                for (name, ws) in ws_samples {
+                    let vis = add_case(bag_is_resource, key, &format!("{ws}2{ws}"));
+                    if *name == "bom" {
+                        assert!(vis, "U+FEFF BOM around 2 must stay visible");
+                    } else {
+                        assert!(!vis, "whitespace {name} around 2 must hide");
+                    }
+                }
+                for (val, expect_vis) in [
+                    ("2", false),
+                    ("02", false),
+                    ("+2", false),
+                    ("+0002", false),
+                    ("2.4", true),
+                    ("2.0", true),
+                    ("2e0", true),
+                    ("2E0", true),
+                    ("-2", true),
+                    ("1", true),
+                ] {
+                    let vis = add_case(bag_is_resource, key, val);
+                    assert_eq!(vis, expect_vis, "Rust env {key}={val:?} parity");
+                }
+            }
+        }
+
+        let sql = format!(
+            "SELECT span_id FROM traces WHERE {}",
+            crate::sql::observation_visible_base_sql()
+        );
+        let mut stmt = conn.prepare(&sql).expect("prepare");
+        let sql_visible: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .expect("query")
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            sql_visible, expected_visible,
+            "SQL and Rust visibility MUST agree on 100% of {idx} Unicode whitespace/BOM/integer cases"
+        );
+    }
+
+    /// Codex R2 P0-02: `probe_traces_visibility_columns` MUST propagate non-missing-table errors
+    /// (fail closed!) instead of silently defaulting to `(false, false)`.
+    #[test]
+    fn codex_r2_p0_02_probe_traces_visibility_columns_fails_closed_on_error() {
+        let conn = Connection::open_in_memory().expect("duckdb");
+        // Missing table -> Ok(default)
+        let missing = crate::sql::probe_traces_visibility_columns(&conn, "traces")
+            .expect("missing table should return Ok(default)");
+        assert!(!missing.has_record_replay_id && !missing.has_record_environment);
+
+        // Non-missing-table error (invalid SQL syntax / broken catalog reference) -> MUST Err!
+        let err = crate::sql::probe_traces_visibility_columns(&conn, "bad;syntax")
+            .expect_err("non-missing-table probe error must fail closed");
+        assert!(
+            err.to_string()
+                .contains("failed probing traces visibility columns"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Codex R2 NEW P0-04: Read-side observation suppression MUST scrub dedicated Target attributes
+    /// (`sp_target_req`, `sp_target_resp`, `sp_target_request_json`, etc.) AND Events AND projected
+    /// HTTP columns across ALL observation detail mappers (Tempo, SpanDetail, telemetry details)
+    /// for BOTH dedicated-attribute and direct-Event authorized recordings.
+    #[test]
+    fn codex_r2_p0_04_suppressed_authorized_targets_never_leak_through_observation_details() {
+        // 1) SpanDetail (`map_span_detail` used by `/v1/traces/{id}` & `/v1/sessions/{id}`)
+        let cols = vec![
+            "trace_id".to_string(),
+            "span_id".to_string(),
+            "name".to_string(),
+            "start_time".to_string(),
+            "attributes".to_string(),
+            "resource_attributes".to_string(),
+            "events".to_string(),
+        ];
+        // Case A: Dedicated-attribute authorized recording carrying `payload.capture="policy_suppressed"`
+        let row_dedicated = vec![
+            Value::String("tr-p04-ded".to_string()),
+            Value::String("sp-p04-ded".to_string()),
+            Value::String("POST /checkout".to_string()),
+            Value::String("2026-12-20T12:00:00Z".to_string()),
+            serde_json::json!({
+                "payload.capture": "policy_suppressed",
+                "sp_target_req": "SECRET_DEDICATED_REQ",
+                "sp_target_resp": "SECRET_DEDICATED_RESP",
+                "sp_target_request_json": "SECRET_JSON_REQ",
+                "http.request.method": "POST"
+            }),
+            serde_json::json!({}),
+            serde_json::json!([
+                {
+                    "name": "http.request",
+                    "attributes": { "http.request.body": "SECRET_EV_REQ" }
+                }
+            ]),
+        ];
+        let detail_a =
+            crate::api::traces::map_span_detail(&cols, &row_dedicated).expect("detail A");
+        assert!(!detail_a.attributes.contains_key("sp_target_req"));
+        assert!(!detail_a.attributes.contains_key("sp_target_resp"));
+        assert!(!detail_a.attributes.contains_key("sp_target_request_json"));
+        assert_eq!(
+            detail_a
+                .attributes
+                .get("http.request.method")
+                .map(String::as_str),
+            Some("POST")
+        );
+        assert_eq!(
+            detail_a
+                .attributes
+                .get("payload.capture")
+                .map(String::as_str),
+            Some("policy_suppressed")
+        );
+        assert!(!serde_json::to_string(&detail_a)
+            .unwrap()
+            .contains("SECRET_"));
+
+        // Case B: Direct-Event authorized recording with request-side `payload.omitted_reason="policy"`
+        let row_event_omit = vec![
+            Value::String("tr-p04-ev".to_string()),
+            Value::String("sp-p04-ev".to_string()),
+            Value::String("POST /pay".to_string()),
+            Value::String("2026-12-20T12:00:00Z".to_string()),
+            serde_json::json!({
+                "sp_target_req": "SECRET_REQ_TARGET",
+                "sp_target_resp": "VISIBLE_RESP_TARGET"
+            }),
+            serde_json::json!({}),
+            serde_json::json!([
+                {
+                    "name": "http.request",
+                    "attributes": {
+                        "payload.omitted_reason": "policy",
+                        "http.request.body": "SECRET_EV_BODY"
+                    }
+                },
+                {
+                    "name": "http.response",
+                    "attributes": { "http.response.body": "VISIBLE_EV_RESP" }
+                }
+            ]),
+        ];
+        let detail_b =
+            crate::api::traces::map_span_detail(&cols, &row_event_omit).expect("detail B");
+        assert!(!detail_b.attributes.contains_key("sp_target_req"));
+        assert_eq!(
+            detail_b
+                .attributes
+                .get("sp_target_resp")
+                .map(String::as_str),
+            Some("VISIBLE_RESP_TARGET")
+        );
+        assert!(!serde_json::to_string(&detail_b)
+            .unwrap()
+            .contains("SECRET_"));
+
+        // 2) Telemetry detail mapper (`rows_to_objects` used by `/v1/telemetry/details`)
+        let obj_cols = vec![
+            "attributes".to_string(),
+            "events".to_string(),
+            "http_request_body".to_string(),
+            "http_response_body".to_string(),
+        ];
+        let obj_rows = vec![vec![
+            serde_json::json!({
+                "payload.capture": "policy_suppressed",
+                "sp_target_req": "SECRET_DEDICATED_REQ",
+                "sp_target_resp": "SECRET_DEDICATED_RESP",
+                "keep.tag": "ok"
+            }),
+            serde_json::json!([{
+                "name": "http.request",
+                "attributes": { "http.request.body": "SECRET_EVENT_REQ" }
+            }]),
+            Value::String("SECRET_COL_REQ".to_string()),
+            Value::String("SECRET_COL_RESP".to_string()),
+        ]];
+        let mapped = rows_to_objects(&obj_cols, &obj_rows);
+        let serialized = serde_json::to_string(&mapped[0]).unwrap();
+        assert!(
+            !serialized.contains("SECRET_"),
+            "rows_to_objects leaked target: {serialized}"
+        );
+        assert!(mapped[0]["http_request_body"].is_null());
+        assert!(mapped[0]["http_response_body"].is_null());
+        assert_eq!(mapped[0]["attributes"]["keep.tag"], "ok");
+    }
+
+    /// Codex R2 P1-03: Adversarial oversized protected status (`payload.omitted_reason` 700 KB)
+    /// and MQ IDs (3 × 524 KB `messaging.message.id`) MUST NEVER exceed hard event/aggregate caps.
+    #[test]
+    fn codex_r2_p1_03_adversarial_status_and_mq_id_metadata_cannot_exceed_hard_caps() {
+        // Counterexample 1: 700,000-byte `payload.omitted_reason` on an HTTP Event.
+        let mut s_http = span_at("adv-status-700k", 1_764_790_000);
+        s_http.events.push(SpanEvent {
+            name: canonical_events::HTTP_REQUEST.to_string(),
+            timestamp: s_http.timestamp,
+            attributes: HashMap::from([(
+                status_keys::PAYLOAD_OMITTED_REASON.to_string(),
+                "x".repeat(700_000),
+            )]),
+        });
+        normalize_observation_span(&mut s_http, &HashSet::new());
+        let http_ev = s_http
+            .events
+            .iter()
+            .find(|e| e.name == canonical_events::HTTP_REQUEST)
+            .expect("http.request event");
+        let http_bytes = crate::ingest::normalize::event_payload_bytes(http_ev);
+        assert!(
+            http_bytes <= budgets::NORMALIZED_HTTP_EVENT_MAX_BYTES,
+            "adversarial status pushed HTTP event to {http_bytes} > {}",
+            budgets::NORMALIZED_HTTP_EVENT_MAX_BYTES
+        );
+        assert!(
+            http_ev.attributes[status_keys::PAYLOAD_OMITTED_REASON].len() <= 1_024,
+            "payload.omitted_reason must be bounded <= 1024 B"
+        );
+
+        // Counterexample 2: 3 metadata-only MQ Events each carrying 524,288-byte `messaging.message.id`.
+        let mut s_mq = span_at("adv-mq-ids", 1_764_790_000);
+        for i in 0..3 {
+            s_mq.events.push(SpanEvent {
+                name: canonical_events::MESSAGING_MESSAGE.to_string(),
+                timestamp: s_mq.timestamp,
+                attributes: HashMap::from([
+                    (
+                        canonical_events::MESSAGING_MESSAGE_INDEX.to_string(),
+                        i.to_string(),
+                    ),
+                    (
+                        canonical_events::MESSAGING_MESSAGE_ID.to_string(),
+                        "m".repeat(524_288),
+                    ),
+                ]),
+            });
+        }
+        normalize_observation_span(&mut s_mq, &HashSet::new());
+        let total_bytes: usize = s_mq
+            .events
+            .iter()
+            .map(crate::ingest::normalize::event_payload_bytes)
+            .sum();
+        assert!(
+            total_bytes <= budgets::NORMALIZED_SPAN_AGGREGATE_MAX_BYTES,
+            "adversarial MQ IDs pushed aggregate to {total_bytes} > {}",
+            budgets::NORMALIZED_SPAN_AGGREGATE_MAX_BYTES
+        );
+    }
+
+    /// Codex R2 P1-04: Externally supplied `__softprobe.*` keys in Resource & diagnostic Events,
+    /// plus Instrumentation Scope & Link attributes, MUST obey Observation normalized caps while
+    /// `AuthorizedRecording` stays lossless.
+    #[test]
+    fn codex_r2_p1_04_external_reserved_prefix_scope_and_link_limits() {
+        let mut scope_attrs = Vec::new();
+        scope_attrs.push(serde_json::json!({
+            "key": "scope.giant",
+            "value": { "stringValue": "G".repeat(700_000) }
+        }));
+        for i in 0..270 {
+            scope_attrs.push(serde_json::json!({
+                "key": format!("sc.k.{i:03}"),
+                "value": { "stringValue": "v" }
+            }));
+        }
+        let otlp = serde_json::json!({
+            "resourceSpans": [{
+                "resource": {
+                    "attributes": [
+                        { "key": "service.name", "value": { "stringValue": "ext-cap-svc" } },
+                        { "key": "__softprobe.note", "value": { "stringValue": "N".repeat(700_000) } }
+                    ]
+                },
+                "scopeSpans": [{
+                    "scope": { "name": "s", "version": "1", "attributes": scope_attrs },
+                    "spans": [{
+                        "traceId": "66666666666666666666666666666604",
+                        "spanId": "6666666666666604",
+                        "name": "GET /ext-caps",
+                        "kind": 2,
+                        "startTimeUnixNano": "1734681600000000000",
+                        "endTimeUnixNano": "1734681600010000000",
+                        "attributes": [{ "key": "session.id", "value": { "stringValue": "ses-ext-caps" } }],
+                        "links": [{
+                            "traceId": "77777777777777777777777777777777",
+                            "spanId": "7777777777777777",
+                            "attributes": [
+                                { "key": "link.giant", "value": { "stringValue": "L".repeat(700_000) } }
+                            ]
+                        }],
+                        "events": [{
+                            "name": "diagnostic",
+                            "timeUnixNano": "1734681600005000000",
+                            "attributes": [
+                                { "key": "__softprobe.diag", "value": { "stringValue": "D".repeat(700_000) } }
+                            ]
+                        }]
+                    }]
+                }]
+            }]
+        });
+
+        let req_obs = decode_otlp_traces_json(&serde_json::to_vec(&otlp).unwrap()).unwrap();
+        let (obs_spans, _) = decode_and_normalize_otlp_traces(
+            req_obs,
+            "ws-1",
+            None,
+            None,
+            &[],
+            IngestProvenance::Observation,
+        )
+        .unwrap();
+        let obs = &obs_spans[0];
+        assert!(
+            obs.resource_attributes["__softprobe.note"].len()
+                <= budgets::NORMALIZED_DEFAULT_VALUE_MAX_BYTES,
+            "Resource __softprobe.note bypassed 512 KiB normalized limit"
+        );
+        assert!(
+            obs.events[0].attributes["__softprobe.diag"].len()
+                <= budgets::NORMALIZED_DEFAULT_VALUE_MAX_BYTES,
+            "diagnostic Event __softprobe.diag bypassed 512 KiB normalized limit"
+        );
+        let scope_json: Value = serde_json::from_str(
+            &obs.attributes[crate::models::span::INSTRUMENTATION_SCOPE_ATTRIBUTE],
+        )
+        .unwrap();
+        let scope_arr = scope_json["attributes"].as_array().unwrap();
+        assert!(scope_arr.len() <= budgets::NORMALIZED_MAX_ATTRIBUTES);
+        for item in scope_arr {
+            let val = item["value"]["stringValue"].as_str().unwrap();
+            assert!(val.len() <= budgets::NORMALIZED_DEFAULT_VALUE_MAX_BYTES);
+        }
+        let links_json: Value =
+            serde_json::from_str(&obs.attributes[crate::models::span::LINKS_ATTRIBUTE]).unwrap();
+        let link_val = links_json[0]["attributes"][0]["value"]["stringValue"]
+            .as_str()
+            .unwrap();
+        assert!(link_val.len() <= budgets::NORMALIZED_DEFAULT_VALUE_MAX_BYTES);
+
+        // AuthorizedRecording MUST remain 100% lossless!
+        let req_auth = decode_otlp_traces_json(&serde_json::to_vec(&otlp).unwrap()).unwrap();
+        let (auth_spans, _) = decode_and_normalize_otlp_traces(
+            req_auth,
+            "ws-1",
+            None,
+            None,
+            &[],
+            IngestProvenance::AuthorizedRecording,
+        )
+        .unwrap();
+        assert_eq!(
+            auth_spans[0].resource_attributes["__softprobe.note"].len(),
+            700_000
+        );
+        let auth_links: Value =
+            serde_json::from_str(&auth_spans[0].attributes[crate::models::span::LINKS_ATTRIBUTE])
+                .unwrap();
+        assert_eq!(
+            auth_links[0]["attributes"][0]["value"]["stringValue"]
+                .as_str()
+                .unwrap()
+                .len(),
+            700_000
+        );
+    }
+
+    /// Codex R2 P1-05: Exact Branch B counterexample proving immutable pre-mutation inbound
+    /// body-presence snapshot (`max(1, 0) + 2 = 3` under global suppression; `max(1, 0) + 1 = 2`
+    /// without global suppression).
+    #[test]
+    fn codex_r2_p1_05_mq_branch_b_immutable_inbound_snapshot_counterexample() {
+        let _diag_lock = crate::self_monitoring::global_diag_counter_test_lock();
+
+        // Suppressed case: 2 incoming MQ events BOTH carrying explicit body, 1 ALSO carrying
+        // `payload.omitted_reason`, missing total, existing omitted=1, global suppression=true.
+        let mut s_sup = span_at("mq-r2-b-sup", 1_764_790_000);
+        s_sup.attributes.insert(
+            status_keys::PAYLOAD_CAPTURE.to_string(),
+            status_keys::CAPTURE_POLICY_SUPPRESSED.to_string(),
+        );
+        s_sup.attributes.insert(
+            canonical_events::MESSAGING_BATCH_OMITTED_BODY_COUNT.to_string(),
+            "1".to_string(),
+        );
+        let mut ev0 = make_mq_event(Some(0), Some("body-0"));
+        ev0.attributes.insert(
+            status_keys::PAYLOAD_OMITTED_REASON.to_string(),
+            "policy".to_string(),
+        );
+        let ev1 = make_mq_event(Some(1), Some("body-1"));
+        s_sup.events.push(ev0.clone());
+        s_sup.events.push(ev1.clone());
+        normalize_observation_span(&mut s_sup, &HashSet::new());
+        assert_eq!(
+            s_sup
+                .attributes
+                .get(canonical_events::MESSAGING_BATCH_OMITTED_BODY_COUNT)
+                .map(String::as_str),
+            Some("3"),
+            "Branch B immutable inbound snapshot MUST yield max(1, 0) + 2 = 3"
+        );
+
+        // Unsuppressed case: same 2 events, global suppression=false -> max(1, 0) + 1 = 2.
+        let mut s_unsup = span_at("mq-r2-b-unsup", 1_764_790_000);
+        s_unsup.attributes.insert(
+            canonical_events::MESSAGING_BATCH_OMITTED_BODY_COUNT.to_string(),
+            "1".to_string(),
+        );
+        s_unsup.events.push(ev0);
+        s_unsup.events.push(ev1);
+        normalize_observation_span(&mut s_unsup, &HashSet::new());
+        assert_eq!(
+            s_unsup
+                .attributes
+                .get(canonical_events::MESSAGING_BATCH_OMITTED_BODY_COUNT)
+                .map(String::as_str),
+            Some("2"),
+            "Branch B unsuppressed MUST yield max(1, 0) + 1 = 2"
+        );
+    }
+
+    /// Codex R2 P1-07: Literal `\u{001e}j:[1,2]` and `\u{001e}s:hi` as actual HTTP request/response
+    /// bodies MUST decode ONCE (never double-decoded in Arrow) across BOTH Observation & AuthorizedRecording!
+    #[test]
+    fn codex_r2_p1_07_physical_http_columns_single_decode_for_sentinel_prefixes() {
+        let lit_j = "\u{001e}j:[1,2]";
+        let lit_s = "\u{001e}s:hi";
+        let otlp = serde_json::json!({
+            "resourceSpans": [{
+                "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "sentinel-http-svc" } }] },
+                "scopeSpans": [{
+                    "spans": [{
+                        "traceId": "88888888888888888888888888888807",
+                        "spanId": "8888888888888807",
+                        "name": "POST /sentinel-http",
+                        "kind": 2,
+                        "startTimeUnixNano": "1734681600000000000",
+                        "endTimeUnixNano": "1734681600010000000",
+                        "attributes": [{ "key": "session.id", "value": { "stringValue": "ses-sent-http" } }],
+                        "events": [
+                            {
+                                "name": "http.request",
+                                "timeUnixNano": "1734681600001000000",
+                                "attributes": [
+                                    { "key": "http.request.body", "value": { "stringValue": lit_j } }
+                                ]
+                            },
+                            {
+                                "name": "http.response",
+                                "timeUnixNano": "1734681600002000000",
+                                "attributes": [
+                                    { "key": "http.response.body", "value": { "stringValue": lit_s } }
+                                ]
+                            }
+                        ]
+                    }]
+                }]
+            }]
+        });
+
+        for provenance in [
+            IngestProvenance::Observation,
+            IngestProvenance::AuthorizedRecording,
+        ] {
+            let req = decode_otlp_traces_json(&serde_json::to_vec(&otlp).unwrap()).unwrap();
+            let (spans, _) =
+                decode_and_normalize_otlp_traces(req, "ws-1", None, None, &[], provenance).unwrap();
+            assert_eq!(spans[0].http_request_body.as_deref(), Some(lit_j));
+            assert_eq!(spans[0].http_response_body.as_deref(), Some(lit_s));
+
+            let schema = TraceTable::schema_with_promoted_columns(&[]);
+            let batches =
+                Span::to_variant_record_batches_by_date(spans, &schema).expect("arrow batch");
+            let req_col = batches[0]
+                .column_by_name("http_request_body")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let resp_col = batches[0]
+                .column_by_name("http_response_body")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            assert_eq!(
+                req_col.value(0),
+                lit_j,
+                "Arrow double-decoded \\u{{001e}}j: on provenance {provenance:?}"
+            );
+            assert_eq!(
+                resp_col.value(0),
+                lit_s,
+                "Arrow double-decoded \\u{{001e}}s: on provenance {provenance:?}"
+            );
+        }
+    }
+
+    /// Codex R2 P1-08: Preflight invalid-provenance query passes `prepare_checked` AND catches
+    /// ALL 6 boundary timestamps including `make_timestamp_ns((-9223372036854775808)::BIGINT)`.
+    #[test]
+    fn codex_r2_p1_08_preflight_checked_sql_catches_int64_min_and_infinities() {
+        let conn = Connection::open_in_memory().expect("duckdb");
+        conn.execute_batch(crate::sql::schema::TRACES_DDL)
+            .expect("traces ddl");
+        conn.execute_batch(
+            "INSERT INTO traces (session_id, trace_id, span_id, app_id, message_type, timestamp, attributes, resource_attributes, events, ingest_provenance) VALUES \
+             ('s', 't', 'b1', 'svc', 'op', make_timestamp_ns((-9223372036854775808)::BIGINT), JSON '{}'::VARIANT, JSON '{}'::VARIANT, JSON '[]'::VARIANT, 'BAD1'), \
+             ('s', 't', 'b2', 'svc', 'op', TIMESTAMP_NS '1677-09-21 00:12:43.145224194', JSON '{}'::VARIANT, JSON '{}'::VARIANT, JSON '[]'::VARIANT, 'BAD2'), \
+             ('s', 't', 'b3', 'svc', 'op', TIMESTAMP_NS '2262-04-11 12:00:00', JSON '{}'::VARIANT, JSON '{}'::VARIANT, JSON '[]'::VARIANT, 'BAD3'), \
+             ('s', 't', 'b4', 'svc', 'op', TIMESTAMP_NS '2262-04-11 23:47:16.854775806', JSON '{}'::VARIANT, JSON '{}'::VARIANT, JSON '[]'::VARIANT, 'BAD4'), \
+             ('s', 't', 'b5', 'svc', 'op', CAST('-infinity' AS TIMESTAMP_NS), JSON '{}'::VARIANT, JSON '{}'::VARIANT, JSON '[]'::VARIANT, 'BAD5'), \
+             ('s', 't', 'b6', 'svc', 'op', CAST('infinity' AS TIMESTAMP_NS), JSON '{}'::VARIANT, JSON '{}'::VARIANT, JSON '[]'::VARIANT, 'BAD6'), \
+             ('s', 't', 'ok', 'svc', 'op', TIMESTAMP_NS '2026-12-20 00:00:00', JSON '{}'::VARIANT, JSON '{}'::VARIANT, JSON '[]'::VARIANT, 'OBSERVATION');",
+        )
+        .expect("insert boundary rows");
+
+        let sql = crate::sql::ducklake::traces_invalid_provenance_count_sql("traces");
+        let mut stmt = crate::sql::prepare_checked(&conn, &sql)
+            .expect("preflight scan MUST pass repository checked SQL gate");
+        let count: i64 = stmt.query_row([], |r| r.get(0)).expect("count invalid");
+        assert_eq!(
+            count, 6,
+            "preflight scan must detect all 6 extreme TIMESTAMP_NS rows including INT64_MIN"
+        );
+    }
+
+    /// Codex R2 P1-09: Raw YAML activation hashing canonicalizes table order, AND preserved custom
+    /// columns colliding with an overlapping active family are rejected before activation.
+    #[test]
+    fn codex_r2_p1_09_raw_activation_hash_and_preserved_overlap_validation() {
+        let raw_tl = "specVersion: softprobe.promotion.v1\ntarget:\n  kind: telemetry_columns\n  tables: [traces, logs]\ncolumns:\n  - name: biz_tag\n    type: string\n    nullable: true\n    source: { from: attribute, key: biz.v1 }\n";
+        let raw_lt = "specVersion: softprobe.promotion.v1\ntarget:\n  kind: telemetry_columns\n  tables: [logs, traces]\ncolumns:\n  - name: biz_tag\n    type: string\n    nullable: true\n    source: { from: attribute, key: biz.v1 }\n";
+        let act_tl = crate::promotion::telemetry_spec_activation(
+            raw_tl,
+            &["traces".to_string(), "logs".to_string()],
+        );
+        let act_lt = crate::promotion::telemetry_spec_activation(
+            raw_lt,
+            &["logs".to_string(), "traces".to_string()],
+        );
+        assert_eq!(
+            act_tl, act_lt,
+            "raw uncanonicalized [traces, logs] and [logs, traces] YAML MUST hash identically"
+        );
+
+        // Existing active families: `[logs, traces]` has custom `col_x` from `a.v1`, AND `[traces]`
+        // already has `col_x` from `a.v2`. Updating `[logs, traces]` with unrelated `col_y` MUST
+        // reject the conflicting preserved `col_x` rather than activating an inconsistent active set!
+        let crate::promotion::PromotionManifest::TelemetryColumns(m_lt) =
+            crate::promotion::parse_promotion_manifest(
+                "specVersion: softprobe.promotion.v1\ntarget: { kind: telemetry_columns, tables: [logs, traces] }\ncolumns:\n  - name: col_x\n    type: string\n    nullable: true\n    source: { from: attribute, key: a.v1 }\n",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        let crate::promotion::PromotionManifest::TelemetryColumns(m_t) =
+            crate::promotion::parse_promotion_manifest(
+                "specVersion: softprobe.promotion.v1\ntarget: { kind: telemetry_columns, tables: [traces] }\ncolumns:\n  - name: col_x\n    type: string\n    nullable: true\n    source: { from: attribute, key: a.v2 }\n",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        let crate::promotion::PromotionManifest::TelemetryColumns(incoming_y) =
+            crate::promotion::parse_promotion_manifest(
+                "specVersion: softprobe.promotion.v1\ntarget: { kind: telemetry_columns, tables: [logs, traces] }\ncolumns:\n  - name: col_y\n    type: string\n    nullable: true\n    source: { from: attribute, key: b.v1 }\n",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        let err = crate::promotion::merge_telemetry_promotion_preserving_custom(
+            &[m_lt, m_t],
+            &incoming_y,
+        )
+        .expect_err("preserved custom column conflicting with overlapping active family must fail");
+        assert_eq!(err.code(), "merge_conflicting_duplicate_column");
+    }
+
+    /// Codex R2 NEW P1-12: Structural TraceQL timestamp rendering MUST NOT corrupt quoted user
+    /// string literals like `"start_time_unix_nano"` or `"end_time_unix_nano"`.
+    #[test]
+    fn codex_r2_p1_12_traceql_literal_start_time_unix_nano_preserved() {
+        let conn = Connection::open_in_memory().expect("duckdb");
+        conn.execute_batch(crate::sql::schema::TRACES_DDL)
+            .expect("traces ddl");
+        let ts = Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap();
+        let ts_ns = ts.timestamp_nanos_opt().unwrap();
+
+        let mut s_match = span_at("ses-lit", ts.timestamp());
+        s_match.trace_id = "77777777777777777777777777771212".to_string();
+        s_match.span_id = "7777777777771212".to_string();
+        s_match.app_id = "row-lit-match".to_string();
+        s_match.http_request_body = Some("start_time_unix_nano".to_string());
+
+        let mut s_disabled = s_match.clone();
+        s_disabled.app_id = "row-lit-disabled".to_string();
+        s_disabled.http_request_body = None;
+        s_disabled.attributes.insert(
+            status_keys::PAYLOAD_CAPTURE.to_string(),
+            status_keys::CAPTURE_DISABLED.to_string(),
+        );
+
+        let mut s_suppressed = s_match.clone();
+        s_suppressed.app_id = "row-lit-suppressed".to_string();
+        s_suppressed.http_request_body = None;
+        s_suppressed.attributes.insert(
+            status_keys::PAYLOAD_CAPTURE.to_string(),
+            status_keys::CAPTURE_POLICY_SUPPRESSED.to_string(),
+        );
+
+        insert_span_into_duckdb(&conn, &s_match);
+        insert_span_into_duckdb(&conn, &s_disabled);
+        insert_span_into_duckdb(&conn, &s_suppressed);
+        conn.execute_batch(
+            "UPDATE traces SET instrumentation_scope = JSON '{\"name\":\"otel-rust\"}'::VARIANT;",
+        )
+        .expect("set scope");
+
+        for query_str in [
+            r#"{ span.http.request.body = "start_time_unix_nano" }"#,
+            r#"{ span.http.request.body = "start_time_unix_nano" && instrumentation.name = "otel-rust" }"#,
+        ] {
+            let sel = parse_traceql(query_str).expect("parse");
+            let params = TraceScanParams {
+                tags: &BTreeMap::new(),
+                selector: Some(&sel),
+                min_duration_ns: None,
+                max_duration_ns: None,
+                start_ns: Some(ts_ns - 60_000_000_000),
+                end_ns: Some(ts_ns + 60_000_000_000),
+                limit: 10,
+            };
+            let trusted = trace_scan_sql(params, None).expect("compile");
+            let mut stmt = conn.prepare(trusted.as_str()).expect("prepare");
+            let mut rows = stmt.query([]).expect("execute");
+            let col_count = rows.as_ref().unwrap().column_count();
+            let col_names: Vec<String> = (0..col_count)
+                .map(|i| rows.as_ref().unwrap().column_name(i).unwrap().clone())
+                .collect();
+            let svc_idx = col_names.iter().position(|c| c == "service_name").unwrap();
+            let flag_idx = col_names
+                .iter()
+                .position(|c| c == "sql_matched_filter")
+                .unwrap();
+            let mut flags = HashMap::new();
+            while let Some(row) = rows.next().unwrap() {
+                flags.insert(
+                    row.get::<_, String>(svc_idx).unwrap(),
+                    row.get::<_, bool>(flag_idx).unwrap(),
+                );
+            }
+            assert_eq!(flags.get("row-lit-match"), Some(&true), "query {query_str}");
+            assert_eq!(
+                flags.get("row-lit-disabled"),
+                Some(&false),
+                "query {query_str}"
+            );
+            assert_eq!(
+                flags.get("row-lit-suppressed"),
+                Some(&false),
+                "query {query_str}"
+            );
+        }
+    }
+
+    /// Codex R2 NEW P1-14: Structural `promotion_spec_targets_traces` must NOT misclassify a valid
+    /// logs-only promotion named `message_type` sourced from `traces.kind` as targeting `traces`!
+    #[test]
+    fn codex_r2_p1_14_logs_only_promotion_with_traces_substring_does_not_block_preflight() {
+        let logs_yaml = r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [logs]
+columns:
+  - name: message_type
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: traces.kind
+"#;
+        assert!(
+            !DuckLakeWriter::promotion_spec_targets_traces("logs", logs_yaml),
+            "logs-only spec with target_tables='logs' and key 'traces.kind' MUST NOT target traces"
+        );
+        assert!(
+            !DuckLakeWriter::promotion_spec_targets_traces("", logs_yaml),
+            "legacy logs-only spec with empty target_tables MUST parse target.tables structurally"
+        );
+        assert!(DuckLakeWriter::promotion_spec_targets_traces(
+            "logs,traces",
+            logs_yaml
+        ));
+        assert!(DuckLakeWriter::promotion_spec_targets_traces(
+            "",
+            "unparseable: [yaml"
+        ));
+    }
+
+    /// Codex R2 NEW P1-15: `merge_telemetry_promotion_delta` appends only the new column against
+    /// the latest active manifest (never reverting a newer mapping on an unrelated column).
+    #[test]
+    fn codex_r2_p1_15_strict_delta_merge_preserves_newer_mapping_and_rejects_conflict() {
+        let crate::promotion::PromotionManifest::TelemetryColumns(latest) =
+            crate::promotion::parse_promotion_manifest(
+                "specVersion: softprobe.promotion.v1\ntarget: { kind: telemetry_columns, tables: [traces] }\ncolumns:\n  - name: col_x\n    type: string\n    nullable: true\n    source: { from: attribute, key: x.v2 }\n",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        let crate::promotion::PromotionManifest::TelemetryColumns(delta_y) =
+            crate::promotion::parse_promotion_manifest(
+                "specVersion: softprobe.promotion.v1\ntarget: { kind: telemetry_columns, tables: [traces] }\ncolumns:\n  - name: col_y\n    type: string\n    nullable: true\n    source: { from: attribute, key: y.v1 }\n",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        let merged = crate::promotion::merge_telemetry_promotion_delta(
+            std::slice::from_ref(&latest),
+            &delta_y,
+        )
+        .expect("delta merge");
+        assert_eq!(merged.columns.len(), 2);
+        assert_eq!(
+            merged.columns[0].source,
+            PromotionSource::Attribute {
+                key: "x.v2".to_string()
+            }
+        );
+        assert_eq!(
+            merged.columns[1].source,
+            PromotionSource::Attribute {
+                key: "y.v1".to_string()
+            }
+        );
+
+        let crate::promotion::PromotionManifest::TelemetryColumns(conflicting_x) =
+            crate::promotion::parse_promotion_manifest(
+                "specVersion: softprobe.promotion.v1\ntarget: { kind: telemetry_columns, tables: [traces] }\ncolumns:\n  - name: col_x\n    type: string\n    nullable: true\n    source: { from: attribute, key: x.v1 }\n",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        let err = crate::promotion::merge_telemetry_promotion_delta(&[latest], &conflicting_x)
+            .expect_err("delta conflicting with existing source must be rejected");
+        assert_eq!(err.code(), "merge_conflicting_duplicate_column");
     }
 }

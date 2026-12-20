@@ -13,40 +13,106 @@ pub const RESERVED_PROMOTED_ATTRIBUTE_PREFIX: &str = "__softprobe.promoted.";
 pub fn encode_instrumentation_scope(
     scope: &opentelemetry_proto::tonic::common::v1::InstrumentationScope,
 ) -> String {
-    let attributes = crate::models::key_values_to_map(&scope.attributes)
+    encode_instrumentation_scope_with_provenance(
+        scope,
+        crate::payload_policy::IngestProvenance::AuthorizedRecording,
+    )
+}
+
+pub fn encode_instrumentation_scope_with_provenance(
+    scope: &opentelemetry_proto::tonic::common::v1::InstrumentationScope,
+    provenance: crate::payload_policy::IngestProvenance,
+) -> String {
+    use crate::payload_policy::budgets;
+    let (name, version, attr_map) = if provenance.is_observation() {
+        let (name_b, _) = crate::ingest::normalize::truncate_utf8_bytes(
+            &scope.name,
+            budgets::NORMALIZED_DEFAULT_VALUE_MAX_BYTES,
+        );
+        let (ver_b, _) = crate::ingest::normalize::truncate_utf8_bytes(
+            &scope.version,
+            budgets::NORMALIZED_DEFAULT_VALUE_MAX_BYTES,
+        );
+        let (attrs, _) = crate::ingest::normalize::decode_otlp_key_values_bounded(
+            &scope.attributes,
+            budgets::NORMALIZED_MAX_ATTRIBUTES,
+            budgets::NORMALIZED_DEFAULT_VALUE_MAX_BYTES,
+        );
+        (name_b.to_string(), ver_b.to_string(), attrs)
+    } else {
+        (
+            scope.name.clone(),
+            scope.version.clone(),
+            crate::models::key_values_to_map(&scope.attributes),
+        )
+    };
+    let attributes = attr_map
         .into_iter()
         .map(|(key, value)| {
             serde_json::json!({
                 "key": key,
-                "value": {"stringValue": value},
+                "value": {"stringValue": crate::models::decode_stored_text(&value)},
             })
         })
         .collect::<Vec<_>>();
     serde_json::json!({
-        "name": scope.name,
-        "version": scope.version,
+        "name": name,
+        "version": version,
         "attributes": attributes,
     })
     .to_string()
 }
 
 pub fn encode_links(links: &[opentelemetry_proto::tonic::trace::v1::span::Link]) -> String {
-    serde_json::json!(links
+    encode_links_with_provenance(
+        links,
+        crate::payload_policy::IngestProvenance::AuthorizedRecording,
+    )
+}
+
+pub fn encode_links_with_provenance(
+    links: &[opentelemetry_proto::tonic::trace::v1::span::Link],
+    provenance: crate::payload_policy::IngestProvenance,
+) -> String {
+    use crate::payload_policy::budgets;
+    let slice = if provenance.is_observation() && links.len() > budgets::NORMALIZED_MAX_EVENTS {
+        &links[..budgets::NORMALIZED_MAX_EVENTS]
+    } else {
+        links
+    };
+    serde_json::json!(slice
         .iter()
         .map(|link| {
-            let attributes = crate::models::key_values_to_map(&link.attributes)
+            let (trace_state, attr_map) = if provenance.is_observation() {
+                let (ts_b, _) = crate::ingest::normalize::truncate_utf8_bytes(
+                    &link.trace_state,
+                    budgets::NORMALIZED_DEFAULT_VALUE_MAX_BYTES,
+                );
+                let (attrs, _) = crate::ingest::normalize::decode_otlp_key_values_bounded(
+                    &link.attributes,
+                    budgets::NORMALIZED_MAX_ATTRIBUTES,
+                    budgets::NORMALIZED_DEFAULT_VALUE_MAX_BYTES,
+                );
+                (ts_b.to_string(), attrs)
+            } else {
+                (
+                    link.trace_state.clone(),
+                    crate::models::key_values_to_map(&link.attributes),
+                )
+            };
+            let attributes = attr_map
                 .into_iter()
                 .map(|(key, value)| {
                     serde_json::json!({
                         "key": key,
-                        "value": {"stringValue": value},
+                        "value": {"stringValue": crate::models::decode_stored_text(&value)},
                     })
                 })
                 .collect::<Vec<_>>();
             serde_json::json!({
                 "traceId": hex::encode(&link.trace_id),
                 "spanId": hex::encode(&link.span_id),
-                "traceState": link.trace_state,
+                "traceState": trace_state,
                 "attributes": attributes,
                 "flags": link.flags,
             })

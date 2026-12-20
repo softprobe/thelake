@@ -438,7 +438,10 @@ impl TraceQueryBackend for DuckLakeTraceBackend {
         ctx: &CompatWorkspaceContext,
         request: TraceSearchRequest,
     ) -> Result<Vec<TraceSearchHit>, CompatError> {
-        let spans_with_flags = self.scan_with_match_flags(ctx, &request, None).await?;
+        let mut spans_with_flags = self.scan_with_match_flags(ctx, &request, None).await?;
+        for (span, _) in &mut spans_with_flags {
+            apply_observation_suppression_to_trace_span(span);
+        }
         let uses_http_body = request_uses_http_body_alias(&request);
         let mut by_trace: BTreeMap<String, Vec<(TraceSpan, Option<bool>)>> = BTreeMap::new();
         for pair in spans_with_flags {
@@ -701,17 +704,72 @@ fn apply_observation_suppression_to_trace_span(span: &mut TraceSpan) {
         attr.key == status_keys::PAYLOAD_HEADERS_CAPTURE
             && PayloadPolicy::is_headers_capture_disabled_value(&attr.value)
     });
-    if !global_suppressed && !headers_disabled {
-        return;
-    }
+
+    let mut req_body_omitted = false;
+    let mut req_headers_omitted = false;
+    let mut resp_body_omitted = false;
+    let mut resp_headers_omitted = false;
+
     for ev in &mut span.events {
+        let body_omitted = ev.attributes.iter().any(|attr| {
+            attr.key == status_keys::PAYLOAD_OMITTED_REASON && !attr.value.trim().is_empty()
+        });
+        let hdr_omitted = ev.attributes.iter().any(|attr| {
+            attr.key == status_keys::PAYLOAD_HEADERS_OMITTED_REASON && !attr.value.trim().is_empty()
+        });
+        if ev.name == canonical_events::HTTP_REQUEST {
+            req_body_omitted |= body_omitted;
+            req_headers_omitted |= hdr_omitted;
+        } else if ev.name == canonical_events::HTTP_RESPONSE {
+            resp_body_omitted |= body_omitted;
+            resp_headers_omitted |= hdr_omitted;
+        }
         if global_suppressed {
             ev.attributes
-                .retain(|attr| !PayloadPolicy::is_legacy_payload_attribute(&attr.key));
-        } else if headers_disabled {
-            ev.attributes.retain(|attr| {
-                attr.key != canonical_events::HTTP_REQUEST_HEADERS
-                    && attr.key != canonical_events::HTTP_RESPONSE_HEADERS
+                .retain(|attr| !PayloadPolicy::is_suppressed_read_payload_or_target_key(&attr.key));
+        } else {
+            if headers_disabled || hdr_omitted {
+                ev.attributes.retain(|attr| {
+                    attr.key != canonical_events::HTTP_REQUEST_HEADERS
+                        && attr.key != canonical_events::HTTP_RESPONSE_HEADERS
+                });
+            }
+            if body_omitted {
+                ev.attributes.retain(|attr| {
+                    !PayloadPolicy::is_suppressed_request_body_or_target_key(&attr.key)
+                        && !PayloadPolicy::is_suppressed_response_body_or_target_key(&attr.key)
+                        && attr.key != canonical_events::DB_QUERY_TEXT
+                        && attr.key != "db.statement"
+                        && attr.key != canonical_events::RPC_REQUEST_BODY
+                        && attr.key != canonical_events::RPC_RESPONSE_BODY
+                        && attr.key != canonical_events::MESSAGING_MESSAGE_BODY
+                });
+            }
+        }
+    }
+
+    // Scrub top-level `span.attributes` as well so suppressed authorized recording Targets
+    // (`sp_target_req`, `sp_target_resp`, `sp_target_request_json`, etc.) and legacy payload
+    // attributes NEVER leak through Tempo observation detail or span-set responses (R2 P0-04).
+    if global_suppressed {
+        span.attributes
+            .retain(|attr| !PayloadPolicy::is_suppressed_read_payload_or_target_key(&attr.key));
+    } else {
+        if headers_disabled || req_headers_omitted {
+            span.attributes
+                .retain(|attr| attr.key != canonical_events::HTTP_REQUEST_HEADERS);
+        }
+        if headers_disabled || resp_headers_omitted {
+            span.attributes
+                .retain(|attr| attr.key != canonical_events::HTTP_RESPONSE_HEADERS);
+        }
+        if req_body_omitted {
+            span.attributes
+                .retain(|attr| !PayloadPolicy::is_suppressed_request_body_or_target_key(&attr.key));
+        }
+        if resp_body_omitted {
+            span.attributes.retain(|attr| {
+                !PayloadPolicy::is_suppressed_response_body_or_target_key(&attr.key)
             });
         }
     }

@@ -61,11 +61,22 @@ impl ObservationVisibilityColumns {
     }
 }
 
-/// DuckDB SQL expression stripping all leading/trailing ASCII and Unicode whitespace
-/// (spaces, tabs, CR, LF, VT, FF, NBSP, ideographic space, etc.) matching Rust `str::trim()`.
+/// DuckDB SQL expression stripping the exact 25-codepoint Rust `char::is_whitespace()`
+/// (`Unicode White_Space` property: ASCII `\t\n\x0b\x0c\r `, U+0085 NEL, U+00A0 NBSP,
+/// U+1680, U+2000..=U+200A, U+2028, U+2029, U+202F, U+205F, U+3000 — explicitly
+/// excluding U+FEFF BOM which Rust `str::trim()` preserves).
 fn sql_trim_ws(expr: &str) -> String {
     format!(
-        "regexp_replace({expr}, '^[\\t\\n\\x0b\\x0c\\r \\x{{00A0}}\\x{{1680}}\\x{{2000}}-\\x{{200A}}\\x{{2028}}\\x{{2029}}\\x{{202F}}\\x{{205F}}\\x{{3000}}\\x{{FEFF}}]+|[\\t\\n\\x0b\\x0c\\r \\x{{00A0}}\\x{{1680}}\\x{{2000}}-\\x{{200A}}\\x{{2028}}\\x{{2029}}\\x{{202F}}\\x{{205F}}\\x{{3000}}\\x{{FEFF}}]+$', '', 'g')"
+        "regexp_replace({expr}, '^[\\t\\n\\x0b\\x0c\\r \\x{{0085}}\\x{{00A0}}\\x{{1680}}\\x{{2000}}-\\x{{200A}}\\x{{2028}}\\x{{2029}}\\x{{202F}}\\x{{205F}}\\x{{3000}}]+|[\\t\\n\\x0b\\x0c\\r \\x{{0085}}\\x{{00A0}}\\x{{1680}}\\x{{2000}}-\\x{{200A}}\\x{{2028}}\\x{{2029}}\\x{{202F}}\\x{{205F}}\\x{{3000}}]+$', '', 'g')"
+    )
+}
+
+/// DuckDB SQL expression matching Rust `trimmed.parse::<i64>().ok() == Some(2)` strictly
+/// (ASCII integer grammar `^[+-]?[0-9]+$`; rejects `"2.4"`, `"2.0"`, `"2e0"` that DuckDB
+/// `TRY_CAST(... AS BIGINT)` otherwise rounds/coerces to `2`).
+fn sql_env_not_replay_2(trimmed_expr: &str) -> String {
+    format!(
+        "CASE WHEN regexp_matches({trimmed_expr}, '^[+-]?[0-9]+$') THEN COALESCE(TRY_CAST({trimmed_expr} AS BIGINT), 0) ELSE 0 END <> 2"
     )
 }
 
@@ -115,12 +126,12 @@ pub fn observation_visible_sql_for_columns(
     // 3) Replay environment == 2 (all 4 across Span & Resource) + optional physical `record_environment`.
     if cols.has_record_environment {
         let trimmed = sql_trim_ws(&format!("CAST({p}record_environment AS VARCHAR)"));
-        parts.push(format!("COALESCE(TRY_CAST({trimmed} AS BIGINT), 0) <> 2"));
+        parts.push(sql_env_not_replay_2(&trimmed));
     }
     for bag in ["attributes", "resource_attributes"] {
         for key in visibility::REPLAY_ENVIRONMENT_KEYS {
             let trimmed = sql_trim_ws(&format!("CAST({p}{bag}['{key}'] AS VARCHAR)"));
-            parts.push(format!("COALESCE(TRY_CAST({trimmed} AS BIGINT), 0) <> 2"));
+            parts.push(sql_env_not_replay_2(&trimmed));
         }
     }
 
@@ -166,18 +177,40 @@ pub(crate) fn sql_contains_observation_visibility_predicate(sql: &str) -> bool {
 }
 
 /// Inspect physical `traces` columns on an attached DuckDB connection to detect optional promoted
-/// replay columns (`record_replay_id`, `record_environment`). Fails safe to all-false only when the
-/// table does not exist yet on an empty catalog.
+/// replay columns (`record_replay_id`, `record_environment`).
+///
+/// Fail-closed (R2 P0-02): ONLY a confirmed missing-table `DESCRIBE` error (`does not exist`)
+/// maps to `ObservationVisibilityColumns::default()`. Every other catalog/metadata error is
+/// propagated so transient probe failures can NEVER silently bypass physical replay isolation.
 pub(crate) fn probe_traces_visibility_columns(
     conn: &duckdb::Connection,
     table_ref: &str,
-) -> ObservationVisibilityColumns {
+) -> anyhow::Result<ObservationVisibilityColumns> {
+    let bare_table = table_ref
+        .rsplit('.')
+        .next()
+        .unwrap_or(table_ref)
+        .trim()
+        .trim_matches('"')
+        .to_ascii_lowercase();
     match crate::storage::schema::describe_table_columns(conn, table_ref) {
-        Ok(cols) => ObservationVisibilityColumns {
+        Ok(cols) => Ok(ObservationVisibilityColumns {
             has_record_replay_id: cols.contains_key("record_replay_id"),
             has_record_environment: cols.contains_key("record_environment"),
-        },
-        Err(_) => ObservationVisibilityColumns::default(),
+        }),
+        Err(err) => {
+            let lower = err.to_string().to_ascii_lowercase();
+            let exact_missing_target = !bare_table.is_empty()
+                && (lower.contains(&format!("table with name {bare_table} does not exist"))
+                    || lower.contains(&format!("table with name \"{bare_table}\" does not exist")));
+            if exact_missing_target {
+                Ok(ObservationVisibilityColumns::default())
+            } else {
+                Err(anyhow::anyhow!(
+                    "failed probing traces visibility columns on {table_ref}: {err}"
+                ))
+            }
+        }
     }
 }
 

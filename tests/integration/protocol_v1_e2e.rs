@@ -20,7 +20,9 @@ mod protocol_v1_e2e_tests {
         IngestProvenance, PayloadPolicy, CATALOG_SCHEMA_MARKER_KEY, CATALOG_SCHEMA_MARKER_VALUE,
     };
     use softprobe_runtime::promotion::ensure_promotion_metadata_tables;
-    use softprobe_runtime::session_summary::ensure_session_summary_tables;
+    use softprobe_runtime::session_summary::{
+        ensure_session_summary_tables, ensure_shared_session_summary_tables,
+    };
     use softprobe_runtime::storage::ducklake::{open_attached_from_warehouse, AttachedSession};
     use softprobe_runtime::tag_index::{ensure_tag_index_table, TagIndexReader};
     use softprobe_runtime::workspace::{ScopeProvisioningRequest, WorkspaceManager};
@@ -499,6 +501,75 @@ columns:
             "incompatible physical column type must return HTTP 409: {body}"
         );
         assert_eq!(body["error"]["code"], "column_type_conflict");
+
+        // R2 NEW P1-13: Cold reopen IMMEDIATELY after the HTTP 409 rejection (with incompatible
+        // extra nullable physical column `db_operation BIGINT` still on DuckLake `traces`!) MUST
+        // succeed on cold writer initialization and preserve the prior active `division_name`
+        // manifest WITHOUT extracting unapproved `db_operation`!
+        {
+            let cold_mgr = WorkspaceManager::connect(Arc::new(config.clone()), None)
+                .await
+                .expect("cold manager after 409");
+            let cold_ws = cold_mgr
+                .workspace_for(&workspace_id)
+                .await
+                .expect("cold workspace after 409");
+            let cold_otlp = json!({
+                "resourceSpans": [{
+                    "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "cold-svc" } }] },
+                    "scopeSpans": [{
+                        "spans": [{
+                            "traceId": "2222222222222222222222222222c01d",
+                            "spanId": "222222222222c01d",
+                            "name": "SELECT cold",
+                            "kind": 3,
+                            "startTimeUnixNano": "1734681600000000000",
+                            "endTimeUnixNano": "1734681600020000000",
+                            "attributes": [
+                                { "key": "session.id", "value": { "stringValue": "ses-cold-after-409" } },
+                                { "key": "biz.division", "value": { "stringValue": "enterprise" } },
+                                { "key": "db.operation.name", "value": { "stringValue": "999" } }
+                            ]
+                        }]
+                    }]
+                }]
+            });
+            let cold_req =
+                decode_otlp_traces_json(&serde_json::to_vec(&cold_otlp).unwrap()).unwrap();
+            let (cold_spans, _) = decode_and_normalize_otlp_traces(
+                cold_req,
+                &workspace_id,
+                None,
+                None,
+                &[],
+                IngestProvenance::Observation,
+            )
+            .unwrap();
+            cold_ws
+                .ingest()
+                .add_spans(cold_spans, 256)
+                .await
+                .expect("cold add_spans after 409");
+            cold_ws
+                .ingest()
+                .force_flush_spans()
+                .await
+                .expect("cold flush after 409 must succeed with prior active manifest");
+            let conn =
+                open_attached_warehouse(POSTGRES_DSN, &config.ducklake.data_path, &schema, Some(0));
+            let (div, db_op): (Option<String>, Option<i64>) = conn
+                .query_row(
+                    "SELECT division_name, db_operation FROM traces WHERE span_id = '222222222222c01d'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .expect("query cold-reopen span");
+            assert_eq!(div.as_deref(), Some("enterprise"));
+            assert_eq!(
+                db_op, None,
+                "unapproved extra physical column db_operation must stay NULL"
+            );
+        }
 
         // 4) Apply a compatible new promotion (`db_system: string`) -> MUST succeed AND preserve `division_name`!
         let compatible_yaml = r#"
@@ -1304,8 +1375,9 @@ CREATE CONSTRAINT TRIGGER trg_fail_marker_commit
                 .expect_err("PG marker COMMIT failure must propagate Err, never be swallowed");
             let msg = format!("{err:#}");
             assert!(
-                msg.contains("COMMIT") || msg.contains("injected_pg_marker_commit_failure"),
-                "expected propagated PG COMMIT error for mode {mode:?}, got: {msg}"
+                msg.contains("DuckLake Postgres catalog transaction COMMIT failed")
+                    && msg.contains("injected_pg_marker_commit_failure"),
+                "expected explicit PostgresCatalogTx::commit() failure carrying deferred trigger error for mode {mode:?}, got: {msg}"
             );
             drop(mgr_try);
 
@@ -1405,14 +1477,24 @@ CREATE CONSTRAINT TRIGGER trg_fail_marker_commit
     }
 
     /// Codex P1-08: Preflight provenance validation covers the full inclusive DuckDB `TIMESTAMP_NS`
-    /// domain (`1677-09-21 00:12:43.145224194` .. `2262-04-11 23:47:16.854775806`), including
-    /// `2262-04-11 12:00:00`!
+    /// domain including `INT64_MIN` (`1677-09-21 00:12:43.145224192`), `2262-04-11 12:00:00`, and
+    /// `2262-04-11 23:47:16.854775806`!
     #[tokio::test]
     async fn codex_p1_08_preflight_catches_invalid_provenance_at_timestamp_ns_extremes() {
-        for (label, ts_literal) in [
-            ("repro_2262_noon", "2262-04-11 12:00:00"),
-            ("max_finite_ns", "2262-04-11 23:47:16.854775806"),
-            ("min_finite_ns", "1677-09-21 00:12:43.145224194"),
+        for (label, ts_sql_expr) in [
+            ("repro_2262_noon", "TIMESTAMP_NS '2262-04-11 12:00:00'"),
+            (
+                "max_finite_ns",
+                "TIMESTAMP_NS '2262-04-11 23:47:16.854775806'",
+            ),
+            (
+                "min_finite_ns",
+                "TIMESTAMP_NS '1677-09-21 00:12:43.145224194'",
+            ),
+            (
+                "int64_min_ns",
+                "make_timestamp_ns((-9223372036854775808)::BIGINT)",
+            ),
         ] {
             let suffix = Uuid::new_v4().simple().to_string();
             let schema = format!("v1_p108_{}_{}", label, &suffix[..6]);
@@ -1471,9 +1553,9 @@ CREATE CONSTRAINT TRIGGER trg_fail_marker_commit
                 );
                 conn.execute_batch(&format!(
                     "INSERT INTO traces (session_id, trace_id, span_id, app_id, message_type, timestamp, attributes, resource_attributes, events, ingest_provenance) \
-                     VALUES ('ses-ext', 'tr-ext', 'sp-ext', 'svc', 'op', TIMESTAMP_NS '{ts_literal}', JSON '{{}}'::VARIANT, JSON '{{}}'::VARIANT, JSON '[]'::VARIANT, 'SPOOFED');"
+                     VALUES ('ses-ext', 'tr-ext', 'sp-ext', 'svc', 'op', {ts_sql_expr}, JSON '{{}}'::VARIANT, JSON '{{}}'::VARIANT, JSON '[]'::VARIANT, 'SPOOFED');"
                 ))
-                .unwrap_or_else(|e| panic!("insert extreme row {ts_literal}: {e}"));
+                .unwrap_or_else(|e| panic!("insert extreme row {ts_sql_expr}: {e}"));
             }
 
             open_fresh_workspace_expect_err(
@@ -1689,39 +1771,54 @@ columns:
         assert_eq!(body["error"]["code"], "merge_conflicting_duplicate_column");
     }
 
-    /// Codex P0-02 + P1-06 E2E: Real DuckLake promoted `record_replay_id` / `record_environment`
-    /// visibility exclusion (incl. Step 5 BEFORE Step 7 with `sp_record_environment="02"` -> `BIGINT 2`),
-    /// PLUS duplicate `(trace_id, span_id)` physical rows over real Tempo HTTP `/api/search` (`!=`/`!~`).
+    /// Codex P0-02 + P1-06 E2E (BOTH Isolated & Shared modes): Real DuckLake promoted
+    /// `record_replay_id` / `record_environment` visibility exclusion (incl. Step 5 BEFORE Step 7
+    /// with `custom.env_num="02"` -> `BIGINT 2`), PLUS duplicate `(trace_id, span_id)` physical rows
+    /// over real Tempo HTTP `/api/search` (`!=`/`!~`).
     #[tokio::test]
     async fn codex_p0_02_p1_06_e2e_promoted_replay_visibility_and_duplicate_span_id_traceql() {
-        let suffix = Uuid::new_v4().simple().to_string();
-        let schema = format!("v1_p002_p106_{}", &suffix[..8]);
-        let temp = TempDir::new().expect("tempdir");
-        let config = base_config(&temp, &schema, WorkspaceScopeMode::Isolated);
-        let workspace_id = Uuid::new_v4().to_string();
+        for mode in [WorkspaceScopeMode::Isolated, WorkspaceScopeMode::Shared] {
+            let suffix = Uuid::new_v4().simple().to_string();
+            let mode_tag = match mode {
+                WorkspaceScopeMode::Isolated => "iso",
+                WorkspaceScopeMode::Shared => "shr",
+            };
+            let schema = format!("v1_p002_{mode_tag}_{}", &suffix[..8]);
+            let temp = TempDir::new().expect("tempdir");
+            let config = base_config(&temp, &schema, mode);
+            let workspace_id = Uuid::new_v4().to_string();
 
-        let (router, state) = create_router(Arc::new(config.clone()), None)
-            .await
-            .expect("create router");
-        state
-            .workspaces
-            .provision_scope(ScopeProvisioningRequest {
-                scope_id: workspace_id.clone(),
-                metadata_schema: schema.clone(),
-                data_path: config.ducklake.data_path.clone(),
-            })
-            .await
-            .expect("provision");
-        let pg = pg_connect().await;
-        ensure_session_summary_tables(&pg, &schema)
-            .await
-            .expect("ensure summary tables");
-        ensure_tag_index_table(&pg, &schema)
-            .await
-            .expect("ensure tag index");
+            let (router, state) = create_router(Arc::new(config.clone()), None)
+                .await
+                .expect("create router");
+            state
+                .workspaces
+                .provision_scope(ScopeProvisioningRequest {
+                    scope_id: workspace_id.clone(),
+                    metadata_schema: schema.clone(),
+                    data_path: config.ducklake.data_path.clone(),
+                })
+                .await
+                .expect("provision");
+            let pg = pg_connect().await;
+            match mode {
+                WorkspaceScopeMode::Isolated => {
+                    ensure_session_summary_tables(&pg, &schema)
+                        .await
+                        .expect("ensure isolated summary tables");
+                }
+                WorkspaceScopeMode::Shared => {
+                    ensure_shared_session_summary_tables(&pg, &schema)
+                        .await
+                        .expect("ensure shared summary tables");
+                }
+            }
+            ensure_tag_index_table(&pg, &schema)
+                .await
+                .expect("ensure tag index");
 
-        // Promote `record_environment` (int64) and `record_replay_id` (string).
-        let promo_yaml = r#"
+            // Promote `record_environment` (int64) and `record_replay_id` (string).
+            let promo_yaml = r#"
 specVersion: softprobe.promotion.v1
 target:
   kind: telemetry_columns
@@ -1740,222 +1837,327 @@ columns:
       from: attribute
       key: custom.rid
 "#;
-        let mut promo_req = Request::builder()
-            .method("POST")
-            .uri("/v1/promotions/apply")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                json!({ "manifestYaml": promo_yaml }).to_string(),
-            ))
+            let mut promo_req = Request::builder()
+                .method("POST")
+                .uri("/v1/promotions/apply")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "manifestYaml": promo_yaml }).to_string(),
+                ))
+                .unwrap();
+            promo_req.extensions_mut().insert(mock_auth(&workspace_id));
+            let promo_resp = router
+                .clone()
+                .oneshot(promo_req)
+                .await
+                .expect("apply promo");
+            assert_eq!(promo_resp.status(), StatusCode::OK);
+
+            let now = Utc::now();
+            let now_ns = now.timestamp_nanos_opt().unwrap();
+
+            // Ingest an AuthorizedRecording span with `custom.env_num="02"` (promoted to `BIGINT 2`
+            // in Step 5 BEFORE Step 7!) AND one plain visible Observation span.
+            let ws = state.workspace_for_id(&workspace_id).await.expect("ws");
+            let auth_otlp = json!({
+                "resourceSpans": [{
+                    "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "p002-svc" } }] },
+                    "scopeSpans": [{
+                        "spans": [{
+                            "traceId": "0000000000000000000000000002e001",
+                            "spanId": "000000000002e001",
+                            "name": "POST /replay-02",
+                            "kind": 2,
+                            "startTimeUnixNano": now_ns.to_string(),
+                            "endTimeUnixNano": (now_ns + 1_000_000).to_string(),
+                            "attributes": [
+                                { "key": "session.id", "value": { "stringValue": "ses-promoted-02" } },
+                                { "key": "custom.env_num", "value": { "stringValue": "02" } },
+                                { "key": "promoted.replay.tag", "value": { "stringValue": "must-not-index" } }
+                            ]
+                        }]
+                    }]
+                }]
+            });
+            let auth_req =
+                decode_otlp_traces_json(&serde_json::to_vec(&auth_otlp).unwrap()).unwrap();
+            let (auth_spans, _) = decode_and_normalize_otlp_traces(
+                auth_req,
+                &workspace_id,
+                None,
+                None,
+                &[],
+                IngestProvenance::AuthorizedRecording,
+            )
             .unwrap();
-        promo_req.extensions_mut().insert(mock_auth(&workspace_id));
-        let promo_resp = router
-            .clone()
-            .oneshot(promo_req)
-            .await
-            .expect("apply promo");
-        assert_eq!(promo_resp.status(), StatusCode::OK);
+            ws.ingest()
+                .add_spans(auth_spans, 256)
+                .await
+                .expect("add auth span");
 
-        let now = Utc::now();
-        let now_ns = now.timestamp_nanos_opt().unwrap();
-
-        // Ingest an AuthorizedRecording span with `custom.env_num="02"` (promoted to `BIGINT 2`
-        // in Step 5 BEFORE Step 7!) AND one plain visible Observation span.
-        let ws = state.workspace_for_id(&workspace_id).await.expect("ws");
-        let auth_otlp = json!({
-            "resourceSpans": [{
-                "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "p002-svc" } }] },
-                "scopeSpans": [{
-                    "spans": [{
-                        "traceId": "0000000000000000000000000002e001",
-                        "spanId": "000000000002e001",
-                        "name": "POST /replay-02",
-                        "kind": 2,
-                        "startTimeUnixNano": now_ns.to_string(),
-                        "endTimeUnixNano": (now_ns + 1_000_000).to_string(),
-                        "attributes": [
-                            { "key": "session.id", "value": { "stringValue": "ses-promoted-02" } },
-                            { "key": "custom.env_num", "value": { "stringValue": "02" } },
-                            { "key": "promoted.replay.tag", "value": { "stringValue": "must-not-index" } }
-                        ]
+            let obs_otlp = json!({
+                "resourceSpans": [{
+                    "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "p002-svc" } }] },
+                    "scopeSpans": [{
+                        "spans": [{
+                            "traceId": "0000000000000000000000000002e002",
+                            "spanId": "000000000002e002",
+                            "name": "POST /visible",
+                            "kind": 2,
+                            "startTimeUnixNano": (now_ns + 2_000_000).to_string(),
+                            "endTimeUnixNano": (now_ns + 3_000_000).to_string(),
+                            "attributes": [
+                                { "key": "session.id", "value": { "stringValue": "ses-vis-p002" } },
+                                { "key": "http.request.body", "value": { "stringValue": "bar" } }
+                            ]
+                        }]
                     }]
                 }]
-            }]
-        });
-        let auth_req = decode_otlp_traces_json(&serde_json::to_vec(&auth_otlp).unwrap()).unwrap();
-        let (auth_spans, _) = decode_and_normalize_otlp_traces(
-            auth_req,
-            &workspace_id,
-            None,
-            None,
-            &[],
-            IngestProvenance::AuthorizedRecording,
-        )
-        .unwrap();
-        ws.ingest()
-            .add_spans(auth_spans, 256)
-            .await
-            .expect("add auth span");
+            });
+            let obs_req = decode_otlp_traces_json(&serde_json::to_vec(&obs_otlp).unwrap()).unwrap();
+            let (obs_spans, _) = decode_and_normalize_otlp_traces(
+                obs_req,
+                &workspace_id,
+                None,
+                None,
+                &[],
+                IngestProvenance::Observation,
+            )
+            .unwrap();
+            ws.ingest()
+                .add_spans(obs_spans, 256)
+                .await
+                .expect("add obs span");
+            ws.ingest().force_flush_spans().await.expect("flush");
 
-        let obs_otlp = json!({
-            "resourceSpans": [{
-                "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "p002-svc" } }] },
-                "scopeSpans": [{
-                    "spans": [{
-                        "traceId": "0000000000000000000000000002e002",
-                        "spanId": "000000000002e002",
-                        "name": "POST /visible",
-                        "kind": 2,
-                        "startTimeUnixNano": (now_ns + 2_000_000).to_string(),
-                        "endTimeUnixNano": (now_ns + 3_000_000).to_string(),
-                        "attributes": [
-                            { "key": "session.id", "value": { "stringValue": "ses-vis-p002" } },
-                            { "key": "http.request.body", "value": { "stringValue": "bar" } }
-                        ]
-                    }]
-                }]
-            }]
-        });
-        let obs_req = decode_otlp_traces_json(&serde_json::to_vec(&obs_otlp).unwrap()).unwrap();
-        let (obs_spans, _) = decode_and_normalize_otlp_traces(
-            obs_req,
-            &workspace_id,
-            None,
-            None,
-            &[],
-            IngestProvenance::Observation,
-        )
-        .unwrap();
-        ws.ingest()
-            .add_spans(obs_spans, 256)
-            .await
-            .expect("add obs span");
-        ws.ingest().force_flush_spans().await.expect("flush");
+            // Step 5 ran BEFORE Step 7: PG `session_summary_dirty` and `tag_index` MUST exclude `ses-promoted-02`!
+            let dirty_sids: Vec<String> = pg
+                .query(
+                    &format!(
+                        "SELECT session_id FROM \"{schema}\".session_summary_dirty ORDER BY session_id"
+                    ),
+                    &[],
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.get(0))
+                .collect();
+            assert_eq!(dirty_sids, vec!["ses-vis-p002".to_string()]);
+            let reader = TagIndexReader::new(pg_pool(), &schema, &workspace_id);
+            let tags = reader.list(200).await.expect("list tags");
+            assert!(
+                !tags.iter().any(|t| t == "promoted.replay.tag"),
+                "tag_index must exclude span hidden by Step 5 promoted record_environment=2 (mode={mode:?})"
+            );
 
-        // Step 5 ran BEFORE Step 7: PG `session_summary_dirty` and `tag_index` MUST exclude `ses-promoted-02`!
-        let dirty_sids: Vec<String> = pg
-            .query(
+            // Also seed direct DuckLake rows with:
+            // (a) `record_replay_id = 'r123'` and empty attributes `{}` (MUST be hidden!)
+            // (b) `record_environment = 2` and empty attributes `{}` (MUST be hidden!)
+            // (c) Duplicate `(trace_id, span_id)` trace `...0002d001`: 1 matching + 1 disabled + 1 policy_suppressed
+            // (d) Duplicate `(trace_id, span_id)` trace `...0002d002`: 1 disabled + 1 policy_suppressed (0 matching!)
+            let ts_sql = now.format("%Y-%m-%d %H:%M:%S").to_string();
+            let (ws_col, ws_val) = match mode {
+                WorkspaceScopeMode::Isolated => ("", "".to_string()),
+                WorkspaceScopeMode::Shared => ("workspace_id, ", format!("'{workspace_id}', ")),
+            };
+            {
+                let conn = open_attached_warehouse(
+                    POSTGRES_DSN,
+                    &config.ducklake.data_path,
+                    &schema,
+                    Some(0),
+                );
+                conn.execute_batch(&format!(
+                    "INSERT INTO traces ({ws_col}session_id, trace_id, span_id, app_id, message_type, timestamp, end_timestamp, attributes, resource_attributes, events, ingest_provenance, record_replay_id, record_environment, http_request_body) VALUES
+                     ({ws_val}'ses-direct-rid', '0000000000000000000000000002e003', '000000000002e003', 'p002-svc', 'op', TIMESTAMP_NS '{ts_sql}', TIMESTAMP_NS '{ts_sql}', JSON '{{}}'::VARIANT, JSON '{{}}'::VARIANT, JSON '[]'::VARIANT, 'AUTHORIZED_RECORDING', 'r123', NULL, 'bar'),
+                     ({ws_val}'ses-direct-env2', '0000000000000000000000000002e004', '000000000002e004', 'p002-svc', 'op', TIMESTAMP_NS '{ts_sql}', TIMESTAMP_NS '{ts_sql}', JSON '{{}}'::VARIANT, JSON '{{}}'::VARIANT, JSON '[]'::VARIANT, 'AUTHORIZED_RECORDING', NULL, 2, 'bar'),
+                     ({ws_val}'ses-dup-mixed', '0000000000000000000000000002d001', '000000000002d001', 'p002-svc', 'op', TIMESTAMP_NS '{ts_sql}', TIMESTAMP_NS '{ts_sql}', JSON '{{}}'::VARIANT, JSON '{{}}'::VARIANT, JSON '[]'::VARIANT, 'OBSERVATION', NULL, NULL, 'bar'),
+                     ({ws_val}'ses-dup-mixed', '0000000000000000000000000002d001', '000000000002d001', 'p002-svc', 'op', TIMESTAMP_NS '{ts_sql}', TIMESTAMP_NS '{ts_sql}', JSON '{{\"payload.capture\":\"disabled\"}}'::VARIANT, JSON '{{}}'::VARIANT, JSON '[]'::VARIANT, 'OBSERVATION', NULL, NULL, NULL),
+                     ({ws_val}'ses-dup-mixed', '0000000000000000000000000002d001', '000000000002d001', 'p002-svc', 'op', TIMESTAMP_NS '{ts_sql}', TIMESTAMP_NS '{ts_sql}', JSON '{{\"payload.capture\":\"policy_suppressed\"}}'::VARIANT, JSON '{{}}'::VARIANT, JSON '[]'::VARIANT, 'OBSERVATION', NULL, NULL, NULL),
+                     ({ws_val}'ses-dup-suppressed', '0000000000000000000000000002d002', '000000000002d002', 'p002-svc', 'op', TIMESTAMP_NS '{ts_sql}', TIMESTAMP_NS '{ts_sql}', JSON '{{\"payload.capture\":\"disabled\"}}'::VARIANT, JSON '{{}}'::VARIANT, JSON '[]'::VARIANT, 'OBSERVATION', NULL, NULL, NULL),
+                     ({ws_val}'ses-dup-suppressed', '0000000000000000000000000002d002', '000000000002d002', 'p002-svc', 'op', TIMESTAMP_NS '{ts_sql}', TIMESTAMP_NS '{ts_sql}', JSON '{{\"payload.capture\":\"policy_suppressed\"}}'::VARIANT, JSON '{{}}'::VARIANT, JSON '[]'::VARIANT, 'OBSERVATION', NULL, NULL, NULL);"
+                ))
+                .expect("seed promoted & duplicate rows");
+            }
+
+            // Verify real Tempo HTTP `/api/search` excludes ALL 3 promoted-replay traces AND the
+            // suppressed-only duplicate trace on BOTH `!=` and `!~`!
+            let start_s = (now - ChronoDuration::minutes(5)).timestamp();
+            let end_s = (now + ChronoDuration::minutes(5)).timestamp();
+            for raw_q in [
+                "{ span.http.request.body != \"foo\" }",
+                "{ span.http.request.body !~ \"foo\" }",
+            ] {
+                let encoded_q = raw_q
+                    .replace('{', "%7B")
+                    .replace('}', "%7D")
+                    .replace(' ', "%20")
+                    .replace('"', "%22")
+                    .replace('!', "%21")
+                    .replace('=', "%3D")
+                    .replace('~', "%7E");
+                let uri = format!("/api/search?q={encoded_q}&start={start_s}&end={end_s}&limit=50");
+                let mut req = Request::builder()
+                    .method("GET")
+                    .uri(&uri)
+                    .body(Body::empty())
+                    .unwrap();
+                req.extensions_mut().insert(mock_auth(&workspace_id));
+                let resp = router.clone().oneshot(req).await.expect("tempo search");
+                assert_eq!(resp.status(), StatusCode::OK);
+                let body = read_json(resp).await;
+                let trace_ids: Vec<&str> = body["traces"]
+                    .as_array()
+                    .expect("traces")
+                    .iter()
+                    .filter_map(|t| t["traceID"].as_str())
+                    .collect();
+                for hidden in [
+                    "0000000000000000000000000002e001",
+                    "0000000000000000000000000002e003",
+                    "0000000000000000000000000002e004",
+                    "0000000000000000000000000002d002",
+                ] {
+                    assert!(
+                        !trace_ids.contains(&hidden),
+                        "query {raw_q} (mode={mode:?}) leaked hidden/suppressed trace {hidden}: {trace_ids:?}"
+                    );
+                }
+                assert!(trace_ids.contains(&"0000000000000000000000000002e002"));
+                assert!(trace_ids.contains(&"0000000000000000000000000002d001"));
+            }
+
+            // Also verify `session_summary` lake reducer excludes direct promoted `record_replay_id` and `record_environment=2` rows!
+            let maintenance = state
+                .workspaces
+                .maintenance_engine()
+                .await
+                .expect("maintenance engine");
+            match mode {
+                WorkspaceScopeMode::Isolated => {
+                    pg.batch_execute(&format!(
+                        "INSERT INTO \"{schema}\".session_summary_dirty (session_id, min_ts_ns, max_ts_ns, updated_at, generation) VALUES \
+                         ('ses-direct-rid', {now_ns}, {now_ns}, NOW(), 1), \
+                         ('ses-direct-env2', {now_ns}, {now_ns}, NOW(), 1) \
+                         ON CONFLICT (session_id) DO NOTHING;"
+                    ))
+                    .await
+                    .expect("seed isolated dirty hints");
+                }
+                WorkspaceScopeMode::Shared => {
+                    pg.batch_execute(&format!(
+                        "INSERT INTO \"{schema}\".session_summary_dirty (workspace_id, session_id, min_ts_ns, max_ts_ns, updated_at, generation) VALUES \
+                         ('{workspace_id}', 'ses-direct-rid', {now_ns}, {now_ns}, NOW(), 1), \
+                         ('{workspace_id}', 'ses-direct-env2', {now_ns}, {now_ns}, NOW(), 1) \
+                         ON CONFLICT (workspace_id, session_id) DO NOTHING;"
+                    ))
+                    .await
+                    .expect("seed shared dirty hints");
+                }
+            }
+            maintenance
+                .reduce_session_summary_for_key(&workspace_id, 100)
+                .await
+                .expect("reduce session summary");
+            let summary_sids: Vec<String> = pg
+                .query(
+                    &format!(
+                        "SELECT session_id FROM \"{schema}\".session_summary ORDER BY session_id"
+                    ),
+                    &[],
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.get(0))
+                .collect();
+            assert!(
+                !summary_sids
+                    .iter()
+                    .any(|s| s == "ses-direct-rid" || s == "ses-direct-env2" || s == "ses-promoted-02"),
+                "session_summary lake reducer (mode={mode:?}) must exclude promoted record_replay_id & record_environment=2 rows: {summary_sids:?}"
+            );
+            assert!(summary_sids.iter().any(|s| s == "ses-vis-p002"));
+
+            // R2 P0-02 failure injection: corrupting DuckLake catalog metadata (`ducklake_column`)
+            // forces `probe_traces_visibility_columns` to error on BOTH QueryEngine AND the
+            // `session_summary` lake reducer — BOTH MUST fail closed (never fall back to default)!
+            match mode {
+                WorkspaceScopeMode::Isolated => {
+                    pg.batch_execute(&format!(
+                        "INSERT INTO \"{schema}\".session_summary_dirty (session_id, min_ts_ns, max_ts_ns, updated_at, generation) VALUES \
+                         ('ses-probe-fail', {now_ns}, {now_ns}, NOW(), 1) \
+                         ON CONFLICT (session_id) DO NOTHING;"
+                    ))
+                    .await
+                    .expect("seed dirty row for probe failure injection");
+                }
+                WorkspaceScopeMode::Shared => {
+                    pg.batch_execute(&format!(
+                        "INSERT INTO \"{schema}\".session_summary_dirty (workspace_id, session_id, min_ts_ns, max_ts_ns, updated_at, generation) VALUES \
+                         ('{workspace_id}', 'ses-probe-fail', {now_ns}, {now_ns}, NOW(), 1) \
+                         ON CONFLICT (workspace_id, session_id) DO NOTHING;"
+                    ))
+                    .await
+                    .expect("seed shared dirty row for probe failure injection");
+                }
+            }
+            pg.execute(
                 &format!(
-                    "SELECT session_id FROM \"{schema}\".session_summary_dirty ORDER BY session_id"
+                    r#"ALTER TABLE "{schema}".ducklake_snapshot RENAME TO ducklake_snapshot_broken"#
                 ),
                 &[],
             )
             .await
-            .unwrap()
-            .into_iter()
-            .map(|r| r.get(0))
-            .collect();
-        assert_eq!(dirty_sids, vec!["ses-vis-p002".to_string()]);
-        let reader = TagIndexReader::new(pg_pool(), &schema, &workspace_id);
-        let tags = reader.list(200).await.expect("list tags");
-        assert!(
-            !tags.iter().any(|t| t == "promoted.replay.tag"),
-            "tag_index must exclude span hidden by Step 5 promoted record_environment=2"
-        );
+            .expect("break ducklake_snapshot to inject probe failure");
 
-        // Also seed direct DuckLake rows with:
-        // (a) `record_replay_id = 'r123'` and empty attributes `{}` (MUST be hidden!)
-        // (b) `record_environment = 2` and empty attributes `{}` (MUST be hidden!)
-        // (c) Duplicate `(trace_id, span_id)` trace `...0002d001`: 1 matching + 1 disabled + 1 policy_suppressed
-        // (d) Duplicate `(trace_id, span_id)` trace `...0002d002`: 1 disabled + 1 policy_suppressed (0 matching!)
-        let ts_sql = now.format("%Y-%m-%d %H:%M:%S").to_string();
-        {
-            let conn =
-                open_attached_warehouse(POSTGRES_DSN, &config.ducklake.data_path, &schema, Some(0));
-            conn.execute_batch(&format!(
-                "INSERT INTO traces (session_id, trace_id, span_id, app_id, message_type, timestamp, end_timestamp, attributes, resource_attributes, events, ingest_provenance, record_replay_id, record_environment, http_request_body) VALUES
-                 ('ses-direct-rid', '0000000000000000000000000002e003', '000000000002e003', 'p002-svc', 'op', TIMESTAMP_NS '{ts_sql}', TIMESTAMP_NS '{ts_sql}', JSON '{{}}'::VARIANT, JSON '{{}}'::VARIANT, JSON '[]'::VARIANT, 'AUTHORIZED_RECORDING', 'r123', NULL, 'bar'),
-                 ('ses-direct-env2', '0000000000000000000000000002e004', '000000000002e004', 'p002-svc', 'op', TIMESTAMP_NS '{ts_sql}', TIMESTAMP_NS '{ts_sql}', JSON '{{}}'::VARIANT, JSON '{{}}'::VARIANT, JSON '[]'::VARIANT, 'AUTHORIZED_RECORDING', NULL, 2, 'bar'),
-                 ('ses-dup-mixed', '0000000000000000000000000002d001', '000000000002d001', 'p002-svc', 'op', TIMESTAMP_NS '{ts_sql}', TIMESTAMP_NS '{ts_sql}', JSON '{{}}'::VARIANT, JSON '{{}}'::VARIANT, JSON '[]'::VARIANT, 'OBSERVATION', NULL, NULL, 'bar'),
-                 ('ses-dup-mixed', '0000000000000000000000000002d001', '000000000002d001', 'p002-svc', 'op', TIMESTAMP_NS '{ts_sql}', TIMESTAMP_NS '{ts_sql}', JSON '{{\"payload.capture\":\"disabled\"}}'::VARIANT, JSON '{{}}'::VARIANT, JSON '[]'::VARIANT, 'OBSERVATION', NULL, NULL, NULL),
-                 ('ses-dup-mixed', '0000000000000000000000000002d001', '000000000002d001', 'p002-svc', 'op', TIMESTAMP_NS '{ts_sql}', TIMESTAMP_NS '{ts_sql}', JSON '{{\"payload.capture\":\"policy_suppressed\"}}'::VARIANT, JSON '{{}}'::VARIANT, JSON '[]'::VARIANT, 'OBSERVATION', NULL, NULL, NULL),
-                 ('ses-dup-suppressed', '0000000000000000000000000002d002', '000000000002d002', 'p002-svc', 'op', TIMESTAMP_NS '{ts_sql}', TIMESTAMP_NS '{ts_sql}', JSON '{{\"payload.capture\":\"disabled\"}}'::VARIANT, JSON '{{}}'::VARIANT, JSON '[]'::VARIANT, 'OBSERVATION', NULL, NULL, NULL),
-                 ('ses-dup-suppressed', '0000000000000000000000000002d002', '000000000002d002', 'p002-svc', 'op', TIMESTAMP_NS '{ts_sql}', TIMESTAMP_NS '{ts_sql}', JSON '{{\"payload.capture\":\"policy_suppressed\"}}'::VARIANT, JSON '{{}}'::VARIANT, JSON '[]'::VARIANT, 'OBSERVATION', NULL, NULL, NULL);"
-            ))
-            .expect("seed promoted & duplicate rows");
-        }
-
-        // Verify real Tempo HTTP `/api/search` excludes ALL 3 promoted-replay traces AND the
-        // suppressed-only duplicate trace on BOTH `!=` and `!~`!
-        let start_s = (now - ChronoDuration::minutes(5)).timestamp();
-        let end_s = (now + ChronoDuration::minutes(5)).timestamp();
-        for raw_q in [
-            "{ span.http.request.body != \"foo\" }",
-            "{ span.http.request.body !~ \"foo\" }",
-        ] {
-            let encoded_q = raw_q
-                .replace('{', "%7B")
-                .replace('}', "%7D")
-                .replace(' ', "%20")
-                .replace('"', "%22")
-                .replace('!', "%21")
-                .replace('=', "%3D")
-                .replace('~', "%7E");
-            let uri = format!("/api/search?q={encoded_q}&start={start_s}&end={end_s}&limit=50");
-            let mut req = Request::builder()
+            let fail_uri = format!(
+                "/api/search?q=%7B%20span.http.request.body%20!%3D%20%22foo%22%20%7D&start={start_s}&end={end_s}&limit=50"
+            );
+            let mut fail_req = Request::builder()
                 .method("GET")
-                .uri(&uri)
+                .uri(&fail_uri)
                 .body(Body::empty())
                 .unwrap();
-            req.extensions_mut().insert(mock_auth(&workspace_id));
-            let resp = router.clone().oneshot(req).await.expect("tempo search");
-            assert_eq!(resp.status(), StatusCode::OK);
-            let body = read_json(resp).await;
-            let trace_ids: Vec<&str> = body["traces"]
-                .as_array()
-                .expect("traces")
-                .iter()
-                .filter_map(|t| t["traceID"].as_str())
-                .collect();
-            for hidden in [
-                "0000000000000000000000000002e001",
-                "0000000000000000000000000002e003",
-                "0000000000000000000000000002e004",
-                "0000000000000000000000000002d002",
-            ] {
-                assert!(
-                    !trace_ids.contains(&hidden),
-                    "query {raw_q} leaked hidden/suppressed trace {hidden}: {trace_ids:?}"
-                );
-            }
-            assert!(trace_ids.contains(&"0000000000000000000000000002e002"));
-            assert!(trace_ids.contains(&"0000000000000000000000000002d001"));
-        }
+            fail_req.extensions_mut().insert(mock_auth(&workspace_id));
+            let fail_resp = router.clone().oneshot(fail_req).await.expect("fail search");
+            let fail_status = fail_resp.status();
+            let fail_bytes = fail_resp
+                .into_body()
+                .collect()
+                .await
+                .expect("fail body")
+                .to_bytes();
+            let fail_body = String::from_utf8_lossy(&fail_bytes);
+            assert!(
+                !fail_status.is_success()
+                    && (fail_body.contains("failed probing traces visibility columns")
+                        || fail_body.contains("ducklake_snapshot")),
+                "QueryEngine must fail closed when visibility probe errors (mode={mode:?}), got status={fail_status} body={fail_body}"
+            );
 
-        // Also verify `session_summary` lake reducer excludes direct promoted `record_replay_id` and `record_environment=2` rows!
-        let maintenance = state
-            .workspaces
-            .maintenance_engine()
-            .await
-            .expect("maintenance engine");
-        // Seed dirty hints for the direct DuckLake promoted-replay sessions to prove SQL visibility ALSO excludes them!
-        pg.batch_execute(&format!(
-            "INSERT INTO \"{schema}\".session_summary_dirty (session_id, min_ts_ns, max_ts_ns, updated_at, generation) VALUES \
-             ('ses-direct-rid', {now_ns}, {now_ns}, NOW(), 1), \
-             ('ses-direct-env2', {now_ns}, {now_ns}, NOW(), 1) \
-             ON CONFLICT (session_id) DO NOTHING;"
-        ))
-        .await
-        .expect("seed dirty hints for direct replay rows");
-        maintenance
-            .reduce_session_summary_for_key(&workspace_id, 100)
-            .await
-            .expect("reduce session summary");
-        let summary_sids: Vec<String> = pg
-            .query(
-                &format!("SELECT session_id FROM \"{schema}\".session_summary ORDER BY session_id"),
+            let reducer_err = maintenance
+                .reduce_session_summary_for_key(&workspace_id, 100)
+                .await
+                .expect_err(
+                    "session_summary reducer must fail closed when visibility probe errors",
+                );
+            assert!(
+                format!("{reducer_err:#}").contains("probe traces visibility columns")
+                    || format!("{reducer_err:#}").contains("ducklake_snapshot"),
+                "unexpected reducer probe-failure error (mode={mode:?}): {reducer_err:#}"
+            );
+
+            pg.execute(
+                &format!(
+                    r#"ALTER TABLE "{schema}".ducklake_snapshot_broken RENAME TO ducklake_snapshot"#
+                ),
                 &[],
             )
             .await
-            .unwrap()
-            .into_iter()
-            .map(|r| r.get(0))
-            .collect();
-        assert!(
-            !summary_sids.iter().any(|s| s == "ses-direct-rid" || s == "ses-direct-env2" || s == "ses-promoted-02"),
-            "session_summary lake reducer must exclude promoted record_replay_id & record_environment=2 rows: {summary_sids:?}"
-        );
-        assert!(summary_sids.iter().any(|s| s == "ses-vis-p002"));
+            .expect("restore ducklake_snapshot");
+        }
     }
 
     /// Codex P1-01 + P1-11: REAL failed DuckLake storage commit (0 PG writes + non-poisoned
@@ -1964,20 +2166,6 @@ columns:
     /// blocked in flight on Postgres `ducklake_snapshot`!
     #[tokio::test]
     async fn codex_p1_01_p1_11_real_failed_storage_commit_and_concurrent_inflight_reducer() {
-        use std::os::unix::fs::PermissionsExt;
-
-        fn set_dir_tree_mode(path: &std::path::Path, mode: u32) {
-            if let Ok(entries) = std::fs::read_dir(path) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_dir() {
-                        set_dir_tree_mode(&p, mode);
-                    }
-                }
-            }
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
-        }
-
         let suffix = Uuid::new_v4().simple().to_string();
         let schema = format!("v1_p111_{}", &suffix[..8]);
         let temp = TempDir::new().expect("tempdir");
@@ -2050,9 +2238,22 @@ columns:
             .expect("truncate derived tables");
         }
 
-        // === Part A: REAL failed DuckLake storage commit (1,024 sessions for one agent!) ===
-        let data_dir = std::path::PathBuf::from(&config.ducklake.data_path);
-        set_dir_tree_mode(&data_dir, 0o555);
+        // === Part A: REAL failed DuckLake catalog-registration commit AFTER Parquet upload ===
+        // Inject a Postgres BEFORE INSERT trigger on `ducklake_data_file` so Parquet upload
+        // succeeds and catalog registration fails inside the PG transaction (R2 P1-11)!
+        // Pass explicit `agent_id = Some("agent-quota-real")` on BOTH failed & recovery batches!
+        pg.batch_execute(&format!(
+            r#"CREATE OR REPLACE FUNCTION "{schema}".fail_catalog_register() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'injected_catalog_commit_failure';
+END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER trg_fail_catalog_register
+    BEFORE INSERT ON "{schema}".ducklake_data_file
+    FOR EACH ROW EXECUTE FUNCTION "{schema}".fail_catalog_register();"#
+        ))
+        .await
+        .expect("install catalog-registration commit failure trigger");
 
         let failed_spans_json: Vec<Value> = (0..1024)
             .map(|i| {
@@ -2081,8 +2282,8 @@ columns:
         let (fail_spans, _) = decode_and_normalize_otlp_traces(
             fail_req,
             &workspace_id,
-            None,
-            None,
+            Some("agent-quota-real".to_string()),
+            Some("agent-quota-real".to_string()),
             &[],
             IngestProvenance::Observation,
         )
@@ -2090,11 +2291,19 @@ columns:
         ws.ingest().add_spans(fail_spans, 64_000).await.unwrap();
 
         let flush_err = ws.ingest().force_flush_spans().await;
-        // Always restore permissions immediately so TempDir cleanup succeeds even on panic!
-        set_dir_tree_mode(&data_dir, 0o755);
+        pg.execute(
+            &format!(r#"DROP TRIGGER trg_fail_catalog_register ON "{schema}".ducklake_data_file"#),
+            &[],
+        )
+        .await
+        .expect("drop catalog-registration trigger");
+        let err_obj = flush_err.expect_err("real catalog-registration commit must fail");
+        let err_msg = format!("{err_obj:#}");
+        let err_dbg = format!("{err_obj:?}");
         assert!(
-            flush_err.is_err(),
-            "real DuckLake storage commit against read-only data_path must fail"
+            err_msg.contains("insert_data_file")
+                && err_dbg.contains("injected_catalog_commit_failure"),
+            "expected failure specifically at PG catalog registration after Parquet upload, got display={err_msg} debug={err_dbg}"
         );
 
         // Verify 0 rows published to PG `session_summary_dirty`, `tag_index`, `tag_value_index`!
@@ -2109,11 +2318,12 @@ columns:
                 .get(0);
             assert_eq!(
                 cnt, 0,
-                "real failed storage commit must publish 0 rows to {tbl}"
+                "real failed catalog commit must publish 0 rows to {tbl}"
             );
         }
 
-        // Immediately commit a NEW late visible session (48h ago!) for the EXACT SAME agent & tag!
+        // Immediately commit a NEW late visible session (48h ago!) for the EXACT SAME explicit
+        // `agent_id = Some("agent-quota-real")` & tag!
         let late_ns = (now - ChronoDuration::hours(48))
             .timestamp_nanos_opt()
             .unwrap();
@@ -2141,8 +2351,8 @@ columns:
         let (late_spans, _) = decode_and_normalize_otlp_traces(
             late_req,
             &workspace_id,
-            None,
-            None,
+            Some("agent-quota-real".to_string()),
+            Some("agent-quota-real".to_string()),
             &[],
             IngestProvenance::Observation,
         )
@@ -2151,7 +2361,7 @@ columns:
         ws.ingest()
             .force_flush_spans()
             .await
-            .expect("commit after restoring storage permissions must succeed");
+            .expect("recovery commit must succeed");
 
         let dirty_late: i64 = pg
             .query_one(
@@ -2163,7 +2373,7 @@ columns:
             .get(0);
         assert_eq!(
             dirty_late, 1,
-            "1,024 failed sessions must NOT poison SessionSummaryDirty rolling quota for the same agent"
+            "1,024 failed sessions for explicit agent-quota-real must NOT poison rolling quota"
         );
         let reader = TagIndexReader::new(pg_pool(), &schema, &workspace_id);
         let tags = reader.list(100).await.expect("list tags");
@@ -2194,6 +2404,100 @@ columns:
             late_summary_cnt, 1,
             "late 48h session must materialize into session_summary"
         );
+
+        // Positive quota-exhaustion control (R2 P1-11): committing 1,024 distinct sessions for
+        // explicit `agent_id = Some("agent-quota-control")` DOES exhaust the rolling quota so the
+        // 1,025th committed session is dropped by the limiter — proving the test genuinely engages
+        // the per-agent quota!
+        let ctrl_spans_json: Vec<Value> = (0..1024)
+            .map(|i| {
+                json!({
+                    "traceId": format!("7777777777777777777777777777{i:04x}"),
+                    "spanId": format!("777777777777{i:04x}"),
+                    "name": "POST /ctrl-quota",
+                    "kind": 2,
+                    "startTimeUnixNano": (now_ns + 20_000_000 + i as i64 * 1000).to_string(),
+                    "endTimeUnixNano": (now_ns + 20_000_500 + i as i64 * 1000).to_string(),
+                    "attributes": [
+                        { "key": "session.id", "value": { "stringValue": format!("ses-ctrl-quota-{i:04}") } }
+                    ]
+                })
+            })
+            .collect();
+        let ctrl_otlp = json!({
+            "resourceSpans": [{
+                "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "p111-svc" } }] },
+                "scopeSpans": [{ "spans": ctrl_spans_json }]
+            }]
+        });
+        let ctrl_req = decode_otlp_traces_json(&serde_json::to_vec(&ctrl_otlp).unwrap()).unwrap();
+        let (ctrl_spans, _) = decode_and_normalize_otlp_traces(
+            ctrl_req,
+            &workspace_id,
+            Some("agent-quota-control".to_string()),
+            Some("agent-quota-control".to_string()),
+            &[],
+            IngestProvenance::Observation,
+        )
+        .unwrap();
+        ws.ingest().add_spans(ctrl_spans, 64_000).await.unwrap();
+        ws.ingest()
+            .force_flush_spans()
+            .await
+            .expect("commit 1,024 control sessions");
+
+        let overflow_otlp = json!({
+            "resourceSpans": [{
+                "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "p111-svc" } }] },
+                "scopeSpans": [{
+                    "spans": [{
+                        "traceId": "7777777777777777777777777777ffff",
+                        "spanId": "777777777777ffff",
+                        "name": "POST /ctrl-overflow",
+                        "kind": 2,
+                        "startTimeUnixNano": (now_ns + 30_000_000).to_string(),
+                        "endTimeUnixNano": (now_ns + 30_001_000).to_string(),
+                        "attributes": [
+                            { "key": "session.id", "value": { "stringValue": "ses-ctrl-overflow-1025" } }
+                        ]
+                    }]
+                }]
+            }]
+        });
+        let overflow_req =
+            decode_otlp_traces_json(&serde_json::to_vec(&overflow_otlp).unwrap()).unwrap();
+        let (overflow_spans, _) = decode_and_normalize_otlp_traces(
+            overflow_req,
+            &workspace_id,
+            Some("agent-quota-control".to_string()),
+            Some("agent-quota-control".to_string()),
+            &[],
+            IngestProvenance::Observation,
+        )
+        .unwrap();
+        ws.ingest().add_spans(overflow_spans, 256).await.unwrap();
+        ws.ingest()
+            .force_flush_spans()
+            .await
+            .expect("commit 1,025th control session");
+        let overflow_dirty: i64 = pg
+            .query_one(
+                &format!("SELECT count(*)::bigint FROM \"{schema}\".session_summary_dirty WHERE session_id = 'ses-ctrl-overflow-1025'"),
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            overflow_dirty, 0,
+            "positive control: 1,025th committed session for agent-quota-control MUST be rejected by rolling quota"
+        );
+        pg.execute(
+            &format!("DELETE FROM \"{schema}\".session_summary_dirty"),
+            &[],
+        )
+        .await
+        .expect("clear control dirty rows");
 
         // === Part B: REAL concurrent reducer while a DuckLake commit is actively IN FLIGHT ===
         let inflight_otlp = json!({
@@ -2227,8 +2531,13 @@ columns:
         .unwrap();
         ws.ingest().add_spans(inflight_spans, 256).await.unwrap();
 
-        // Block DuckLake's real catalog snapshot commit inside Postgres!
+        // Block DuckLake's real catalog snapshot commit inside Postgres and record exact locker PID!
         let pg_locker = pg_connect().await;
+        let locker_pid: i32 = pg_locker
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .expect("locker pid")
+            .get(0);
         pg_locker
             .batch_execute(&format!(
                 "BEGIN; LOCK TABLE \"{schema}\".ducklake_snapshot IN ACCESS EXCLUSIVE MODE;"
@@ -2240,13 +2549,18 @@ columns:
         let flush_handle =
             tokio::spawn(async move { ws_for_flush.ingest().force_flush_spans().await });
 
-        // Wait until `pg_stat_activity` proves a real DuckLake commit backend is blocked on our lock!
+        // Wait until `pg_stat_activity` proves a real DuckLake commit backend is blocked
+        // SPECIFICALLY by our `locker_pid` on THIS test's schema!
         let mut observed_blocked = false;
+        let schema_pattern = format!("%{schema}%");
         for _ in 0..100 {
             let blocked_cnt: i64 = pg
                 .query_one(
-                    "SELECT count(*)::bigint FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query ILIKE '%ducklake_snapshot%'",
-                    &[],
+                    "SELECT count(*)::bigint FROM pg_stat_activity \
+                     WHERE wait_event_type = 'Lock' \
+                       AND $1 = ANY(pg_blocking_pids(pid)) \
+                       AND query ILIKE $2",
+                    &[&locker_pid, &schema_pattern],
                 )
                 .await
                 .unwrap()
@@ -2259,7 +2573,7 @@ columns:
         }
         assert!(
             observed_blocked,
-            "expected real DuckLake commit to be actively blocked in flight on ducklake_snapshot"
+            "expected real DuckLake commit to be blocked specifically by locker_pid={locker_pid} on schema {schema}"
         );
 
         // Run the reducer CONCURRENTLY while the real DuckLake commit is actively in flight!
@@ -2311,6 +2625,277 @@ columns:
         assert_eq!(
             inflight_summary, 1,
             "session must materialize cleanly once in-flight commit succeeds"
+        );
+    }
+
+    /// Codex R2 NEW P0-04 E2E: Suppressed AuthorizedRecording rows (BOTH dedicated-attribute
+    /// `sp_target_req`/`sp_target_resp` AND direct-Event `http.request` forms) MUST NEVER expose
+    /// Target bytes through real Tempo `/api/traces/{id}` or `/v1/traces/{id}` observation detail
+    /// responses, while keeping raw stored recording bytes 100% lossless in DuckLake for Backend.
+    #[tokio::test]
+    async fn codex_r2_p0_04_e2e_suppressed_authorized_targets_scrubbed_on_all_observation_details()
+    {
+        let suffix = Uuid::new_v4().simple().to_string();
+        let schema = format!("v1_r2p04_{}", &suffix[..8]);
+        let temp = TempDir::new().expect("tempdir");
+        let config = base_config(&temp, &schema, WorkspaceScopeMode::Isolated);
+        let workspace_id = Uuid::new_v4().to_string();
+
+        let (router, state) = create_router(Arc::new(config.clone()), None)
+            .await
+            .expect("create router");
+        state
+            .workspaces
+            .provision_scope(ScopeProvisioningRequest {
+                scope_id: workspace_id.clone(),
+                metadata_schema: schema.clone(),
+                data_path: config.ducklake.data_path.clone(),
+            })
+            .await
+            .expect("provision");
+
+        let now = Utc::now();
+        let now_ns = now.timestamp_nanos_opt().unwrap();
+        let ws = state.workspace_for_id(&workspace_id).await.expect("ws");
+
+        let trace_ded = "0000000000000000000000000004d001";
+        let trace_ev = "0000000000000000000000000004e001";
+        let otlp = json!({
+            "resourceSpans": [{
+                "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "p04-rec-svc" } }] },
+                "scopeSpans": [{
+                    "spans": [
+                        {
+                            "traceId": trace_ded,
+                            "spanId": "000000000004d001",
+                            "name": "POST /dedicated-rec",
+                            "kind": 2,
+                            "startTimeUnixNano": now_ns.to_string(),
+                            "endTimeUnixNano": (now_ns + 1_000_000).to_string(),
+                            "attributes": [
+                                { "key": "session.id", "value": { "stringValue": "ses-p04-ded" } },
+                                { "key": "payload.capture", "value": { "stringValue": "policy_suppressed" } },
+                                { "key": "sp_target_req", "value": { "stringValue": "SECRET_DEDICATED_REQ" } },
+                                { "key": "sp_target_resp", "value": { "stringValue": "SECRET_DEDICATED_RESP" } }
+                            ]
+                        },
+                        {
+                            "traceId": trace_ev,
+                            "spanId": "000000000004e001",
+                            "name": "POST /event-rec",
+                            "kind": 2,
+                            "startTimeUnixNano": (now_ns + 2_000_000).to_string(),
+                            "endTimeUnixNano": (now_ns + 3_000_000).to_string(),
+                            "attributes": [
+                                { "key": "session.id", "value": { "stringValue": "ses-p04-ev" } },
+                                { "key": "payload.capture", "value": { "stringValue": "policy_suppressed" } }
+                            ],
+                            "events": [
+                                {
+                                    "name": "http.request",
+                                    "timeUnixNano": (now_ns + 2_100_000).to_string(),
+                                    "attributes": [
+                                        { "key": "http.request.body", "value": { "stringValue": "SECRET_EVENT_REQ" } }
+                                    ]
+                                },
+                                {
+                                    "name": "http.response",
+                                    "timeUnixNano": (now_ns + 2_200_000).to_string(),
+                                    "attributes": [
+                                        { "key": "http.response.body", "value": { "stringValue": "SECRET_EVENT_RESP" } }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }]
+            }]
+        });
+        let req = decode_otlp_traces_json(&serde_json::to_vec(&otlp).unwrap()).unwrap();
+        let (spans, _) = decode_and_normalize_otlp_traces(
+            req,
+            &workspace_id,
+            None,
+            None,
+            &[],
+            IngestProvenance::AuthorizedRecording,
+        )
+        .unwrap();
+        ws.ingest().add_spans(spans, 256).await.unwrap();
+        ws.ingest().force_flush_spans().await.expect("flush");
+
+        let start_s = (now - ChronoDuration::minutes(5)).timestamp();
+        let end_s = (now + ChronoDuration::minutes(5)).timestamp();
+        let from_iso = (now - ChronoDuration::minutes(5)).to_rfc3339();
+        let to_iso = (now + ChronoDuration::minutes(5)).to_rfc3339();
+
+        for trace_id in [trace_ded, trace_ev] {
+            let mut tempo_req = Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/traces/{trace_id}?start={start_s}&end={end_s}"
+                ))
+                .body(Body::empty())
+                .unwrap();
+            tempo_req.extensions_mut().insert(mock_auth(&workspace_id));
+            let tempo_resp = router
+                .clone()
+                .oneshot(tempo_req)
+                .await
+                .expect("tempo detail");
+            assert_eq!(tempo_resp.status(), StatusCode::OK);
+            let tempo_body = read_json(tempo_resp).await.to_string();
+            assert!(
+                !tempo_body.contains("SECRET_"),
+                "Tempo /api/traces/{trace_id} leaked suppressed Target bytes: {tempo_body}"
+            );
+
+            let mut api_req = Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/v1/traces/{trace_id}?from={}&to={}",
+                    from_iso.replace('+', "%2B"),
+                    to_iso.replace('+', "%2B")
+                ))
+                .body(Body::empty())
+                .unwrap();
+            api_req.extensions_mut().insert(mock_auth(&workspace_id));
+            let api_resp = router
+                .clone()
+                .oneshot(api_req)
+                .await
+                .expect("v1 trace detail");
+            assert_eq!(api_resp.status(), StatusCode::OK);
+            let api_body = read_json(api_resp).await.to_string();
+            assert!(
+                !api_body.contains("SECRET_"),
+                "/v1/traces/{trace_id} leaked suppressed Target bytes: {api_body}"
+            );
+        }
+
+        // Raw DuckLake storage STILL preserves 100% lossless recording bytes for Backend!
+        {
+            let conn =
+                open_attached_warehouse(POSTGRES_DSN, &config.ducklake.data_path, &schema, Some(0));
+            let ded_req: String = conn
+                .query_row(
+                    "SELECT CAST(attributes['sp_target_req'] AS VARCHAR) FROM traces WHERE span_id = '000000000004d001'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("raw dedicated req");
+            assert_eq!(ded_req, "SECRET_DEDICATED_REQ");
+            let ev_req: String = conn
+                .query_row(
+                    "SELECT http_request_body FROM traces WHERE span_id = '000000000004e001'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("raw event req");
+            assert_eq!(ev_req, "SECRET_EVENT_REQ");
+        }
+    }
+
+    /// Codex R2 NEW P1-15 E2E: Concurrent `POST /v1/promotions/approve` (column `col_y`) racing
+    /// with `POST /v1/promotions/apply` (updating `col_x` from `x.v1` -> `x.v2`) MUST NEVER
+    /// revert `col_x` back to `x.v1`!
+    #[tokio::test]
+    async fn codex_r2_p1_15_e2e_concurrent_approve_never_reverts_mapping_update() {
+        let suffix = Uuid::new_v4().simple().to_string();
+        let schema = format!("v1_r2p115_{}", &suffix[..8]);
+        let temp = TempDir::new().expect("tempdir");
+        let config = base_config(&temp, &schema, WorkspaceScopeMode::Isolated);
+        let workspace_id = Uuid::new_v4().to_string();
+
+        let (router, state) = create_router(Arc::new(config.clone()), None)
+            .await
+            .expect("create router");
+        state
+            .workspaces
+            .provision_scope(ScopeProvisioningRequest {
+                scope_id: workspace_id.clone(),
+                metadata_schema: schema.clone(),
+                data_path: config.ducklake.data_path.clone(),
+            })
+            .await
+            .expect("provision");
+
+        // 1) Seed `col_x -> attribute:x.v1`.
+        let yaml_v1 = "specVersion: softprobe.promotion.v1\ntarget:\n  kind: telemetry_columns\n  tables: [traces]\ncolumns:\n  - name: col_x\n    type: string\n    nullable: true\n    source: { from: attribute, key: x.v1 }\n";
+        let mut req_v1 = Request::builder()
+            .method("POST")
+            .uri("/v1/promotions/apply")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "manifestYaml": yaml_v1 }).to_string()))
+            .unwrap();
+        req_v1.extensions_mut().insert(mock_auth(&workspace_id));
+        assert_eq!(
+            router.clone().oneshot(req_v1).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // 2) Concurrently fire `apply` (`col_x -> x.v2`) and `approve` (`col_y -> y.v1`)!
+        let yaml_v2 = "specVersion: softprobe.promotion.v1\ntarget:\n  kind: telemetry_columns\n  tables: [traces]\ncolumns:\n  - name: col_x\n    type: string\n    nullable: true\n    source: { from: attribute, key: x.v2 }\n";
+        let r_apply = router.clone();
+        let ws_apply = workspace_id.clone();
+        let h_apply = tokio::spawn(async move {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/v1/promotions/apply")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "manifestYaml": yaml_v2 }).to_string()))
+                .unwrap();
+            req.extensions_mut().insert(mock_auth(&ws_apply));
+            r_apply.oneshot(req).await.unwrap().status()
+        });
+
+        let r_approve = router.clone();
+        let ws_approve = workspace_id.clone();
+        let h_approve = tokio::spawn(async move {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/v1/promotions/recommendations/approve")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "table": "traces",
+                        "source": "attribute",
+                        "attributeKey": "y.v1",
+                        "columnName": "col_y",
+                        "dataType": "string"
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            req.extensions_mut().insert(mock_auth(&ws_approve));
+            r_approve.oneshot(req).await.unwrap().status()
+        });
+
+        assert_eq!(h_apply.await.unwrap(), StatusCode::OK);
+        assert_eq!(h_approve.await.unwrap(), StatusCode::OK);
+
+        // 3) Verify final active manifest has BOTH `col_x -> x.v2` AND `col_y -> y.v1`!
+        let ws = state.workspace_for_id(&workspace_id).await.unwrap();
+        let active = ws
+            .admin()
+            .load_active_telemetry_promotions()
+            .await
+            .expect("load active");
+        let cols: Vec<_> = active.iter().flat_map(|m| m.columns.iter()).collect();
+        let col_x = cols.iter().find(|c| c.name == "col_x").expect("col_x");
+        let col_y = cols.iter().find(|c| c.name == "col_y").expect("col_y");
+        assert_eq!(
+            col_x.source,
+            softprobe_runtime::promotion::PromotionSource::Attribute {
+                key: "x.v2".to_string()
+            },
+            "concurrent approve MUST NEVER revert col_x from x.v2 back to x.v1!"
+        );
+        assert_eq!(
+            col_y.source,
+            softprobe_runtime::promotion::PromotionSource::Attribute {
+                key: "y.v1".to_string()
+            }
         );
     }
 }

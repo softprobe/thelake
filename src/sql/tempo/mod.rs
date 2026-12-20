@@ -225,11 +225,22 @@ fn compile_trace_scan_sql(
         .collect::<Vec<_>>();
     let selector_predicate = params
         .selector
-        .map(selector_sql)
+        .map(|sel| selector_sql(sel, TimestampSqlContext::InnerAlias))
+        .unwrap_or_else(|| "TRUE".into());
+    let outer_selector_predicate = params
+        .selector
+        .map(|sel| selector_sql(sel, TimestampSqlContext::OuterRaw))
         .unwrap_or_else(|| "TRUE".into());
     let row_predicate = tag_predicates
-        .into_iter()
+        .iter()
+        .cloned()
         .chain([selector_predicate])
+        .map(|predicate| format!("({predicate})"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let outer_row_predicate = tag_predicates
+        .into_iter()
+        .chain([outer_selector_predicate])
         .map(|predicate| format!("({predicate})"))
         .collect::<Vec<_>>()
         .join(" AND ");
@@ -283,13 +294,6 @@ fn compile_trace_scan_sql(
     }
     let trimmed_attributes = trimmed_map_json_expr("attributes", &preserve_keys);
     let trimmed_resource_attributes = trimmed_map_json_expr("resource_attributes", &preserve_keys);
-
-    let outer_row_predicate = row_predicate
-        .replace("start_time_unix_nano", TRACE_START_NS_EXPR)
-        .replace(
-            "end_time_unix_nano",
-            "CAST(epoch_ns(end_timestamp) AS BIGINT)",
-        );
 
     Ok(window
         .scan_with_timestamp_filter("", |bound| {
@@ -690,20 +694,39 @@ fn tag_predicate_sql(key: &str, expected: &str) -> String {
     )
 }
 
-fn selector_sql(selector: &TraceSelector) -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimestampSqlContext {
+    /// Inside `filter_base` where projected aliases `start_time_unix_nano` / `end_time_unix_nano` exist.
+    InnerAlias,
+    /// Directly on physical `traces` where raw `timestamp` / `end_timestamp` columns must be cast structurally.
+    OuterRaw,
+}
+
+fn selector_sql(selector: &TraceSelector, ts_ctx: TimestampSqlContext) -> String {
     match selector {
         TraceSelector::All => "TRUE".to_string(),
-        TraceSelector::Predicate(predicate) => predicate_sql(predicate),
+        TraceSelector::Predicate(predicate) => predicate_sql(predicate, ts_ctx),
         TraceSelector::And(left, right) => {
-            format!("({} AND {})", selector_sql(left), selector_sql(right))
+            format!(
+                "({} AND {})",
+                selector_sql(left, ts_ctx),
+                selector_sql(right, ts_ctx)
+            )
         }
         TraceSelector::Or(left, right) => {
-            format!("({} OR {})", selector_sql(left), selector_sql(right))
+            format!(
+                "({} OR {})",
+                selector_sql(left, ts_ctx),
+                selector_sql(right, ts_ctx)
+            )
         }
     }
 }
 
-fn predicate_sql(predicate: &crate::compat::tempo::traceql::TracePredicate) -> String {
+fn predicate_sql(
+    predicate: &crate::compat::tempo::traceql::TracePredicate,
+    ts_ctx: TimestampSqlContext,
+) -> String {
     use crate::compat::tempo::traceql::{is_numeric_field, TraceField, TracePredicate};
     let (field, operator, expected) = match predicate {
         TracePredicate::Eq(field, expected) => (field, "=", expected),
@@ -734,9 +757,15 @@ fn predicate_sql(predicate: &crate::compat::tempo::traceql::TracePredicate) -> S
                 "status_message".into()
             }
             "duration" | "span:duration" | "span.duration" | "traceDuration" | "trace:duration"
-            | "trace.duration" => {
-                "COALESCE(end_time_unix_nano, start_time_unix_nano) - start_time_unix_nano".into()
-            }
+            | "trace.duration" => match ts_ctx {
+                TimestampSqlContext::InnerAlias => {
+                    "COALESCE(end_time_unix_nano, start_time_unix_nano) - start_time_unix_nano"
+                        .into()
+                }
+                TimestampSqlContext::OuterRaw => format!(
+                    "COALESCE(CAST(epoch_ns(end_timestamp) AS BIGINT), {TRACE_START_NS_EXPR}) - {TRACE_START_NS_EXPR}"
+                ),
+            },
             _ => "NULL".into(),
         },
     };

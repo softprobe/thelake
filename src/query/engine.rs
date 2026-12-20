@@ -1199,7 +1199,17 @@ impl DuckDBCore {
                 } else {
                     self.ducklake_qualified_table("traces")
                 };
-            let vis_cols = crate::sql::probe_traces_visibility_columns(&state.conn, &traces_ref);
+            let vis_cols =
+                match crate::sql::probe_traces_visibility_columns(&state.conn, &traces_ref) {
+                    Ok(cols) => cols,
+                    Err(err) => {
+                        return TimedExecute {
+                            result: Err(err),
+                            gate_elapsed: std::time::Duration::ZERO,
+                            run_elapsed: std::time::Duration::ZERO,
+                        };
+                    }
+                };
             if vis_cols.has_any_promoted_replay_col() {
                 query_run = crate::sql::specialize_observation_visibility_sql(&query_run, vis_cols);
             }

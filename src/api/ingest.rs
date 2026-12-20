@@ -341,12 +341,12 @@ pub fn decode_and_normalize_otlp_traces(
         }
 
         for scope_spans in resource_spans.scope_spans {
-            let instrumentation_scope = scope_spans
-                .scope
-                .as_ref()
-                .map(crate::models::span::encode_instrumentation_scope);
+            let instrumentation_scope = scope_spans.scope.as_ref().map(|scope| {
+                crate::models::span::encode_instrumentation_scope_with_provenance(scope, provenance)
+            });
             for span in scope_spans.spans {
-                let links = crate::models::span::encode_links(&span.links);
+                let links =
+                    crate::models::span::encode_links_with_provenance(&span.links, provenance);
                 // Step 1: Decode with provenance-aware anti-OOM limits (Observation) or lossless (AuthorizedRecording).
                 let (mut span_data, truncated_keys) =
                     SpanData::from_otlp_with_provenance(span, &resource_attributes, provenance)?;

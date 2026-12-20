@@ -24,100 +24,453 @@ fn attach_lock(scope: &PhysicalScope) -> Arc<Mutex<()>> {
         .clone()
 }
 
-pub(super) const POSTGRES_ATTACH_LOCK_ALIAS: &str = "__thelake_attach_lock";
-
-struct PostgresAttachLock<'a> {
-    conn: &'a Connection,
+pub(super) struct PostgresCatalogTx {
+    cmd_tx: Option<std::sync::mpsc::Sender<PgTxCmd>>,
+    worker: Option<std::thread::JoinHandle<()>>,
     finished: bool,
 }
 
-impl<'a> PostgresAttachLock<'a> {
-    fn acquire(conn: &'a Connection, scope: &PhysicalScope) -> Result<Self> {
-        let target = scope.catalog_dsn();
-        let scope_key = scope.attach_serialization_key();
-        let remote_lock = format!(
-            "SELECT pg_advisory_xact_lock(hashtextextended('{}', 0))",
-            escape_sql_literal(&scope_key)
-        );
-        let sql = crate::sql::ducklake::attach_lock_acquire_sql(
-            POSTGRES_ATTACH_LOCK_ALIAS,
-            &escape_sql_literal(target),
-            &escape_sql_literal(&remote_lock),
-        );
-        conn.execute_batch(&sql)?;
-        Ok(Self {
-            conn,
-            finished: false,
-        })
+pub(super) type TelemetryPromotionSpecRow = (String, String, String, String);
+
+enum PgTxCmd {
+    TableExists {
+        pg_schema: String,
+        table_name: String,
+        reply: std::sync::mpsc::Sender<Result<bool>>,
+    },
+    ReadMarker {
+        pg_schema: String,
+        key: String,
+        reply: std::sync::mpsc::Sender<Result<Option<String>>>,
+    },
+    WriteMarker {
+        pg_schema: String,
+        key: String,
+        value: String,
+        reply: std::sync::mpsc::Sender<Result<()>>,
+    },
+    ListTelemetryPromotionSpecs {
+        pg_schema: String,
+        reply: std::sync::mpsc::Sender<Result<Vec<TelemetryPromotionSpecRow>>>,
+    },
+    Commit {
+        reply: std::sync::mpsc::Sender<Result<()>>,
+    },
+    Rollback {
+        reply: std::sync::mpsc::Sender<()>,
+    },
+}
+
+fn build_postgres_config(dsn: &str) -> Result<tokio_postgres::Config> {
+    let trimmed = dsn.trim();
+    let bare = trimmed.strip_prefix("postgres:").unwrap_or(trimmed);
+    if bare.starts_with("postgres://") || bare.starts_with("postgresql://") {
+        bare.parse::<tokio_postgres::Config>()
+            .context("parse postgres URL catalog DSN")
+    } else {
+        let mut cfg = tokio_postgres::Config::new();
+        super::util::parse_postgres_kv_config(&mut cfg, bare)?;
+        Ok(cfg)
+    }
+}
+
+impl PostgresCatalogTx {
+    /// Open a dedicated real PostgreSQL connection and `BEGIN` a transaction holding
+    /// `pg_advisory_xact_lock(hashtextextended(scope.catalog_lock_key(), 0))` for the entire
+    /// lifetime of the guard until explicit `commit()` or `rollback()` (R2 P0-03).
+    pub(super) fn acquire(scope: &PhysicalScope) -> Result<Self> {
+        let pg_cfg = build_postgres_config(scope.catalog_dsn())?;
+        let lock_key = scope.catalog_lock_key();
+        let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<()>>();
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<PgTxCmd>();
+
+        let worker = std::thread::Builder::new()
+            .name("thelake-pg-catalog-tx".to_string())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = init_tx
+                            .send(Err(anyhow::anyhow!("build postgres tx runtime: {err}")));
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    let (mut client, connection) = match pg_cfg.connect(tokio_postgres::NoTls).await
+                    {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            let _ = init_tx.send(Err(anyhow::anyhow!(
+                                "connect Postgres for catalog lock transaction failed: {err}"
+                            )));
+                            return;
+                        }
+                    };
+                    let conn_task = tokio::spawn(async move {
+                        let _ = connection.await;
+                    });
+                    let tx = match client.transaction().await {
+                        Ok(tx) => tx,
+                        Err(err) => {
+                            let _ = init_tx.send(Err(anyhow::anyhow!(
+                                "BEGIN Postgres catalog lock transaction failed: {err}"
+                            )));
+                            conn_task.abort();
+                            return;
+                        }
+                    };
+                    if let Err(err) = tx
+                        .execute(crate::sql::ducklake::pg_lock_acquire_sql(), &[&lock_key])
+                        .await
+                    {
+                        let _ = tx.rollback().await;
+                        let _ = init_tx.send(Err(anyhow::anyhow!(
+                            "acquire pg_advisory_xact_lock failed: {err}"
+                        )));
+                        conn_task.abort();
+                        return;
+                    }
+                    if init_tx.send(Ok(())).is_err() {
+                        let _ = tx.rollback().await;
+                        conn_task.abort();
+                        return;
+                    }
+
+                    let mut tx = Some(tx);
+                    while let Ok(cmd) = cmd_rx.recv() {
+                        match cmd {
+                            PgTxCmd::TableExists {
+                                pg_schema,
+                                table_name,
+                                reply,
+                            } => {
+                                let res = tx
+                                    .as_ref()
+                                    .expect("active tx")
+                                    .query_one(
+                                        crate::sql::ducklake::pg_table_exists_sql(),
+                                        &[&pg_schema, &table_name],
+                                    )
+                                    .await
+                                    .map(|row| row.get::<_, bool>(0))
+                                    .map_err(|err| {
+                                        anyhow::anyhow!(
+                                            "check Postgres table {pg_schema}.{table_name}: {}",
+                                            format_pg_error(&err)
+                                        )
+                                    });
+                                let _ = reply.send(res);
+                            }
+                            PgTxCmd::ReadMarker {
+                                pg_schema,
+                                key,
+                                reply,
+                            } => {
+                                let sql =
+                                    crate::sql::ducklake::catalog_metadata_read_sql(&pg_schema);
+                                let res = tx
+                                    .as_ref()
+                                    .expect("active tx")
+                                    .query_opt(&sql, &[&key])
+                                    .await
+                                    .map(|opt| opt.map(|row| row.get::<_, String>(0)))
+                                    .map_err(|err| {
+                                        anyhow::anyhow!(
+                                            "read catalog schema marker in '{pg_schema}': {}",
+                                            format_pg_error(&err)
+                                        )
+                                    });
+                                let _ = reply.send(res);
+                            }
+                            PgTxCmd::WriteMarker {
+                                pg_schema,
+                                key,
+                                value,
+                                reply,
+                            } => {
+                                let ensure_schema =
+                                    crate::sql::ducklake::catalog_metadata_ensure_schema_sql(
+                                        &pg_schema,
+                                    );
+                                let ensure_table =
+                                    crate::sql::ducklake::catalog_metadata_ensure_table_sql(
+                                        &pg_schema,
+                                    );
+                                let upsert =
+                                    crate::sql::ducklake::catalog_metadata_upsert_sql(&pg_schema);
+                                let tx_ref = tx.as_ref().expect("active tx");
+                                let res = async {
+                                    tx_ref.execute(&ensure_schema, &[]).await?;
+                                    tx_ref.execute(&ensure_table, &[]).await?;
+                                    tx_ref.execute(&upsert, &[&key, &value]).await?;
+                                    Ok::<(), tokio_postgres::Error>(())
+                                }
+                                .await
+                                .map_err(|err| {
+                                    anyhow::anyhow!(
+                                        "persist catalog schema marker {key}={value} in '{pg_schema}': {}",
+                                        format_pg_error(&err)
+                                    )
+                                });
+                                let _ = reply.send(res);
+                            }
+                            PgTxCmd::ListTelemetryPromotionSpecs { pg_schema, reply } => {
+                                let sql = crate::sql::ducklake::promotion_specs_all_telemetry_sql(
+                                    &pg_schema,
+                                );
+                                let res = tx
+                                    .as_ref()
+                                    .expect("active tx")
+                                    .query(&sql, &[])
+                                    .await
+                                    .map(|rows| {
+                                        rows.into_iter()
+                                            .map(|row| {
+                                                (
+                                                    row.get::<_, String>(0),
+                                                    row.get::<_, String>(1),
+                                                    row.get::<_, String>(2),
+                                                    row.get::<_, String>(3),
+                                                )
+                                            })
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .map_err(|err| {
+                                        anyhow::anyhow!(
+                                            "query promotion_specs in '{pg_schema}': {}",
+                                            format_pg_error(&err)
+                                        )
+                                    });
+                                let _ = reply.send(res);
+                            }
+                            PgTxCmd::Commit { reply } => {
+                                let res = match tx.take() {
+                                    Some(active_tx) => active_tx.commit().await.map_err(|err| {
+                                        anyhow::anyhow!(
+                                            "DuckLake Postgres catalog transaction COMMIT failed: {}",
+                                            format_pg_error(&err)
+                                        )
+                                    }),
+                                    None => Ok(()),
+                                };
+                                let _ = reply.send(res);
+                                break;
+                            }
+                            PgTxCmd::Rollback { reply } => {
+                                if let Some(active_tx) = tx.take() {
+                                    let _ = active_tx.rollback().await;
+                                }
+                                let _ = reply.send(());
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(active_tx) = tx.take() {
+                        let _ = active_tx.rollback().await;
+                    }
+                    conn_task.abort();
+                });
+            })
+            .context("spawn Postgres catalog lock thread")?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                cmd_tx: Some(cmd_tx),
+                worker: Some(worker),
+                finished: false,
+            }),
+            Ok(Err(err)) => {
+                let _ = worker.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = worker.join();
+                Err(anyhow::anyhow!(
+                    "Postgres catalog lock worker exited unexpectedly during initialization"
+                ))
+            }
+        }
     }
 
-    fn commit(mut self) -> Result<()> {
+    pub(super) fn table_exists(&self, pg_schema: &str, table_name: &str) -> Result<bool> {
+        let (reply, rx) = std::sync::mpsc::channel();
+        self.send_cmd(PgTxCmd::TableExists {
+            pg_schema: pg_schema.to_string(),
+            table_name: table_name.to_string(),
+            reply,
+        })?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("Postgres catalog tx worker disconnected"))?
+    }
+
+    pub(super) fn read_marker(&self, pg_schema: &str, key: &str) -> Result<Option<String>> {
+        let (reply, rx) = std::sync::mpsc::channel();
+        self.send_cmd(PgTxCmd::ReadMarker {
+            pg_schema: pg_schema.to_string(),
+            key: key.to_string(),
+            reply,
+        })?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("Postgres catalog tx worker disconnected"))?
+    }
+
+    pub(super) fn write_marker(&self, pg_schema: &str, key: &str, value: &str) -> Result<()> {
+        let (reply, rx) = std::sync::mpsc::channel();
+        self.send_cmd(PgTxCmd::WriteMarker {
+            pg_schema: pg_schema.to_string(),
+            key: key.to_string(),
+            value: value.to_string(),
+            reply,
+        })?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("Postgres catalog tx worker disconnected"))?
+    }
+
+    pub(super) fn list_telemetry_promotion_specs(
+        &self,
+        pg_schema: &str,
+    ) -> Result<Vec<TelemetryPromotionSpecRow>> {
+        let (reply, rx) = std::sync::mpsc::channel();
+        self.send_cmd(PgTxCmd::ListTelemetryPromotionSpecs {
+            pg_schema: pg_schema.to_string(),
+            reply,
+        })?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("Postgres catalog tx worker disconnected"))?
+    }
+
+    fn send_cmd(&self, cmd: PgTxCmd) -> Result<()> {
+        self.cmd_tx
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Postgres catalog tx already finished"))?
+            .send(cmd)
+            .map_err(|_| anyhow::anyhow!("Postgres catalog tx worker disconnected"))
+    }
+
+    pub(super) fn commit(mut self) -> Result<()> {
         self.finished = true;
-        let commit_sql = crate::sql::ducklake::attach_lock_commit_sql(POSTGRES_ATTACH_LOCK_ALIAS);
-        if let Err(err) = self.conn.execute_batch(&commit_sql) {
-            let rollback_sql =
-                crate::sql::ducklake::attach_lock_rollback_sql(POSTGRES_ATTACH_LOCK_ALIAS);
-            let _ = self.conn.execute_batch(&rollback_sql);
-            let detach_if_exists =
-                crate::sql::ducklake::detach_sql(POSTGRES_ATTACH_LOCK_ALIAS, true);
-            let _ = self.conn.execute_batch(&detach_if_exists);
-            return Err(anyhow::anyhow!(
-                "DuckLake Postgres catalog lock COMMIT failed: {err}"
-            ));
+        let (reply, rx) = std::sync::mpsc::channel();
+        let send_res = self
+            .cmd_tx
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Postgres catalog tx already finished"))?
+            .send(PgTxCmd::Commit { reply });
+        let commit_res = match send_res {
+            Ok(()) => rx
+                .recv()
+                .map_err(|_| anyhow::anyhow!("Postgres catalog tx worker closed during COMMIT"))?,
+            Err(_) => Err(anyhow::anyhow!(
+                "Postgres catalog tx worker disconnected before COMMIT"
+            )),
+        };
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
-        let detach = crate::sql::ducklake::detach_sql(POSTGRES_ATTACH_LOCK_ALIAS, false);
-        if let Err(err) = self.conn.execute_batch(&detach) {
-            let detach_if_exists =
-                crate::sql::ducklake::detach_sql(POSTGRES_ATTACH_LOCK_ALIAS, true);
-            let _ = self.conn.execute_batch(&detach_if_exists);
-            return Err(anyhow::anyhow!(
-                "DuckLake Postgres catalog lock release failed after commit: {err}"
-            ));
-        }
-        Ok(())
+        commit_res
     }
 
-    fn rollback(&mut self) {
+    pub(super) fn rollback(&mut self) {
         if self.finished {
             return;
         }
         self.finished = true;
-        let rollback_sql =
-            crate::sql::ducklake::attach_lock_rollback_sql(POSTGRES_ATTACH_LOCK_ALIAS);
-        let _ = self.conn.execute_batch(&rollback_sql);
-        let detach_if_exists = crate::sql::ducklake::detach_sql(POSTGRES_ATTACH_LOCK_ALIAS, true);
-        let _ = self.conn.execute_batch(&detach_if_exists);
+        if let Some(tx) = self.cmd_tx.take() {
+            let (reply, rx) = std::sync::mpsc::channel();
+            if tx.send(PgTxCmd::Rollback { reply }).is_ok() {
+                let _ = rx.recv();
+            }
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
-impl Drop for PostgresAttachLock<'_> {
+impl Drop for PostgresCatalogTx {
     fn drop(&mut self) {
         self.rollback();
     }
 }
 
-pub(super) fn with_scope_ddl_lock<T>(
-    conn: &Connection,
+fn format_pg_error(err: &tokio_postgres::Error) -> String {
+    if let Some(db) = err.as_db_error() {
+        format!("{}: {}", db.code().code(), db.message())
+    } else {
+        err.to_string()
+    }
+}
+
+/// Immediately delete the clean-catalog control marker on an autocommit Postgres connection
+/// (invoked ONLY while `PostgresCatalogTx` already holds the catalog advisory lock during
+/// destructive dev reset, BEFORE dropping DuckLake tables, so an aborted reset cannot leave a
+/// stale marker behind after rolling back `pg_tx`).
+pub(super) fn delete_catalog_schema_marker_immediately(
     scope: &PhysicalScope,
-    mut f: impl FnMut() -> Result<T>,
+    key: &str,
+) -> Result<()> {
+    let pg_cfg = build_postgres_config(scope.catalog_dsn())?;
+    let pg_schema = scope.pg_namespace().to_string();
+    let key = key.to_string();
+    std::thread::spawn(move || -> Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("build marker-delete runtime")?;
+        rt.block_on(async move {
+            let (client, connection) = pg_cfg
+                .connect(tokio_postgres::NoTls)
+                .await
+                .context("connect Postgres to clear schema marker")?;
+            let driver = tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            let exists: bool = client
+                .query_one(
+                    crate::sql::ducklake::pg_table_exists_sql(),
+                    &[&pg_schema, &"softprobe_catalog_metadata"],
+                )
+                .await
+                .map(|row| row.get(0))
+                .context("check softprobe_catalog_metadata existence")?;
+            if exists {
+                let sql = crate::sql::ducklake::catalog_metadata_delete_sql(&pg_schema);
+                client
+                    .execute(&sql, &[&key])
+                    .await
+                    .context("delete catalog schema marker")?;
+            }
+            driver.abort();
+            Ok(())
+        })
+    })
+    .join()
+    .map_err(|_| anyhow::anyhow!("marker-delete thread panicked"))?
+}
+
+pub(super) fn with_scope_ddl_lock<T>(
+    scope: &PhysicalScope,
+    mut f: impl FnMut(&mut PostgresCatalogTx) -> Result<T>,
 ) -> Result<T> {
     let lock = attach_lock(scope);
     let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut attempt = 0u8;
     loop {
-        let mut postgres_lock = PostgresAttachLock::acquire(conn, scope)?;
-        match f() {
+        let mut pg_tx = PostgresCatalogTx::acquire(scope)?;
+        match f(&mut pg_tx) {
             Ok(value) => {
-                postgres_lock.commit()?;
+                pg_tx.commit()?;
                 return Ok(value);
             }
             Err(err) if attempt < 3 && err.to_string().contains("Transaction conflict") => {
-                postgres_lock.rollback();
+                pg_tx.rollback();
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             Err(err) => {
-                postgres_lock.rollback();
+                pg_tx.rollback();
                 return Err(err);
             }
         }
@@ -256,8 +609,9 @@ impl<'a> DuckLakeSessionFactory<'a> {
         // connections attach read/write catalogs without reinitializing them.
         let lock = attach_lock(scope);
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Normal runtime path: always the Postgres DuckLake catalog.
-        let mut postgres_lock = PostgresAttachLock::acquire(conn, scope)?;
+        // Normal runtime path: hold a genuine dedicated PostgreSQL transaction + advisory lock
+        // keyed by the physical catalog namespace for the entire attach operation.
+        let mut pg_tx = PostgresCatalogTx::acquire(scope)?;
         // DuckLake's default ATTACH mode initializes a catalog when it is
         // missing. That initialization is not idempotent across independent
         // DuckDB connections: a second connection can race or re-enter the
@@ -272,9 +626,9 @@ impl<'a> DuckLakeSessionFactory<'a> {
             Err(error) => Err(error),
         };
         match attach_res {
-            Ok(()) => postgres_lock.commit(),
+            Ok(()) => pg_tx.commit(),
             Err(error) => {
-                postgres_lock.rollback();
+                pg_tx.rollback();
                 Err(error)
             }
         }
@@ -721,5 +1075,69 @@ mod tests {
             .attach(&conn, &access)
             .expect_err("invalid catalog alias must fail attach");
         assert!(error.to_string().contains("ATTACH"));
+    }
+
+    /// Codex R2 P0-03: Verify from an independent PostgreSQL backend that `with_scope_ddl_lock`
+    /// holds a genuine `pg_advisory_xact_lock` keyed by `scope.catalog_lock_key()` across the
+    /// entire callback and releases it upon commit/rollback!
+    #[test]
+    fn postgres_catalog_tx_holds_real_advisory_lock_across_callback_and_releases_on_finish() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let suffix = uuid::Uuid::new_v4().to_string().replace('-', "_");
+        let mut config = Config::default();
+        config.query.cache_dir = None;
+        config.ducklake.metadata_schema = format!("thelake_tx_lock_{suffix}");
+        config.ducklake.data_path = dir.path().join("data").to_string_lossy().into_owned();
+        let scope = PhysicalScope::from_ducklake(&config.ducklake);
+        let lock_key = scope.catalog_lock_key();
+        let dsn = scope.catalog_dsn().to_string();
+
+        let probe_try_lock = |dsn: &str, key: &str| -> bool {
+            let cfg = build_postgres_config(dsn).expect("pg cfg");
+            let key = key.to_string();
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let (mut client, connection) =
+                        cfg.connect(tokio_postgres::NoTls).await.expect("connect");
+                    let driver = tokio::spawn(async move {
+                        let _ = connection.await;
+                    });
+                    let tx = client.transaction().await.expect("begin probe tx");
+                    let acquired: bool = tx
+                        .query_one(
+                            "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
+                            &[&key],
+                        )
+                        .await
+                        .expect("try lock")
+                        .get(0);
+                    let _ = tx.rollback().await;
+                    driver.abort();
+                    acquired
+                })
+            })
+            .join()
+            .expect("probe join")
+        };
+
+        // Before acquiring: independent backend can acquire lock.
+        assert!(probe_try_lock(&dsn, &lock_key));
+
+        // While inside `with_scope_ddl_lock`: independent backend MUST see lock HELD (`false`)!
+        with_scope_ddl_lock(&scope, |_pg_tx| {
+            assert!(
+                !probe_try_lock(&dsn, &lock_key),
+                "independent PG backend acquired lock while PostgresCatalogTx was active!"
+            );
+            Ok(())
+        })
+        .expect("with_scope_ddl_lock");
+
+        // After commit: independent backend can acquire lock again.
+        assert!(probe_try_lock(&dsn, &lock_key));
     }
 }
