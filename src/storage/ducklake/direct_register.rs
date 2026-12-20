@@ -136,7 +136,17 @@ impl DirectCatalogRegistrar {
         )
         .await?;
         let result = write.await;
-        lock.commit().await?;
+        if let Err(err) = lock.commit().await {
+            if result.is_ok() {
+                tracing::warn!(
+                    schema = %schema,
+                    error = %err,
+                    "browser span write committed to DuckLake, but releasing PG advisory-lock transaction failed"
+                );
+            } else {
+                return result;
+            }
+        }
         result
     }
 

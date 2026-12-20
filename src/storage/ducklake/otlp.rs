@@ -14,7 +14,7 @@ use super::DuckLakeWriter;
 
 pub(crate) type BrowserSpanKey = (Option<String>, i64, String, String);
 
-fn browser_span_key(span: &Span) -> BrowserSpanKey {
+pub(super) fn browser_span_key(span: &Span) -> BrowserSpanKey {
     (
         span.workspace_id.clone(),
         crate::models::event_time::to_ns(span.timestamp),
@@ -171,16 +171,19 @@ impl DuckLakeWriter {
     }
 
     /// Deduplicate browser spans within the batch AND against already-committed rows in DuckLake
-    /// under the exclusive browser-span write lock, returning strictly the browser spans actually
-    /// newly persisted so post-commit hooks (`SpanCommitHook`, `SessionSummaryDirty`, `TagIndex`)
-    /// never fire for discarded duplicates or retries (R11 P1-04).
-    pub(crate) async fn write_browser_spans_returning_persisted(
+    /// under the exclusive browser-span write lock, prepare `PostCommitHooks` strictly BEFORE
+    /// DuckLake `COMMIT` on the accepted subset (§4.1.A Steps 7–8, R12 P1-02), and bind post-commit
+    /// delivery to the owned commit task so a caller timeout cannot orphan committed hooks (R12 P1-03).
+    pub(crate) async fn write_browser_spans_with_hooks(
         &self,
         columns: &[PromotionColumn],
         browser_spans: Vec<Span>,
-    ) -> Result<Vec<Span>> {
+        post_commit: crate::ingest::PostCommitHooks,
+        tenant: String,
+        commit_started: std::time::Instant,
+    ) -> Result<()> {
         if browser_spans.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         for span in &browser_spans {
             self.validate_shared_ownership(span.workspace_id.as_deref(), "span")?;
@@ -188,12 +191,8 @@ impl DuckLakeWriter {
         let deduped = dedupe_browser_spans(browser_spans);
         let schema = TraceTable::schema_with_promoted_columns(columns);
         let daily_batches = browser_span_batches(&deduped, &schema)?;
-        let existing_keys = self.write_browser_span_batches(daily_batches).await?;
-        let persisted = deduped
-            .into_iter()
-            .filter(|span| !existing_keys.contains(&browser_span_key(span)))
-            .collect();
-        Ok(persisted)
+        self.write_browser_span_batches(daily_batches, deduped, post_commit, tenant, commit_started)
+            .await
     }
 
     pub(crate) async fn write_non_browser_span_batches(
@@ -240,9 +239,14 @@ impl DuckLakeWriter {
             spans.into_iter().partition(is_browser_span);
         // Commit retries separately first. If the regular append fails, a
         // subsequent attempt can safely re-submit the browser spans.
-        let _ = self
-            .write_browser_spans_returning_persisted(columns, browser_spans)
-            .await?;
+        self.write_browser_spans_with_hooks(
+            columns,
+            browser_spans,
+            crate::ingest::PostCommitHooks::default(),
+            String::new(),
+            std::time::Instant::now(),
+        )
+        .await?;
         self.write_non_browser_span_batches(columns, vec![other_spans])
             .await
     }

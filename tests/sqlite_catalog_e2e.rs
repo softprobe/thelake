@@ -1694,7 +1694,7 @@ async fn sqlite_local_grpc_pre_ingest_hook_rejects_before_ingest_and_forces_obse
 }
 
 #[tokio::test]
-async fn codex_r11_p1_03_sqlite_uppercase_promotion_specs_table_fails_startup_preflight() {
+async fn sqlite_uppercase_promotion_specs_table_fails_startup_preflight() {
     let temp = TempDir::new().expect("tempdir");
     let catalog_path = temp.path().join("upper.sqlite");
     let meta_path = temp.path().join("upper.meta.sqlite");
@@ -1723,8 +1723,7 @@ async fn codex_r11_p1_03_sqlite_uppercase_promotion_specs_table_fails_startup_pr
 }
 
 #[tokio::test]
-async fn codex_r11_p1_04_browser_within_batch_and_retry_duplicates_emit_zero_hook_and_dirty_writes_http_and_grpc(
-) {
+async fn browser_within_batch_and_retry_duplicates_emit_zero_hook_and_dirty_writes() {
     use sqlx::Row;
     use std::sync::Mutex;
 
@@ -1960,4 +1959,384 @@ async fn codex_r11_p1_04_browser_within_batch_and_retry_duplicates_emit_zero_hoo
     }
 
     server.abort();
+}
+
+#[tokio::test]
+async fn browser_hook_prepares_before_ducklake_commit_and_applies_after_commit() {
+    use sqlx::Row;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Clone)]
+    struct LifecycleRecord {
+        snapshot_at_prepare: i64,
+        snapshot_at_apply: i64,
+        session_ids: Vec<String>,
+    }
+
+    struct SnapshotProbingHook {
+        catalog_path: std::path::PathBuf,
+        records: Arc<Mutex<Vec<LifecycleRecord>>>,
+    }
+
+    impl SpanCommitHook for SnapshotProbingHook {
+        fn prepare(&self, batches: &[Vec<softprobe_runtime::models::Span>]) -> Option<CommitWrite> {
+            // Query the live physical `ducklake_snapshot` table on a separate SQLite connection
+            // while inside synchronous `prepare()` — DuckLake MUST NOT have committed yet!
+            let catalog_path = self.catalog_path.clone();
+            let snapshot_at_prepare: i64 = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("probe rt");
+                rt.block_on(async move {
+                    let mut conn = open_sqlite_conn(&catalog_path).await;
+                    sqlx::query(include_str!("fixtures/sqlite_ducklake_max_snapshot.sql"))
+                        .fetch_one(&mut conn)
+                        .await
+                        .expect("read snapshot at prepare")
+                        .get(0)
+                })
+            })
+            .join()
+            .expect("join snapshot prepare probe");
+
+            let session_ids: Vec<String> = batches
+                .iter()
+                .flatten()
+                .map(|s| s.session_id.clone())
+                .collect();
+            let catalog_for_apply = self.catalog_path.clone();
+            let records = Arc::clone(&self.records);
+            Some(Box::pin(async move {
+                let mut conn = open_sqlite_conn(&catalog_for_apply).await;
+                let snapshot_at_apply: i64 =
+                    sqlx::query(include_str!("fixtures/sqlite_ducklake_max_snapshot.sql"))
+                        .fetch_one(&mut conn)
+                        .await
+                        .expect("read snapshot at apply")
+                        .get(0);
+                records.lock().unwrap().push(LifecycleRecord {
+                    snapshot_at_prepare,
+                    snapshot_at_apply,
+                    session_ids,
+                });
+            }))
+        }
+    }
+
+    let temp = TempDir::new().expect("tempdir");
+    let catalog_path = temp.path().join("browser_order.sqlite");
+    let data_path = temp.path().join("data");
+    let config = Arc::new(local_sqlite_config(&catalog_path, &data_path));
+
+    // Seed initial non-browser span so `traces` table + baseline snapshot already exist.
+    let records = Arc::new(Mutex::new(Vec::<LifecycleRecord>::new()));
+    let (router, _state) = softprobe_runtime::api::create_router_with_roles_and_hooks(
+        Arc::clone(&config),
+        None,
+        &ThelakeRoleSet::all(),
+        vec![Arc::new(SnapshotProbingHook {
+            catalog_path: catalog_path.clone(),
+            records: Arc::clone(&records),
+        })],
+    )
+    .await
+    .expect("SQLite router");
+
+    let now = Utc::now().timestamp_nanos_opt().unwrap() as u64;
+    let seed_payload = encode_single_span_otlp(
+        "seed-regular",
+        [0x90; 16],
+        [0x91; 8],
+        now,
+        now + 1_000,
+        vec![],
+    );
+    let seed_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/traces")
+                .header(header::CONTENT_TYPE, "application/x-protobuf")
+                .body(Body::from(seed_payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seed_resp.status(), StatusCode::OK);
+    records.lock().unwrap().clear();
+
+    let mut cat_conn = open_sqlite_conn(&catalog_path).await;
+    let snapshot_before: i64 =
+        sqlx::query(include_str!("fixtures/sqlite_ducklake_max_snapshot.sql"))
+            .fetch_one(&mut cat_conn)
+            .await
+            .expect("read baseline snapshot")
+            .get(0);
+    drop(cat_conn);
+
+    // Send a browser span + within-batch duplicate -> `prepare()` must run BEFORE DuckLake commits
+    // (snapshot_at_prepare == snapshot_before) with ONLY the 1 accepted span, and `apply()` must
+    // run AFTER DuckLake commits (snapshot_at_apply > snapshot_before)!
+    let browser_req = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            resource: Some(Resource {
+                attributes: vec![kv_str("service.name", "web")],
+                ..Default::default()
+            }),
+            scope_spans: vec![ScopeSpans {
+                scope: Some(InstrumentationScope {
+                    name: "@opentelemetry/browser-instrumentation/fetch".to_string(),
+                    ..Default::default()
+                }),
+                spans: vec![
+                    Span {
+                        trace_id: [0x92; 16].to_vec(),
+                        span_id: [0x93; 8].to_vec(),
+                        name: "browser.order".to_string(),
+                        kind: span::SpanKind::Client as i32,
+                        start_time_unix_nano: now + 5_000,
+                        end_time_unix_nano: now + 6_000,
+                        attributes: vec![kv_str("sp.session.id", "browser-order-orig")],
+                        ..Default::default()
+                    },
+                    Span {
+                        trace_id: [0x92; 16].to_vec(),
+                        span_id: [0x93; 8].to_vec(),
+                        name: "browser.order".to_string(),
+                        kind: span::SpanKind::Client as i32,
+                        start_time_unix_nano: now + 5_000,
+                        end_time_unix_nano: now + 6_000,
+                        attributes: vec![kv_str("sp.session.id", "browser-order-dup")],
+                        ..Default::default()
+                    },
+                ],
+                schema_url: String::new(),
+            }],
+            schema_url: String::new(),
+        }],
+    };
+    let mut buf = Vec::new();
+    browser_req.encode(&mut buf).unwrap();
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/traces")
+                .header(header::CONTENT_TYPE, "application/x-protobuf")
+                .body(Body::from(buf))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let rec = records.lock().unwrap().clone();
+    assert_eq!(rec.len(), 1);
+    assert_eq!(rec[0].session_ids, vec!["browser-order-orig"]);
+    assert_eq!(
+        rec[0].snapshot_at_prepare, snapshot_before,
+        "SpanCommitHook::prepare() MUST execute strictly BEFORE DuckLake COMMIT"
+    );
+    assert!(
+        rec[0].snapshot_at_apply > snapshot_before,
+        "CommitWrite apply MUST execute strictly AFTER DuckLake COMMIT (before={}, apply={})",
+        snapshot_before,
+        rec[0].snapshot_at_apply
+    );
+}
+
+#[tokio::test]
+async fn browser_delayed_commit_after_caller_timeout_delivers_hook_exactly_once_across_retry() {
+    use sqlx::Row;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    struct DelayedFirstPrepareHook {
+        armed: AtomicBool,
+        prepared_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        delivered_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    }
+
+    impl SpanCommitHook for DelayedFirstPrepareHook {
+        fn prepare(&self, batches: &[Vec<softprobe_runtime::models::Span>]) -> Option<CommitWrite> {
+            let sessions: Vec<String> = batches
+                .iter()
+                .flatten()
+                .map(|s| s.session_id.clone())
+                .collect();
+            if self.armed.swap(false, Ordering::SeqCst) {
+                if let Some(tx) = self.prepared_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            }
+            let tx = self.delivered_tx.clone();
+            Some(Box::pin(async move {
+                for sid in sessions {
+                    let _ = tx.send(sid);
+                }
+            }))
+        }
+    }
+
+    let temp = TempDir::new().expect("tempdir");
+    let catalog_path = temp.path().join("browser_timeout.sqlite");
+    let meta_path = temp.path().join("browser_timeout.meta.sqlite");
+    let data_path = temp.path().join("data");
+    let mut cfg = local_sqlite_config(&catalog_path, &data_path);
+    cfg.ingest.write_timeout_seconds = 1;
+    let config = Arc::new(cfg);
+
+    let (prepared_tx, prepared_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (delivered_tx, mut delivered_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let (router, _state) = softprobe_runtime::api::create_router_with_roles_and_hooks(
+        Arc::clone(&config),
+        None,
+        &ThelakeRoleSet::all(),
+        vec![Arc::new(DelayedFirstPrepareHook {
+            armed: AtomicBool::new(true),
+            prepared_tx: Mutex::new(Some(prepared_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+            delivered_tx,
+        })],
+    )
+    .await
+    .expect("SQLite router with 1s write timeout");
+
+    let now = Utc::now().timestamp_nanos_opt().unwrap() as u64;
+    let tid = [0x95; 16];
+    let spid = [0x96; 8];
+    let make_req = |sid: &str| {
+        let req = ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                resource: Some(Resource {
+                    attributes: vec![kv_str("service.name", "web-timeout")],
+                    ..Default::default()
+                }),
+                scope_spans: vec![ScopeSpans {
+                    scope: Some(InstrumentationScope {
+                        name: "@opentelemetry/browser-instrumentation/fetch".to_string(),
+                        ..Default::default()
+                    }),
+                    spans: vec![Span {
+                        trace_id: tid.to_vec(),
+                        span_id: spid.to_vec(),
+                        name: "browser.timeout".to_string(),
+                        kind: span::SpanKind::Client as i32,
+                        start_time_unix_nano: now,
+                        end_time_unix_nano: now + 2_000,
+                        attributes: vec![kv_str("sp.session.id", sid)],
+                        ..Default::default()
+                    }],
+                    schema_url: String::new(),
+                }],
+                schema_url: String::new(),
+            }],
+        };
+        let mut buf = Vec::new();
+        req.encode(&mut buf).unwrap();
+        buf
+    };
+
+    // 1) Launch initial browser ingest; it enters DuckLake transaction + prepare() and pauses.
+    let router_for_req = router.clone();
+    let initial_buf = make_req("timeout-browser-orig");
+    let req_task = tokio::spawn(async move {
+        router_for_req
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/traces")
+                    .header(header::CONTENT_TYPE, "application/x-protobuf")
+                    .body(Body::from(initial_buf))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+
+    // Wait until writer is inside pre-commit prepare(), then let the 1s caller timeout expire.
+    tokio::task::spawn_blocking(move || {
+        prepared_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("writer must enter pre-commit prepare()");
+    })
+    .await
+    .unwrap();
+
+    let timed_out_resp = req_task.await.expect("join timed out request");
+    assert_eq!(
+        timed_out_resp.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "caller ingest request must time out at 1s"
+    );
+    assert!(
+        delivered_rx.try_recv().is_err(),
+        "hook must NOT deliver before DuckLake transaction actually commits"
+    );
+
+    // 2) Release the paused writer -> DuckLake commits AND the owned commit task delivers the
+    //    prepared hook continuation for "timeout-browser-orig" despite caller timeout!
+    release_tx.send(()).expect("release paused commit");
+    let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), delivered_rx.recv())
+        .await
+        .expect("timed out waiting for late-commit hook delivery")
+        .expect("channel closed");
+    assert_eq!(delivered, "timeout-browser-orig");
+
+    // 3) Client retries the exact same browser span with a different session_id ->
+    //    DuckLake deduplicates it (still 1 persisted row) and delivers 0 additional hooks!
+    let retry_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/traces")
+                .header(header::CONTENT_TYPE, "application/x-protobuf")
+                .body(Body::from(make_req("timeout-browser-retry")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry_resp.status(), StatusCode::OK);
+    assert!(
+        delivered_rx.try_recv().is_err(),
+        "retry of late-committed browser span MUST NOT produce a second hook delivery"
+    );
+
+    // Verify exactly 1 physical span stored and session_summary_dirty has ONLY the committed original!
+    let (detail_status, detail) =
+        get_json(&router, &format!("/v1/traces/{}", hex::encode(tid)), None).await;
+    assert_eq!(detail_status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["spans"].as_array().unwrap().len(), 1, "{detail}");
+
+    let mut meta_conn = open_sqlite_conn(&meta_path).await;
+    let orig_dirty: i64 = sqlx::query(include_str!("fixtures/sqlite_dirty_count_for_session.sql"))
+        .bind("timeout-browser-orig")
+        .fetch_one(&mut meta_conn)
+        .await
+        .unwrap()
+        .get(0);
+    let retry_dirty: i64 = sqlx::query(include_str!("fixtures/sqlite_dirty_count_for_session.sql"))
+        .bind("timeout-browser-retry")
+        .fetch_one(&mut meta_conn)
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        orig_dirty, 1,
+        "late-committed browser span must still record session_summary_dirty"
+    );
+    assert_eq!(
+        retry_dirty, 0,
+        "deduplicated retry must not record session_summary_dirty"
+    );
 }

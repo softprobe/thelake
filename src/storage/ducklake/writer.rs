@@ -845,9 +845,13 @@ impl DuckLakeWriter {
     pub(super) async fn write_browser_span_batches(
         &self,
         daily_batches: Vec<(crate::sql::QueryWindow, RecordBatch)>,
-    ) -> Result<HashSet<(Option<String>, i64, String, String)>> {
+        deduped_spans: Vec<crate::models::Span>,
+        post_commit: crate::ingest::PostCommitHooks,
+        tenant: String,
+        commit_started: std::time::Instant,
+    ) -> Result<()> {
         let Some((_, first)) = daily_batches.first() else {
-            return Ok(HashSet::new());
+            return Ok(());
         };
         let scope = self.physical_scope();
         self.ensure_write_table(scope, "traces", first.schema())
@@ -906,18 +910,69 @@ impl DuckLakeWriter {
                         );
                         crate::sql::execute_batch_for_parquet_ingest(&transaction, &sql)?;
                     }
+                    // R12 P1-02 (§4.1.A Steps 7–8): Compute accepted browser spans inside the
+                    // exclusive write lock & open transaction and prepare immutable derived writes
+                    // STRICTLY BEFORE DuckLake COMMIT. If COMMIT fails, `pending_writes` is dropped.
+                    let accepted: Vec<crate::models::Span> = deduped_spans
+                        .into_iter()
+                        .filter(|span| {
+                            !existing_keys.contains(&super::otlp::browser_span_key(span))
+                        })
+                        .collect();
+                    let accepted_rows = accepted.len() as u64;
+                    let pending_writes = if accepted.is_empty() {
+                        Vec::new()
+                    } else {
+                        post_commit.prepare(&[accepted])
+                    };
                     transaction.commit()?;
-                    Ok(existing_keys)
+                    Ok((accepted_rows, pending_writes))
                 })
                 .await
         };
-        if is_sqlite {
-            return write.await;
-        }
-        let registrar = pool.direct_registrar().await?.clone();
-        // Keep the PostgreSQL lock alive until the blocking DuckLake write finishes.
-        tokio::spawn(async move { registrar.with_browser_span_write_lock(&schema, write).await })
-            .await?
+
+        // R12 P1-03: Bind commit + post-commit hook continuation inside an owned spawned task so
+        // an outer caller timeout cannot cancel delivery of prepared hooks if DuckLake finishes
+        // committing in the background (preventing permanent 0-delivery across client retries).
+        let commit_task = if is_sqlite {
+            tokio::spawn(async move {
+                let (accepted_rows, pending_writes) = write.await?;
+                if accepted_rows > 0 {
+                    crate::ingest::maybe_after_traces_commit(
+                        true,
+                        &tenant,
+                        accepted_rows,
+                        true,
+                        commit_started.elapsed(),
+                        pending_writes,
+                    )
+                    .await;
+                }
+                Ok::<(), anyhow::Error>(())
+            })
+        } else {
+            let registrar = pool.direct_registrar().await?.clone();
+            tokio::spawn(async move {
+                let (accepted_rows, pending_writes) = registrar
+                    .with_browser_span_write_lock(&schema, write)
+                    .await?;
+                if accepted_rows > 0 {
+                    crate::ingest::maybe_after_traces_commit(
+                        true,
+                        &tenant,
+                        accepted_rows,
+                        true,
+                        commit_started.elapsed(),
+                        pending_writes,
+                    )
+                    .await;
+                }
+                Ok::<(), anyhow::Error>(())
+            })
+        };
+        commit_task
+            .await
+            .map_err(|err| anyhow!("browser span commit task failed: {err}"))?
     }
 
     pub(super) async fn write_record_batches_internal_with_ducklake(

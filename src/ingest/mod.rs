@@ -204,34 +204,27 @@ impl IngestEngine {
                             return r;
                         }
 
-                        // R11 P1-04: When browser spans are present, commit idempotent browser
-                        // spans first and invoke PostCommitHooks strictly on the subset of browser
-                        // rows actually newly persisted into DuckLake (excluding both within-batch
-                        // duplicates and already-committed retries).
+                        // R11 P1-04 + R12 P1-02/P1-03: Commit idempotent browser spans first,
+                        // preparing PostCommitHooks strictly BEFORE DuckLake COMMIT on only the
+                        // accepted non-duplicate rows and binding post-commit publication to the
+                        // owned commit task so a caller timeout can never drop hooks for a late
+                        // commit.
                         let (browser_spans, other_spans): (Vec<Span>, Vec<Span>) = batches
                             .into_iter()
                             .flatten()
                             .partition(crate::storage::ducklake::DuckLakeWriter::is_browser_span);
                         let browser_started = std::time::Instant::now();
-                        let persisted_browser = ducklake_write_with_timeout(
+                        ducklake_write_with_timeout(
                             write_timeout_seconds,
-                            w.write_browser_spans_returning_persisted(&columns, browser_spans),
+                            w.write_browser_spans_with_hooks(
+                                &columns,
+                                browser_spans,
+                                post_commit.clone(),
+                                tenant.clone(),
+                                browser_started,
+                            ),
                         )
                         .await?;
-                        if !persisted_browser.is_empty() {
-                            let persisted_rows = persisted_browser.len() as u64;
-                            let persisted_batches = vec![persisted_browser];
-                            let pending_browser_writes = post_commit.prepare(&persisted_batches);
-                            maybe_after_traces_commit(
-                                true,
-                                &tenant,
-                                persisted_rows,
-                                true,
-                                browser_started.elapsed(),
-                                pending_browser_writes,
-                            )
-                            .await;
-                        }
                         if other_spans.is_empty() {
                             return Ok(());
                         }

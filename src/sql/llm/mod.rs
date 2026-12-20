@@ -1022,7 +1022,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_r11_p2_01_span_search_status_validates_ascii_before_uppercasing() {
+    fn llm_span_search_status_validates_ascii_before_uppercasing() {
         let conn = open_duckdb_with_traces_and_scores();
         conn.execute_batch(include_str!("test_span_search_unicode_status_seed.sql"))
             .expect("seed unicode status spans");

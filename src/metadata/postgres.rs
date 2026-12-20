@@ -453,30 +453,27 @@ impl MetadataStore for PostgresMetadataStore {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
         Self::lock_promotion_tx(&tx, metadata_schema, "telemetry_columns").await?;
-        let activation = telemetry_spec_activation(manifest_yaml, target_tables);
         let existing_rows = Self::load_active_telemetry_manifests_tx(&tx, metadata_schema).await?;
-        let superseded_spec_ids =
-            if let Ok(crate::promotion::PromotionManifest::TelemetryColumns(incoming)) =
-                crate::promotion::parse_promotion_manifest(manifest_yaml)
-            {
-                let target_family =
-                    crate::promotion::canonicalize_telemetry_tables(&incoming.target.tables);
-                existing_rows
-                    .iter()
-                    .filter(|(sid, m)| {
-                        sid != &activation.spec_id
-                            && crate::promotion::canonicalize_telemetry_tables(&m.target.tables)
-                                == target_family
-                    })
-                    .map(|(sid, _)| sid.clone())
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
+        let (merged_yaml, activation, superseded_spec_ids) =
+            match super::plan_telemetry_seed_activation(
+                &existing_rows,
+                manifest_yaml,
+                target_tables,
+            )? {
+                super::TelemetrySeedPlan::AlreadySatisfied(spec_id) => {
+                    tx.commit().await?;
+                    return Ok(spec_id);
+                }
+                super::TelemetrySeedPlan::Activate {
+                    merged_yaml,
+                    activation,
+                    superseded_spec_ids,
+                } => (merged_yaml, activation, superseded_spec_ids),
             };
         let spec_id = Self::activate_spec_tx(
             &tx,
             metadata_schema,
-            manifest_yaml,
+            &merged_yaml,
             &activation,
             &superseded_spec_ids,
         )
