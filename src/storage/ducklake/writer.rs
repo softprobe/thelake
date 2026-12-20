@@ -25,6 +25,106 @@ use tracing::info;
 /// Serializes dev resets per physical catalog across pools in one process.
 static RESET_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
 
+#[cfg(test)]
+pub(crate) mod preflight_test_hooks {
+    use super::PhysicalScope;
+    use anyhow::Result;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    #[derive(Default)]
+    struct ScopeHookState {
+        attempts: usize,
+        inject_stale_inlined_remaining: usize,
+    }
+
+    static HOOKS: OnceLock<Mutex<HashMap<String, ScopeHookState>>> = OnceLock::new();
+
+    pub(crate) struct ScopedPreflightHookGuard {
+        scope_key: String,
+    }
+
+    impl ScopedPreflightHookGuard {
+        pub(crate) fn arm(scope_key: String, inject_stale_inlined: usize) -> Self {
+            let mut map = HOOKS
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            map.insert(
+                scope_key.clone(),
+                ScopeHookState {
+                    attempts: 0,
+                    inject_stale_inlined_remaining: inject_stale_inlined,
+                },
+            );
+            Self { scope_key }
+        }
+
+        pub(crate) fn reset(&self, inject_stale_inlined: usize) {
+            let mut map = HOOKS
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            map.insert(
+                self.scope_key.clone(),
+                ScopeHookState {
+                    attempts: 0,
+                    inject_stale_inlined_remaining: inject_stale_inlined,
+                },
+            );
+        }
+
+        pub(crate) fn attempts(&self) -> usize {
+            let map = HOOKS
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            map.get(&self.scope_key).map(|s| s.attempts).unwrap_or(0)
+        }
+    }
+
+    impl Drop for ScopedPreflightHookGuard {
+        fn drop(&mut self) {
+            let mut map = HOOKS
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            map.remove(&self.scope_key);
+        }
+    }
+
+    pub(super) fn on_preflight_scan(scope: &PhysicalScope, qualified_table: &str) -> Result<()> {
+        let Some(hooks) = HOOKS.get() else {
+            return Ok(());
+        };
+        let mut map = hooks.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(state) = map.get_mut(&scope.writer_pool_key()) else {
+            return Ok(());
+        };
+        state.attempts += 1;
+        if state.inject_stale_inlined_remaining > 0 {
+            state.inject_stale_inlined_remaining -= 1;
+            let ddb = duckdb::Error::DuckDBFailure(
+                duckdb::ffi::Error {
+                    code: duckdb::ffi::ErrorCode::Unknown,
+                    extended_code: 1,
+                },
+                Some(
+                    "Invalid Error: Failed to read inlined data from DuckLake: Failed to prepare COPY:\n\
+                     ERROR: relation \"softprobe.ducklake_inlined_data_2_2\" does not exist"
+                        .to_string(),
+                ),
+            );
+            let msg = ddb.to_string();
+            return Err(anyhow::Error::new(ddb).context(format!(
+                "clean-catalog startup preflight failed validating ingest_provenance values on \
+                 {qualified_table}: {msg}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 use super::attach::ducklake_qualified_table_name;
 use super::util::escape_sql_literal;
 
@@ -71,6 +171,61 @@ impl DuckLakeWriter {
 
     pub(crate) fn workspace_scope_mode(&self) -> WorkspaceScopeMode {
         self.binding.mode
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writer_slot_generation_for_test(&self, index: usize) -> Option<u64> {
+        self.pool.writer_slot_generation_for_test(index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_preflight_stale_inlined_hook_for_test(
+        &self,
+        inject_stale_inlined: usize,
+    ) -> preflight_test_hooks::ScopedPreflightHookGuard {
+        preflight_test_hooks::ScopedPreflightHookGuard::arm(
+            self.physical_scope().writer_pool_key(),
+            inject_stale_inlined,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn describe_traces_columns_for_test(&self) -> Result<HashMap<String, String>> {
+        let qt = ducklake_qualified_table_name(self.physical_scope(), "traces");
+        self.pool
+            .with_writer(move |conn| crate::storage::schema::describe_table_columns(conn, &qt))
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn corrupt_traces_provenance_for_test(
+        &self,
+        span_ts: chrono::DateTime<chrono::Utc>,
+        span_id: &str,
+    ) -> Result<()> {
+        let qt = ducklake_qualified_table_name(self.physical_scope(), "traces");
+        let corrupt_tpl = include_str!(
+            "../../../tests/fixtures/sqlite_preflight_corrupt_qualified_provenance.sql"
+        );
+        let from_ts = (span_ts - chrono::Duration::minutes(5))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let to_ts = (span_ts + chrono::Duration::minutes(5))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let corrupt_sql = corrupt_tpl
+            .replace("{{table}}", &qt)
+            .replace("{{from_ts}}", &from_ts)
+            .replace("{{to_ts}}", &to_ts)
+            .replace("{{span_id}}", span_id);
+        self.pool
+            .with_writer(move |conn| {
+                conn.execute_batch("BEGIN TRANSACTION;")?;
+                conn.execute_batch(&corrupt_sql)?;
+                conn.execute_batch("COMMIT;")?;
+                Ok(())
+            })
+            .await
     }
 
     pub(super) fn shared_workspace_id(&self) -> Result<Option<&str>> {
@@ -563,6 +718,8 @@ impl DuckLakeWriter {
         // 4) Every existing row in `traces` has valid non-NULL `ingest_provenance` — executed
         //    through the repository's checked fact-scan SQL gate (`prepare_checked`) spanning the
         //    complete representable signed-64-bit TIMESTAMP_NS domain (`INT64_MIN` .. `infinity`) (R2 P1-08).
+        #[cfg(test)]
+        preflight_test_hooks::on_preflight_scan(scope, qualified_table)?;
         let invalid_sql =
             crate::sql::ducklake::traces_invalid_provenance_count_sql(qualified_table);
         let mut stmt = crate::sql::prepare_checked(conn, &invalid_sql).map_err(|err| {
@@ -630,8 +787,12 @@ impl DuckLakeWriter {
                 1,
             );
         let ddl = super::layout::otlp_create_table_ddl(conn, &base_ddl, table_name)?;
-        conn.execute_batch(&ddl)
-            .map_err(|error| anyhow!("DuckLake base DDL failed for {qualified_table}: {error}"))?;
+        conn.execute_batch(&ddl).map_err(|error| {
+            let msg = error.to_string();
+            anyhow::Error::new(error).context(format!(
+                "DuckLake base DDL failed for {qualified_table}: {msg}"
+            ))
+        })?;
 
         // IF NOT EXISTS preserves a live table. Verify the live base types and nullability
         // BEFORE publishing the v1 schema marker so an incomplete or mismatched physical table
@@ -738,7 +899,11 @@ impl DuckLakeWriter {
                     duck_type,
                 ))
                 .map_err(|error| {
-                    anyhow!("failed to apply promoted column {}: {error}", field.name())
+                    let msg = error.to_string();
+                    anyhow::Error::new(error).context(format!(
+                        "failed to apply promoted column {}: {msg}",
+                        field.name()
+                    ))
                 })?;
             }
         }
@@ -1188,8 +1353,12 @@ impl DuckLakeWriter {
                     Ok(())
                 }
                 Err(err) => {
-                    let _ = crate::sql::execute_batch_checked(conn, "ROLLBACK;");
                     let msg = err.to_string();
+                    if let Err(rb_err) = crate::sql::execute_batch_checked(conn, "ROLLBACK;") {
+                        return Err(err.context(super::RollbackInvalidatedSlot(format!(
+                            "DuckLake write failed for {qualified_table}: {msg} (rollback failed: {rb_err})"
+                        ))));
+                    }
                     Err(err.context(format!(
                         "DuckLake write failed for {qualified_table}: {msg}"
                     )))

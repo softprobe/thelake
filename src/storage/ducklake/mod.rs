@@ -22,7 +22,7 @@ mod writer;
 pub(crate) use catalog_pool::{
     is_stale_ducklake_inlined_data_error, is_stale_ducklake_inlined_data_message, CancelOnDrop,
     CatalogPool, CatalogPoolLanes, DevReset, QueryCaller, QueryCancelToken, QuerySession,
-    QuerySlot, QUERY_CANCELLED_MESSAGE,
+    QuerySlot, RollbackInvalidatedSlot, QUERY_CANCELLED_MESSAGE,
 };
 pub(crate) use physical_scope::{
     DuckLakeAccess, PhysicalScope, SharedScopeError, SharedScopeErrorCode, WorkspaceBinding,

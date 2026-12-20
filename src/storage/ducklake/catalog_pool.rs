@@ -202,31 +202,70 @@ const SLOT_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_STALE_INLINED_RETRIES: usize = 5;
 
+static STALE_INLINED_PG_COPY_RE: Lazy<regex::Regex> = Lazy::new(|| {
+    regex::Regex::new(
+        r#"(?i)\brelation\s+(?:"[^"]*"\.)?"(?:[^"]*\.)?ducklake_inlined_data_[0-9]+_[0-9]+"\s+does\s+not\s+exist\b"#,
+    )
+    .expect("valid PG stale inlined regex")
+});
+static STALE_INLINED_DUCKDB_CATALOG_RE: Lazy<regex::Regex> = Lazy::new(|| {
+    regex::Regex::new(
+        r#"(?i)\btable\s+with\s+name\s+["']?(?:[A-Za-z0-9_."']*\.)?ducklake_inlined_data_[0-9]+_[0-9]+["']?\s+does\s+not\s+exist\b"#,
+    )
+    .expect("valid DuckDB stale inlined regex")
+});
+static STALE_INLINED_SQLITE_CATALOG_RE: Lazy<regex::Regex> = Lazy::new(|| {
+    regex::Regex::new(
+        r#"(?i)\bno\s+such\s+table:\s*["']?(?:[A-Za-z0-9_."']*\.)?ducklake_inlined_data_[0-9]+_[0-9]+\b["']?"#,
+    )
+    .expect("valid SQLite stale inlined regex")
+});
+
+fn diagnostic_lines_before_sql_echo(message: &str) -> impl Iterator<Item = &str> {
+    message
+        .trim_start()
+        .lines()
+        .map(str::trim)
+        .take_while(|line| {
+            !line.starts_with("LINE ") && !line.starts_with("QUERY:") && !line.starts_with('^')
+        })
+}
+
 /// Validate recognized DuckLake disappeared inlined-data table signatures on a `duckdb::Error`
-/// message (shared by both writer and query recovery — R15 P1-01):
-/// 1. `Catalog Error: Failed to read inlined data from DuckLake` referencing a missing
-///    `ducklake_inlined_data_` table (`does not exist` / `not found`).
-/// 2. `Invalid Error: Failed to read inlined data from DuckLake: Failed to prepare COPY`
-///    referencing a `ducklake_inlined_data_` table dropped concurrently on PostgreSQL.
+/// message (shared by both writer and query recovery — R16 P1-01):
+/// - First line starts with `Catalog Error: Failed to read inlined data from DuckLake` OR
+///   `Invalid Error: Failed to read inlined data from DuckLake: Failed to prepare COPY`; AND
+/// - A non-echoed diagnostic line explicitly associates a disappeared `ducklake_inlined_data_<n>_<n>`
+///   relation (`relation "...ducklake_inlined_data_..." does not exist`, `Table with name ...
+///   ducklake_inlined_data_... does not exist`, or `no such table: ...ducklake_inlined_data_...`).
 pub(crate) fn is_stale_ducklake_inlined_data_message(message: &str) -> bool {
-    let head = message.trim_start().lines().next().unwrap_or("");
-    if !message.contains("ducklake_inlined_data_") {
+    let mut lines = diagnostic_lines_before_sql_echo(message);
+    let Some(head) = lines.next() else {
+        return false;
+    };
+    let is_catalog = head.starts_with("Catalog Error: Failed to read inlined data from DuckLake");
+    let is_copy = head.starts_with(
+        "Invalid Error: Failed to read inlined data from DuckLake: Failed to prepare COPY",
+    );
+    if !is_catalog && !is_copy {
         return false;
     }
-    if head.starts_with("Catalog Error: Failed to read inlined data from DuckLake") {
-        let lower = message.to_ascii_lowercase();
-        return lower.contains("does not exist") || lower.contains("not found");
+    let line_has_missing_inlined_relation = |line: &str| {
+        STALE_INLINED_PG_COPY_RE.is_match(line)
+            || STALE_INLINED_DUCKDB_CATALOG_RE.is_match(line)
+            || STALE_INLINED_SQLITE_CATALOG_RE.is_match(line)
+    };
+    if line_has_missing_inlined_relation(head) {
+        return true;
     }
-    head.starts_with(
-        "Invalid Error: Failed to read inlined data from DuckLake: Failed to prepare COPY",
-    )
+    lines.any(line_has_missing_inlined_relation)
 }
 
 /// Strictly typed `duckdb::Error`-only classifier for transient DuckLake stale-inlined-table
-/// errors (shared by writer and query recovery — R15 P1-01).
+/// errors (shared by writer and query recovery — R16 P1-01).
 ///
-/// Untyped `anyhow` strings, misleading context wrappers, and deterministic inlined-reader
-/// failures without a disappeared `ducklake_inlined_data_` table NEVER match.
+/// Untyped `anyhow` strings, misleading context wrappers, permission errors, unrelated missing
+/// tables, and deterministic inlined-reader failures NEVER match.
 pub(crate) fn is_stale_ducklake_inlined_data_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause
@@ -235,8 +274,21 @@ pub(crate) fn is_stale_ducklake_inlined_data_error(err: &anyhow::Error) -> bool 
     })
 }
 
-fn writer_conn_needs_rebuild(err: &anyhow::Error) -> bool {
-    is_stale_ducklake_inlined_data_error(err)
+/// Context wrapper attached when `ROLLBACK;` itself fails after a transactional writer error:
+/// preserves the original write failure as the underlying cause while signaling `CatalogPool`
+/// to invalidate and rebuild the affected writer slot (R16 P2-02).
+#[derive(Debug)]
+pub(crate) struct RollbackInvalidatedSlot(pub(crate) String);
+
+impl std::fmt::Display for RollbackInvalidatedSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+pub(crate) fn writer_conn_needs_rebuild(err: &anyhow::Error) -> bool {
+    err.is::<RollbackInvalidatedSlot>()
+        || is_stale_ducklake_inlined_data_error(err)
         || err.chain().any(|cause| {
             cause.downcast_ref::<duckdb::Error>().is_some_and(|ddb| {
                 let msg = ddb.to_string();
@@ -662,6 +714,14 @@ impl CatalogPool {
         self.writers.active_session_count()
             + self.queries.shared.sessions.load(Ordering::Relaxed)
             + usize::from(self.maintenance.is_open())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writer_slot_generation_for_test(&self, index: usize) -> Option<u64> {
+        self.writers
+            .conns
+            .get(index)
+            .map(|slot| lock_ignoring_poison(slot).generation)
     }
 }
 
@@ -1713,6 +1773,35 @@ mod tests {
             anyhow::Error::new(catalog_err).context("could not plan fact scan: Catalog Error");
         assert!(is_stale_ducklake_inlined_data_error(&wrapped_plan));
 
+        let sqlite_quoted_err = duckdb::Error::DuckDBFailure(
+            duckdb::ffi::Error {
+                code: duckdb::ffi::ErrorCode::Unknown,
+                extended_code: 1,
+            },
+            Some(
+                "Catalog Error: Failed to read inlined data from DuckLake: no such table: \"ducklake_inlined_data_4_4\""
+                    .to_string(),
+            ),
+        );
+        assert!(is_stale_ducklake_inlined_data_error(&anyhow::Error::new(
+            sqlite_quoted_err
+        )));
+
+        let pg_two_part_quoted_err = duckdb::Error::DuckDBFailure(
+            duckdb::ffi::Error {
+                code: duckdb::ffi::ErrorCode::Unknown,
+                extended_code: 1,
+            },
+            Some(
+                "Invalid Error: Failed to read inlined data from DuckLake: Failed to prepare COPY:\n\
+                 ERROR: relation \"softprobe\".\"ducklake_inlined_data_5_5\" does not exist"
+                    .to_string(),
+            ),
+        );
+        assert!(is_stale_ducklake_inlined_data_error(&anyhow::Error::new(
+            pg_two_part_quoted_err
+        )));
+
         // R15 P1-01 negative checks: untyped strings, misleading contexts wrapping non-DuckDB
         // errors, and genuine DuckDB inlined-reader errors WITHOUT a disappeared
         // `ducklake_inlined_data_` table MUST ALL return `false`.
@@ -1749,6 +1838,77 @@ mod tests {
                 deterministic_inlined_reader_err
             )),
             "inlined-reader error without disappeared ducklake_inlined_data_ table MUST NOT match"
+        );
+
+        let permission_denied_copy = duckdb::Error::DuckDBFailure(
+            duckdb::ffi::Error {
+                code: duckdb::ffi::ErrorCode::Unknown,
+                extended_code: 1,
+            },
+            Some(
+                "Invalid Error: Failed to read inlined data from DuckLake: Failed to prepare COPY:\n\
+                 ERROR: permission denied for table ducklake_inlined_data_2_2"
+                    .to_string(),
+            ),
+        );
+        assert!(
+            !is_stale_ducklake_inlined_data_error(&anyhow::Error::new(permission_denied_copy)),
+            "COPY permission denied MUST NOT match disappeared-table signature"
+        );
+
+        let bare_copy_without_missing_relation = duckdb::Error::DuckDBFailure(
+            duckdb::ffi::Error {
+                code: duckdb::ffi::ErrorCode::Unknown,
+                extended_code: 1,
+            },
+            Some(
+                "Invalid Error: Failed to read inlined data from DuckLake: Failed to prepare COPY \
+                 \"COPY (SELECT ... FROM \\\"__ducklake_metadata_softprobe\\\".\\\"ducklake_inlined_data_8_8\\\") TO STDOUT\""
+                    .to_string(),
+            ),
+        );
+        assert!(
+            !is_stale_ducklake_inlined_data_error(&anyhow::Error::new(
+                bare_copy_without_missing_relation
+            )),
+            "bare COPY without missing-relation diagnostic MUST NOT match"
+        );
+
+        let unrelated_missing_table_with_sql_echo = duckdb::Error::DuckDBFailure(
+            duckdb::ffi::Error {
+                code: duckdb::ffi::ErrorCode::Unknown,
+                extended_code: 1,
+            },
+            Some(
+                "Catalog Error: Failed to read inlined data from DuckLake: Table with name other_table does not exist!\n\
+                 LINE 1: SELECT 'ducklake_inlined_data_2_2'"
+                    .to_string(),
+            ),
+        );
+        assert!(
+            !is_stale_ducklake_inlined_data_error(&anyhow::Error::new(
+                unrelated_missing_table_with_sql_echo
+            )),
+            "unrelated missing table with SQL echo mentioning ducklake_inlined_data_ MUST NOT match"
+        );
+
+        let unrelated_pg_missing_relation_with_sql_echo = duckdb::Error::DuckDBFailure(
+            duckdb::ffi::Error {
+                code: duckdb::ffi::ErrorCode::Unknown,
+                extended_code: 1,
+            },
+            Some(
+                "Invalid Error: Failed to read inlined data from DuckLake: Failed to prepare COPY:\n\
+                 ERROR: relation \"softprobe.other_table\" does not exist\n\
+                 LINE 1: SELECT 'ducklake_inlined_data_2_2'"
+                    .to_string(),
+            ),
+        );
+        assert!(
+            !is_stale_ducklake_inlined_data_error(&anyhow::Error::new(
+                unrelated_pg_missing_relation_with_sql_echo
+            )),
+            "unrelated PG missing relation MUST NOT match"
         );
 
         let permission_denied_inlined = duckdb::Error::DuckDBFailure(
@@ -1961,5 +2121,33 @@ mod tests {
             2,
             "deterministic §1.4 violation MUST NOT rebuild writer slot"
         );
+    }
+
+    #[test]
+    fn rollback_failure_invalidates_writer_slot_while_preserving_original_cause() {
+        let orig = duckdb::Error::DuckDBFailure(
+            duckdb::ffi::Error {
+                code: duckdb::ffi::ErrorCode::Unknown,
+                extended_code: 1,
+            },
+            Some("Constraint Error: NOT NULL constraint failed".to_string()),
+        );
+        let wrapped = anyhow::Error::new(orig).context(RollbackInvalidatedSlot(
+            "DuckLake write failed for traces: Constraint Error (rollback failed: Connection Error)"
+                .to_string(),
+        ));
+        assert!(
+            writer_conn_needs_rebuild(&wrapped),
+            "failed ROLLBACK must force writer slot invalidation"
+        );
+        assert!(
+            !is_stale_ducklake_inlined_data_error(&wrapped),
+            "ordinary write error with failed rollback must not be misclassified as stale inlined table"
+        );
+        let ddb = wrapped
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<duckdb::Error>())
+            .expect("original typed duckdb::Error must survive RollbackInvalidatedSlot wrapper");
+        assert!(ddb.to_string().contains("Constraint Error"));
     }
 }

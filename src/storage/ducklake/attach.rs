@@ -110,9 +110,10 @@ impl PostgresCatalogTx {
                     {
                         Ok(pair) => pair,
                         Err(err) => {
-                            let _ = init_tx.send(Err(anyhow::anyhow!(
-                                "connect Postgres for catalog lock transaction failed: {err}"
-                            )));
+                            let msg = format_pg_error(&err);
+                            let _ = init_tx.send(Err(anyhow::Error::new(err).context(format!(
+                                "connect Postgres for catalog lock transaction failed: {msg}"
+                            ))));
                             return;
                         }
                     };
@@ -122,9 +123,10 @@ impl PostgresCatalogTx {
                     let tx = match client.transaction().await {
                         Ok(tx) => tx,
                         Err(err) => {
-                            let _ = init_tx.send(Err(anyhow::anyhow!(
-                                "BEGIN Postgres catalog lock transaction failed: {err}"
-                            )));
+                            let msg = format_pg_error(&err);
+                            let _ = init_tx.send(Err(anyhow::Error::new(err).context(format!(
+                                "BEGIN Postgres catalog lock transaction failed: {msg}"
+                            ))));
                             conn_task.abort();
                             return;
                         }
@@ -134,9 +136,10 @@ impl PostgresCatalogTx {
                         .await
                     {
                         let _ = tx.rollback().await;
-                        let _ = init_tx.send(Err(anyhow::anyhow!(
-                            "acquire pg_advisory_xact_lock failed: {err}"
-                        )));
+                        let msg = format_pg_error(&err);
+                        let _ = init_tx.send(Err(anyhow::Error::new(err).context(format!(
+                            "acquire pg_advisory_xact_lock failed: {msg}"
+                        ))));
                         conn_task.abort();
                         return;
                     }
@@ -164,10 +167,10 @@ impl PostgresCatalogTx {
                                     .await
                                     .map(|row| row.get::<_, bool>(0))
                                     .map_err(|err| {
-                                        anyhow::anyhow!(
-                                            "check Postgres table {pg_schema}.{table_name}: {}",
-                                            format_pg_error(&err)
-                                        )
+                                        let msg = format_pg_error(&err);
+                                        anyhow::Error::new(err).context(format!(
+                                            "check Postgres table {pg_schema}.{table_name}: {msg}"
+                                        ))
                                     });
                                 let _ = reply.send(res);
                             }
@@ -185,10 +188,10 @@ impl PostgresCatalogTx {
                                     .await
                                     .map(|opt| opt.map(|row| row.get::<_, String>(0)))
                                     .map_err(|err| {
-                                        anyhow::anyhow!(
-                                            "read catalog schema marker in '{pg_schema}': {}",
-                                            format_pg_error(&err)
-                                        )
+                                        let msg = format_pg_error(&err);
+                                        anyhow::Error::new(err).context(format!(
+                                            "read catalog schema marker in '{pg_schema}': {msg}"
+                                        ))
                                     });
                                 let _ = reply.send(res);
                             }
@@ -217,10 +220,10 @@ impl PostgresCatalogTx {
                                 }
                                 .await
                                 .map_err(|err| {
-                                    anyhow::anyhow!(
-                                        "persist catalog schema marker {key}={value} in '{pg_schema}': {}",
-                                        format_pg_error(&err)
-                                    )
+                                    let msg = format_pg_error(&err);
+                                    anyhow::Error::new(err).context(format!(
+                                        "persist catalog schema marker {key}={value} in '{pg_schema}': {msg}"
+                                    ))
                                 });
                                 let _ = reply.send(res);
                             }
@@ -246,10 +249,10 @@ impl PostgresCatalogTx {
                                             .collect::<Vec<_>>()
                                     })
                                     .map_err(|err| {
-                                        anyhow::anyhow!(
-                                            "query promotion_specs in '{pg_schema}': {}",
-                                            format_pg_error(&err)
-                                        )
+                                        let msg = format_pg_error(&err);
+                                        anyhow::Error::new(err).context(format!(
+                                            "query promotion_specs in '{pg_schema}': {msg}"
+                                        ))
                                     });
                                 let _ = reply.send(res);
                             }
@@ -261,10 +264,10 @@ impl PostgresCatalogTx {
                         PgTxCmd::Commit { reply } => {
                                 let res = match tx.take() {
                                     Some(active_tx) => active_tx.commit().await.map_err(|err| {
-                                        anyhow::anyhow!(
-                                            "DuckLake Postgres catalog transaction COMMIT failed: {}",
-                                            format_pg_error(&err)
-                                        )
+                                        let msg = format_pg_error(&err);
+                                        anyhow::Error::new(err).context(format!(
+                                            "DuckLake Postgres catalog transaction COMMIT failed: {msg}"
+                                        ))
                                     }),
                                     None => Ok(()),
                                 };
@@ -899,9 +902,11 @@ fn is_ddl_transaction_conflict(err: &anyhow::Error) -> bool {
         if let Some(ddb) = cause.downcast_ref::<duckdb::Error>() {
             let msg = ddb.to_string();
             let head = msg.trim_start().lines().next().unwrap_or("");
-            return head.starts_with("TransactionContext Error:")
-                || head.starts_with("Transaction Error:")
-                || head.contains("Transaction conflict");
+            return head.contains("Transaction conflict")
+                || head.contains("write-write conflict")
+                || (head.starts_with("TransactionContext Error:")
+                    && (msg.contains("Transaction conflict")
+                        || msg.contains("write-write conflict")));
         }
         if let Some(pg) = cause.downcast_ref::<tokio_postgres::Error>() {
             return matches!(pg.code().map(|c| c.code()), Some("40001") | Some("40P01"));
