@@ -34,7 +34,7 @@ pub(crate) use bounds::push_otlp_ns_window_predicates;
 pub(crate) use bounds::verify_read_only_with_duckdb;
 pub(crate) use bounds::{
     execute_batch_checked, execute_batch_for_parquet_ingest, execute_maintenance_script,
-    prepare_checked,
+    prepare_checked, prepare_for_parquet_ingest,
 };
 pub use bounds::{
     push_otlp_time_predicates, query_window_from_exclusive_ns, validate_read_only_sql, QueryWindow,

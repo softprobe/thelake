@@ -220,6 +220,15 @@ pub async fn create_router_with_runtime_roles_and_hooks(
                 .await
                 .map_err(|error| anyhow::anyhow!("shared maintenance startup gate: {error}"))?;
         }
+    } else if crate::config::extract_sqlite_catalog_path(&ducklake.metadata_path).is_some() {
+        // R11 P1-01: Force physical §1.4 clean-catalog preflight on the configured SQLite catalog
+        // BEFORE router construction returns so incompatible/legacy catalogs fail closed before
+        // any HTTP or gRPC listener can bind.
+        state
+            .workspaces
+            .workspace_for(crate::workspace_scope::DEFAULT_WORKSPACE_ID)
+            .await
+            .map_err(|error| anyhow::anyhow!("SQLite DuckLake startup gate: {error}"))?;
     }
 
     let mut router = Router::new()

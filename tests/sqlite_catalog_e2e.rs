@@ -271,6 +271,10 @@ async fn sqlite_local_grpc_preserves_browser_retry_and_commit_hooks() {
         .metadata_mut()
         .insert("authorization", "Bearer local-token".parse().unwrap());
     client.export(replay).await.expect("local retry");
+    assert!(
+        commits.try_recv().is_err(),
+        "duplicate browser retry must emit 0 additional SpanCommitHook deliveries"
+    );
 
     let (status, detail) = get_json(
         &router,
@@ -993,19 +997,33 @@ async fn open_sqlite_conn(path: &Path) -> sqlx::SqliteConnection {
 }
 
 async fn open_fresh_sqlite_workspace_expect_err(config: &Config, expected_substr: &str) {
-    let mgr =
-        softprobe_runtime::workspace::WorkspaceManager::connect(Arc::new(config.clone()), None)
-            .await
-            .expect("connect sqlite workspace manager");
-    let err = match mgr.workspace_for(DEFAULT_WORKSPACE_ID).await {
-        Ok(_) => panic!("expected clean-catalog preflight failure containing '{expected_substr}', but workspace opened cleanly"),
-        Err(err) => err,
-    };
-    let msg = format!("{err:#}");
-    assert!(
-        msg.contains(expected_substr),
-        "expected error containing '{expected_substr}', got: {msg}"
-    );
+    // R11 P1-01: Assert router startup ITSELF fails closed BEFORE any HTTP/gRPC listener binds,
+    // across full, ingest-only, and query-only role sets.
+    for role_spec in [
+        "ingest,query,admin,session_summary,maintenance",
+        "ingest",
+        "query",
+    ] {
+        let roles = ThelakeRoleSet::parse(role_spec).expect("parse role set");
+        let err = match softprobe_runtime::api::create_router_with_roles_and_hooks(
+            Arc::new(config.clone()),
+            None,
+            &roles,
+            Vec::new(),
+        )
+        .await
+        {
+            Ok(_) => panic!(
+                "expected create_router_with_roles_and_hooks (roles={role_spec}) to fail closed with '{expected_substr}', but startup succeeded"
+            ),
+            Err(err) => err,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(expected_substr),
+            "expected router startup error (roles={role_spec}) containing '{expected_substr}', got: {msg}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1673,4 +1691,273 @@ async fn sqlite_local_grpc_pre_ingest_hook_rejects_before_ingest_and_forces_obse
         .query_row(&prov_sql, [], |row| row.get(0))
         .expect("query physical ingest_provenance");
     assert_eq!(prov, "OBSERVATION");
+}
+
+#[tokio::test]
+async fn codex_r11_p1_03_sqlite_uppercase_promotion_specs_table_fails_startup_preflight() {
+    let temp = TempDir::new().expect("tempdir");
+    let catalog_path = temp.path().join("upper.sqlite");
+    let meta_path = temp.path().join("upper.meta.sqlite");
+    let data_path = temp.path().join("data");
+    let config = local_sqlite_config(&catalog_path, &data_path);
+
+    // Bootstrap clean SQLite sidecar, then replace `promotion_specs` with uppercase `PROMOTION_SPECS`
+    // containing an inactive `ingest_provenance` telemetry promotion.
+    {
+        let (_router, _state) =
+            softprobe_runtime::api::create_router(Arc::new(config.clone()), None)
+                .await
+                .expect("bootstrap sqlite router");
+    }
+    {
+        let mut mconn = open_sqlite_conn(&meta_path).await;
+        sqlx::raw_sql(include_str!(
+            "fixtures/sqlite_preflight_uppercase_promotion_specs.sql"
+        ))
+        .execute(&mut mconn)
+        .await
+        .expect("create uppercase PROMOTION_SPECS with inactive ingest_provenance");
+    }
+
+    open_fresh_sqlite_workspace_expect_err(&config, "declares reserved traces column").await;
+}
+
+#[tokio::test]
+async fn codex_r11_p1_04_browser_within_batch_and_retry_duplicates_emit_zero_hook_and_dirty_writes_http_and_grpc(
+) {
+    use sqlx::Row;
+    use std::sync::Mutex;
+
+    struct SessionRecordingHook(Arc<Mutex<Vec<String>>>);
+    impl SpanCommitHook for SessionRecordingHook {
+        fn prepare(&self, batches: &[Vec<softprobe_runtime::models::Span>]) -> Option<CommitWrite> {
+            let sessions: Vec<String> = batches
+                .iter()
+                .flatten()
+                .map(|s| s.session_id.clone())
+                .collect();
+            let sink = Arc::clone(&self.0);
+            Some(Box::pin(async move {
+                sink.lock().expect("lock hook sessions").extend(sessions);
+            }))
+        }
+    }
+
+    type BrowserSpanSpec<'a> = (&'a str, [u8; 16], [u8; 8], u64, u64);
+    let make_browser_packet = |spans_spec: &[BrowserSpanSpec<'_>]| {
+        let spans: Vec<Span> = spans_spec
+            .iter()
+            .map(|(sid, tid, spid, start_ns, end_ns)| Span {
+                trace_id: tid.to_vec(),
+                span_id: spid.to_vec(),
+                parent_span_id: vec![],
+                name: "browser.fetch".to_string(),
+                kind: span::SpanKind::Client as i32,
+                start_time_unix_nano: *start_ns,
+                end_time_unix_nano: *end_ns,
+                attributes: vec![kv_str("sp.session.id", sid)],
+                ..Default::default()
+            })
+            .collect();
+        ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                resource: Some(Resource {
+                    attributes: vec![kv_str("service.name", "browser-web")],
+                    ..Default::default()
+                }),
+                scope_spans: vec![ScopeSpans {
+                    scope: Some(InstrumentationScope {
+                        name: "@opentelemetry/browser-instrumentation/fetch".to_string(),
+                        ..Default::default()
+                    }),
+                    spans,
+                    schema_url: String::new(),
+                }],
+                schema_url: String::new(),
+            }],
+        }
+    };
+
+    let temp = TempDir::new().expect("tempdir");
+    let catalog_path = temp.path().join("browser_dedupe.sqlite");
+    let meta_path = temp.path().join("browser_dedupe.meta.sqlite");
+    let data_path = temp.path().join("data");
+    let config = Arc::new(local_sqlite_config(&catalog_path, &data_path));
+
+    let hook_sessions = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (router, state) = softprobe_runtime::api::create_router_with_roles_and_hooks(
+        Arc::clone(&config),
+        None,
+        &ThelakeRoleSet::all(),
+        vec![Arc::new(SessionRecordingHook(Arc::clone(&hook_sessions)))],
+    )
+    .await
+    .expect("SQLite router with browser dedupe hook");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(
+        softprobe_runtime::grpc_otlp::run_trace_grpc_server_local_with_hook(
+            listener,
+            state,
+            default_local_auth(),
+            None,
+        ),
+    );
+    let mut grpc_client = TraceServiceClient::connect(format!("http://{addr}"))
+        .await
+        .expect("connect local grpc");
+
+    let now = Utc::now().timestamp_nanos_opt().unwrap() as u64;
+
+    // --- HTTP path ---
+    // 1) Initial HTTP request containing 1 original + 1 within-batch duplicate (different session_id).
+    let http_tid = [0x71; 16];
+    let http_spid = [0x81; 8];
+    let http_initial = make_browser_packet(&[
+        (
+            "browser-orig-http",
+            http_tid,
+            http_spid,
+            now,
+            now + 1_000_000,
+        ),
+        (
+            "browser-dup-batch-http",
+            http_tid,
+            http_spid,
+            now,
+            now + 1_000_000,
+        ),
+    ]);
+    let mut buf = Vec::new();
+    http_initial.encode(&mut buf).unwrap();
+    let resp1 = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/traces")
+                .header(header::CONTENT_TYPE, "application/x-protobuf")
+                .body(Body::from(buf))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert_eq!(
+        hook_sessions.lock().unwrap().as_slice(),
+        &["browser-orig-http"]
+    );
+
+    // 2) Cross-request HTTP retry with identical (workspace, timestamp, trace_id, span_id)
+    //    but DIFFERENT session_id -> 0 additional hook deliveries & 0 dirty rows for retry session!
+    let http_retry = make_browser_packet(&[(
+        "browser-retry-http",
+        http_tid,
+        http_spid,
+        now,
+        now + 1_000_000,
+    )]);
+    let mut buf_retry = Vec::new();
+    http_retry.encode(&mut buf_retry).unwrap();
+    let resp2 = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/traces")
+                .header(header::CONTENT_TYPE, "application/x-protobuf")
+                .body(Body::from(buf_retry))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    assert_eq!(
+        hook_sessions.lock().unwrap().as_slice(),
+        &["browser-orig-http"],
+        "HTTP browser retry must deliver 0 additional SpanCommitHook notifications"
+    );
+
+    // --- gRPC path ---
+    // 3) Initial gRPC request with 1 original + 1 within-batch duplicate.
+    let grpc_tid = [0x72; 16];
+    let grpc_spid = [0x82; 8];
+    let grpc_initial = make_browser_packet(&[
+        (
+            "browser-orig-grpc",
+            grpc_tid,
+            grpc_spid,
+            now + 2_000_000,
+            now + 3_000_000,
+        ),
+        (
+            "browser-dup-batch-grpc",
+            grpc_tid,
+            grpc_spid,
+            now + 2_000_000,
+            now + 3_000_000,
+        ),
+    ]);
+    grpc_client
+        .export(grpc_initial)
+        .await
+        .expect("grpc browser initial");
+    assert_eq!(
+        hook_sessions.lock().unwrap().as_slice(),
+        &["browser-orig-http", "browser-orig-grpc"]
+    );
+
+    // 4) Cross-request gRPC retry with DIFFERENT session_id -> 0 additional hook deliveries & 0 dirty rows!
+    let grpc_retry = make_browser_packet(&[(
+        "browser-retry-grpc",
+        grpc_tid,
+        grpc_spid,
+        now + 2_000_000,
+        now + 3_000_000,
+    )]);
+    grpc_client
+        .export(grpc_retry)
+        .await
+        .expect("grpc browser retry");
+    assert_eq!(
+        hook_sessions.lock().unwrap().as_slice(),
+        &["browser-orig-http", "browser-orig-grpc"],
+        "gRPC browser retry must deliver 0 additional SpanCommitHook notifications"
+    );
+
+    // Verify `session_summary_dirty` contains ONLY the 2 persisted original sessions, and 0 for all 4 rejected duplicates/retries!
+    let mut meta_conn = open_sqlite_conn(&meta_path).await;
+    for expected_present in ["browser-orig-http", "browser-orig-grpc"] {
+        let cnt: i64 = sqlx::query(include_str!("fixtures/sqlite_dirty_count_for_session.sql"))
+            .bind(expected_present)
+            .fetch_one(&mut meta_conn)
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            cnt, 1,
+            "expected 1 dirty row for persisted {expected_present}"
+        );
+    }
+    for expected_absent in [
+        "browser-dup-batch-http",
+        "browser-retry-http",
+        "browser-dup-batch-grpc",
+        "browser-retry-grpc",
+    ] {
+        let cnt: i64 = sqlx::query(include_str!("fixtures/sqlite_dirty_count_for_session.sql"))
+            .bind(expected_absent)
+            .fetch_one(&mut meta_conn)
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            cnt, 0,
+            "rejected duplicate/retry browser span MUST NOT publish session_summary_dirty for {expected_absent}"
+        );
+    }
+
+    server.abort();
 }

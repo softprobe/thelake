@@ -37,9 +37,9 @@ pub struct IngestEngine {
 
 /// Bound a DuckLake write so a hung INSERT cannot stall the coalesce worker forever.
 /// `timeout_secs == 0` disables the wall clock (tests / explicit opt-out).
-pub(crate) async fn ducklake_write_with_timeout<F>(timeout_secs: u64, fut: F) -> Result<()>
+pub(crate) async fn ducklake_write_with_timeout<T, F>(timeout_secs: u64, fut: F) -> Result<T>
 where
-    F: Future<Output = Result<()>>,
+    F: Future<Output = Result<T>>,
 {
     let secs = resolve_write_timeout_seconds(timeout_secs);
     if secs == 0 {
@@ -178,22 +178,79 @@ impl IngestEngine {
                                 batch, &columns,
                             )?;
                         }
-                        // Step 7: prepare derived writes in memory ONLY (0 PG writes & 0 quota/throttle mutations before commit).
-                        let pending_writes = post_commit.prepare(&batches);
-                        let commit_started = std::time::Instant::now();
-                        // Step 8: persist DuckLake Parquet, then invoke PostCommitHooks ONLY on commit success.
+                        let has_browser = batches
+                            .iter()
+                            .flatten()
+                            .any(crate::storage::ducklake::DuckLakeWriter::is_browser_span);
+                        if !has_browser {
+                            // Step 7: prepare derived writes in memory ONLY (0 PG writes & 0 quota/throttle mutations before commit).
+                            let pending_writes = post_commit.prepare(&batches);
+                            let commit_started = std::time::Instant::now();
+                            // Step 8: persist DuckLake Parquet, then invoke PostCommitHooks ONLY on commit success.
+                            let r = ducklake_write_with_timeout(
+                                write_timeout_seconds,
+                                w.write_promoted_span_batches(&columns, batches),
+                            )
+                            .await;
+                            maybe_after_traces_commit(
+                                r.is_ok(),
+                                &tenant,
+                                rows,
+                                true,
+                                commit_started.elapsed(),
+                                pending_writes,
+                            )
+                            .await;
+                            return r;
+                        }
+
+                        // R11 P1-04: When browser spans are present, commit idempotent browser
+                        // spans first and invoke PostCommitHooks strictly on the subset of browser
+                        // rows actually newly persisted into DuckLake (excluding both within-batch
+                        // duplicates and already-committed retries).
+                        let (browser_spans, other_spans): (Vec<Span>, Vec<Span>) = batches
+                            .into_iter()
+                            .flatten()
+                            .partition(crate::storage::ducklake::DuckLakeWriter::is_browser_span);
+                        let browser_started = std::time::Instant::now();
+                        let persisted_browser = ducklake_write_with_timeout(
+                            write_timeout_seconds,
+                            w.write_browser_spans_returning_persisted(&columns, browser_spans),
+                        )
+                        .await?;
+                        if !persisted_browser.is_empty() {
+                            let persisted_rows = persisted_browser.len() as u64;
+                            let persisted_batches = vec![persisted_browser];
+                            let pending_browser_writes = post_commit.prepare(&persisted_batches);
+                            maybe_after_traces_commit(
+                                true,
+                                &tenant,
+                                persisted_rows,
+                                true,
+                                browser_started.elapsed(),
+                                pending_browser_writes,
+                            )
+                            .await;
+                        }
+                        if other_spans.is_empty() {
+                            return Ok(());
+                        }
+                        let other_rows = other_spans.len() as u64;
+                        let other_batches = vec![other_spans];
+                        let pending_other_writes = post_commit.prepare(&other_batches);
+                        let other_started = std::time::Instant::now();
                         let r = ducklake_write_with_timeout(
                             write_timeout_seconds,
-                            w.write_promoted_span_batches(&columns, batches),
+                            w.write_non_browser_span_batches(&columns, other_batches),
                         )
                         .await;
                         maybe_after_traces_commit(
                             r.is_ok(),
                             &tenant,
-                            rows,
+                            other_rows,
                             true,
-                            commit_started.elapsed(),
-                            pending_writes,
+                            other_started.elapsed(),
+                            pending_other_writes,
                         )
                         .await;
                         r

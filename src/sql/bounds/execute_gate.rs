@@ -1181,6 +1181,17 @@ pub(crate) fn execute_batch_for_parquet_ingest(
         .map_err(|e| anyhow::anyhow!("execute_batch failed: {e}"))
 }
 
+/// Writer-only checked `prepare` for statements scanning a temporary Parquet
+/// ingest input alongside a timestamp-bounded DuckLake fact table.
+pub(crate) fn prepare_for_parquet_ingest<'a>(
+    conn: &'a duckdb::Connection,
+    sql: &str,
+) -> anyhow::Result<duckdb::Statement<'a>> {
+    ensure_fact_scan_uses_timestamp_pruning_for_ingest(conn, sql)?;
+    conn.prepare(sql)
+        .map_err(|e| anyhow::anyhow!("prepare failed: {e}"))
+}
+
 /// Shared checked `prepare` so raw `Connection` callers cannot bypass D12.
 pub(crate) fn prepare_checked<'a>(
     conn: &'a duckdb::Connection,

@@ -26,7 +26,7 @@ use std::time::Duration;
 pub(crate) type MetadataFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub(crate) type ApplyDdlFn = Box<dyn FnOnce() -> MetadataFuture<'static, Result<()>> + Send>;
 pub(crate) type ApplyTelemetryDdlFn =
-    Box<dyn FnOnce(TelemetryColumnsManifest) -> MetadataFuture<'static, Result<()>> + Send>;
+    Box<dyn Fn(TelemetryColumnsManifest) -> MetadataFuture<'static, Result<()>> + Send + Sync>;
 
 #[async_trait]
 pub(crate) trait MetadataStore: Send + Sync {

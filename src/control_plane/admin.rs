@@ -41,6 +41,7 @@ impl AdminEngine {
                 spec,
                 target_tables,
                 Box::new(move |merged_spec| {
+                    let writer = Arc::clone(&writer);
                     Box::pin(async move {
                         writer
                             .apply_telemetry_column_promotion(&merged_spec)
@@ -66,6 +67,7 @@ impl AdminEngine {
                 delta,
                 target_tables,
                 Box::new(move |merged_spec| {
+                    let writer = Arc::clone(&writer);
                     Box::pin(async move {
                         writer
                             .apply_telemetry_column_promotion(&merged_spec)

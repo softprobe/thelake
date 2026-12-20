@@ -845,9 +845,9 @@ impl DuckLakeWriter {
     pub(super) async fn write_browser_span_batches(
         &self,
         daily_batches: Vec<(crate::sql::QueryWindow, RecordBatch)>,
-    ) -> Result<()> {
+    ) -> Result<HashSet<(Option<String>, i64, String, String)>> {
         let Some((_, first)) = daily_batches.first() else {
-            return Ok(());
+            return Ok(HashSet::new());
         };
         let scope = self.physical_scope();
         self.ensure_write_table(scope, "traces", first.schema())
@@ -875,8 +875,28 @@ impl DuckLakeWriter {
                     let table = ducklake_qualified_table_name(&scope, "traces");
                     let select = parquet_select_for_table("traces");
                     let transaction = conn.unchecked_transaction()?;
+                    let mut existing_keys = HashSet::new();
                     for (window, file) in &staged {
                         let path = escape_sql_literal(&file.0.to_string_lossy());
+                        let existing_sql =
+                            crate::sql::writer::select_existing_browser_span_keys_sql(
+                                &table, &path, window,
+                            );
+                        {
+                            let mut stmt = crate::sql::prepare_for_parquet_ingest(
+                                &transaction,
+                                &existing_sql,
+                            )?;
+                            let mut rows = stmt.query([])?;
+                            while let Some(row) = rows.next()? {
+                                existing_keys.insert((
+                                    row.get::<_, Option<String>>(0)?,
+                                    row.get::<_, i64>(1)?,
+                                    row.get::<_, String>(2)?,
+                                    row.get::<_, String>(3)?,
+                                ));
+                            }
+                        }
                         let sql = crate::sql::writer::insert_new_browser_spans_sql(
                             &table,
                             &select,
@@ -887,7 +907,7 @@ impl DuckLakeWriter {
                         crate::sql::execute_batch_for_parquet_ingest(&transaction, &sql)?;
                     }
                     transaction.commit()?;
-                    Ok(())
+                    Ok(existing_keys)
                 })
                 .await
         };

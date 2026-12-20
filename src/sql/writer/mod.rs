@@ -23,6 +23,20 @@ pub fn insert_batch_sql(table: &str, select: &str, path: Option<&str>, order: &s
     }
 }
 
+pub(crate) fn select_existing_browser_span_keys_sql(
+    table: &str,
+    path: &str,
+    window: &crate::sql::QueryWindow,
+) -> String {
+    include_str!("select_existing_browser_span_keys.sql")
+        .replace("{{table}}", table)
+        .replace("{{path}}", path)
+        .replace(
+            "{{timestamp_filter}}",
+            &window.timestamp_filter_sql("existing."),
+        )
+}
+
 pub(crate) fn insert_new_browser_spans_sql(
     table: &str,
     select: &str,

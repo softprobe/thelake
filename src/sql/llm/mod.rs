@@ -381,7 +381,7 @@ pub fn compile_span_search_sql(request: &SpanSearchRequest) -> Result<String, St
             .ok_or("status must be unset, ok, or error")?;
         identity.push(format!(
             "{} = {status}",
-            persisted_status_code_numeric_sql("UPPER(TRIM(status_code))")
+            persisted_status_code_numeric_sql("status_code")
         ));
     }
     identity.push(exclude_recording_observation_sql());
@@ -1019,6 +1019,46 @@ mod tests {
         assert!(!ids.iter().any(|id| id == "recording-batch"), "{ids:?}");
         request.span_types = vec!["recording".into()];
         assert!(span_ids(&request).is_empty());
+    }
+
+    #[test]
+    fn codex_r11_p2_01_span_search_status_validates_ascii_before_uppercasing() {
+        let conn = open_duckdb_with_traces_and_scores();
+        conn.execute_batch(include_str!("test_span_search_unicode_status_seed.sql"))
+            .expect("seed unicode status spans");
+        let span_ids_for_status = |status: &str| -> Vec<String> {
+            let request = SpanSearchRequest {
+                from: Utc.with_ymd_and_hms(2026, 7, 18, 12, 0, 0).unwrap(),
+                to: Utc.with_ymd_and_hms(2026, 7, 18, 12, 1, 0).unwrap(),
+                span_types: vec![],
+                model_name: None,
+                user_id: None,
+                session_id: Some("sess-u".into()),
+                trace_id: Some("trace-u".into()),
+                name: None,
+                service: None,
+                status: Some(status.into()),
+                limit: Some(20),
+                cursor: None,
+            };
+            let query = search_spans(&request).expect("approve span search");
+            conn.prepare(query.as_str())
+                .unwrap()
+                .query_map([], |row| row.get("span_id"))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            span_ids_for_status("unset"),
+            vec!["ascii-unset"],
+            "non-ASCII 'un\\u{{017f}}et' must NOT uppercase into 'UNSET'"
+        );
+        assert_eq!(
+            span_ids_for_status("error"),
+            vec!["tab-newline-error"],
+            "ASCII whitespace-padded mixed-case '\\tError\\n' must match 'error'"
+        );
     }
 
     #[test]
