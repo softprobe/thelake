@@ -2799,6 +2799,7 @@ CREATE TRIGGER trg_fail_catalog_register
         let trace_dup_res = "0000000000000000000000000004f001";
         let trace_rpc_only = "0000000000000000000000000004f101";
         let trace_p1_23 = "0000000000000000000000000004f201";
+        let trace_r8_p1_23 = "0000000000000000000000000004f301";
         let otlp = json!({
             "resourceSpans": [
                 {
@@ -3003,6 +3004,70 @@ CREATE TRIGGER trg_fail_catalog_register
                                 { "key": "session.id", "value": { "stringValue": "ses-p123" } }
                             ]
                         }]
+                    }]
+                },
+                {
+                    // Codex R8 P1-23: Same-trace three-span live HTTP parity covering mixed-case
+                    // `"Error"` status attribute, conflicting non-numeric `"unknown"` status
+                    // attribute, and promoted `resource.agent.name` -> `resource.gen_ai.agent.name`.
+                    "resource": {
+                        "attributes": [
+                            { "key": "service.name", "value": { "stringValue": "r8-p123-svc" } },
+                            { "key": "agent.name", "value": { "stringValue": "travel-bot" } }
+                        ]
+                    },
+                    "scopeSpans": [{
+                        "spans": [{
+                            "traceId": trace_r8_p1_23,
+                            "spanId": "000000000004f301",
+                            "name": "GET /ok-with-agent",
+                            "kind": 2,
+                            "status": { "code": 1 },
+                            "startTimeUnixNano": (now_ns + 10_000_000).to_string(),
+                            "endTimeUnixNano": (now_ns + 11_000_000).to_string(),
+                            "attributes": [
+                                { "key": "session.id", "value": { "stringValue": "ses-r8-p123" } }
+                            ]
+                        }]
+                    }]
+                },
+                {
+                    "resource": {
+                        "attributes": [
+                            { "key": "service.name", "value": { "stringValue": "r8-p123-svc" } }
+                        ]
+                    },
+                    "scopeSpans": [{
+                        "spans": [
+                            {
+                                "traceId": trace_r8_p1_23,
+                                "spanId": "000000000004f302",
+                                "parentSpanId": "000000000004f301",
+                                "name": "GET /mixed-case-error",
+                                "kind": 2,
+                                "startTimeUnixNano": (now_ns + 10_100_000).to_string(),
+                                "endTimeUnixNano": (now_ns + 10_400_000).to_string(),
+                                "attributes": [
+                                    { "key": "session.id", "value": { "stringValue": "ses-r8-p123" } },
+                                    { "key": "status", "value": { "stringValue": "OK" } },
+                                    { "key": "status_code", "value": { "stringValue": "Error" } }
+                                ]
+                            },
+                            {
+                                "traceId": trace_r8_p1_23,
+                                "spanId": "000000000004f303",
+                                "parentSpanId": "000000000004f301",
+                                "name": "GET /unknown-status",
+                                "kind": 2,
+                                "startTimeUnixNano": (now_ns + 10_500_000).to_string(),
+                                "endTimeUnixNano": (now_ns + 10_800_000).to_string(),
+                                "attributes": [
+                                    { "key": "session.id", "value": { "stringValue": "ses-r8-p123" } },
+                                    { "key": "status", "value": { "stringValue": "ERROR" } },
+                                    { "key": "status_code", "value": { "stringValue": "unknown" } }
+                                ]
+                            }
+                        ]
                     }]
                 }
             ]
@@ -3283,6 +3348,59 @@ CREATE TRIGGER trg_fail_catalog_register
             assert_eq!(
                 matched_count, expected_matched,
                 "SQL & Stage 3 Rust MUST agree on matched span count for {raw_q}: {hit}"
+            );
+            assert_eq!(spans_len, expected_matched);
+        }
+
+        // Codex R8 P1-23 E2E: Pure vs mixed `|| span.http.request.body = "absent"` MUST produce
+        // identical `spanSet.matched` counts on live `/api/search` for mixed-case `"Error"`,
+        // conflicting non-numeric `"unknown"`, and promoted `resource.gen_ai.agent.name` alias!
+        for (raw_q, expected_matched) in [
+            (r#"{ span.status_code !~ "error" }"#, 2usize),
+            (
+                r#"{ span.status_code !~ "error" || span.http.request.body = "absent" }"#,
+                2usize,
+            ),
+            (r#"{ span.status_code != "ERROR" }"#, 1usize),
+            (
+                r#"{ span.status_code != "ERROR" || span.http.request.body = "absent" }"#,
+                1usize,
+            ),
+            (r#"{ resource.gen_ai.agent.name !~ "^$" }"#, 1usize),
+            (
+                r#"{ resource.gen_ai.agent.name !~ "^$" || span.http.request.body = "absent" }"#,
+                1usize,
+            ),
+        ] {
+            let encoded_q = encode_traceql(raw_q);
+            let mut search_req = Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/search?q={encoded_q}&start={start_s}&end={end_s}&limit=50"
+                ))
+                .body(Body::empty())
+                .unwrap();
+            search_req.extensions_mut().insert(mock_auth(&workspace_id));
+            let search_resp = router.clone().oneshot(search_req).await.expect("r8 p123");
+            assert_eq!(search_resp.status(), StatusCode::OK);
+            let search_body = read_json(search_resp).await;
+            let hit = search_body["traces"]
+                .as_array()
+                .expect("traces")
+                .iter()
+                .find(|t| t["traceID"].as_str() == Some(trace_r8_p1_23))
+                .unwrap_or_else(|| {
+                    panic!("missing trace {trace_r8_p1_23} for {raw_q}: {search_body}")
+                });
+            let matched_count =
+                hit["spanSet"]["matched"].as_u64().expect("spanSet.matched") as usize;
+            let spans_len = hit["spanSet"]["spans"]
+                .as_array()
+                .expect("spanSet.spans")
+                .len();
+            assert_eq!(
+                matched_count, expected_matched,
+                "R8 pure vs mixed MUST agree on matched span count for {raw_q}: {hit}"
             );
             assert_eq!(spans_len, expected_matched);
         }

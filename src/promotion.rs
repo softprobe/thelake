@@ -1482,7 +1482,13 @@ fn parse_mq_i64_attr(attrs: &HashMap<String, String>, key: &str) -> Option<i64> 
 }
 
 /// Generic strict first-message (`index == 0`) selector shared across telemetry & business MQ
-/// promotion lookups (§3.1, R5/R6/R7 P1-20).
+/// promotion lookups (§3.1, R5/R6/R7/R8 P1-20).
+///
+/// Unindexed fallback is permitted ONLY for compliant single-message Branch 0 (exactly one
+/// `messaging.message` Event, no `messaging.message.index`, and `messaging.batch.message_count`
+/// absent or equal to `1`). Every multi-event batch (including unindexed Branch B with missing or
+/// contradictory counts) and every indexed batch requires a unique explicit
+/// `messaging.message.index == 0` Event and otherwise returns `None`.
 fn select_first_mq_event_slice<'a>(
     span_attrs: &HashMap<String, String>,
     events: &'a [TelemetryPromotionEvent],
@@ -1500,16 +1506,26 @@ fn select_first_mq_event_slice<'a>(
             .attributes
             .contains_key(canonical_events::MESSAGING_MESSAGE_INDEX)
     });
-    let batch_declared =
-        parse_mq_i64_attr(span_attrs, canonical_events::MESSAGING_BATCH_MESSAGE_COUNT)
-            .is_some_and(|n| n > 1);
-    if any_indexed || batch_declared {
-        mq_events.into_iter().find(|event| {
-            parse_mq_i64_attr(&event.attributes, canonical_events::MESSAGING_MESSAGE_INDEX)
-                == Some(0)
-        })
-    } else {
-        mq_events.into_iter().next()
+    let compliant_single_count =
+        match span_attrs.get(canonical_events::MESSAGING_BATCH_MESSAGE_COUNT) {
+            None => true,
+            Some(raw) => {
+                crate::models::decode_stored_text(raw)
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+                    == Some(1)
+            }
+        };
+    if mq_events.len() == 1 && !any_indexed && compliant_single_count {
+        return mq_events.into_iter().next();
+    }
+    let mut zero_matches = mq_events.into_iter().filter(|event| {
+        parse_mq_i64_attr(&event.attributes, canonical_events::MESSAGING_MESSAGE_INDEX) == Some(0)
+    });
+    match (zero_matches.next(), zero_matches.next()) {
+        (Some(first), None) => Some(first),
+        _ => None,
     }
 }
 

@@ -9,20 +9,15 @@ use crate::sql::trusted::{approved_query, TrustedSql};
 use crate::storage::schema::attribute_map::{attribute_map_varchar, prefer_attr_varchar};
 use std::collections::{BTreeMap, HashSet};
 
-/// Status-code name → numeric mappings embedded in Tempo predicate SQL.
-pub(crate) const PERSISTED_OTLP_STATUS_CODES: [(&str, i64); 12] = [
+/// Canonical uppercase status-code name → numeric mappings embedded in Tempo predicate SQL
+/// (applied after `UPPER(TRIM(...))` so SQL matches Rust `canonical_status_code` 1:1, R8 P1-23).
+pub(crate) const PERSISTED_OTLP_STATUS_CODES: [(&str, i64); 6] = [
     ("STATUS_CODE_UNSET", 0),
     ("STATUS_CODE_OK", 1),
     ("STATUS_CODE_ERROR", 2),
     ("UNSET", 0),
     ("OK", 1),
     ("ERROR", 2),
-    ("unset", 0),
-    ("ok", 1),
-    ("error", 2),
-    ("status_code_unset", 0),
-    ("status_code_ok", 1),
-    ("status_code_error", 2),
 ];
 
 /// Default lookback when Tempo clients omit one or both of start/end.
@@ -730,12 +725,15 @@ fn span_status_code_sql() -> String {
 }
 
 fn persisted_status_code_numeric_sql(value: &str) -> String {
+    let trimmed = format!("TRIM(CAST({value} AS VARCHAR))");
     let mappings = PERSISTED_OTLP_STATUS_CODES
         .iter()
         .map(|(name, code)| format!("WHEN {} THEN {code}", sql_string_literal(name)))
         .collect::<Vec<_>>()
         .join(" ");
-    format!("CASE {value} {mappings} ELSE TRY_CAST({value} AS BIGINT) END")
+    format!(
+        "CASE UPPER({trimmed}) {mappings} ELSE CASE WHEN regexp_matches({trimmed}, '^[+-]?[0-9]+$') THEN TRY_CAST({trimmed} AS BIGINT) ELSE NULL END END"
+    )
 }
 
 fn is_persisted_status_code_field(field: &crate::compat::tempo::traceql::TraceField) -> bool {
@@ -1409,8 +1407,9 @@ mod tests {
             trace_scan_sql(windowed(&empty, Some(&selector), None, None, 1), None).expect("sql");
         let sql = sql.as_str();
 
+        assert!(sql.contains("CASE UPPER(TRIM("));
         assert!(sql.contains("WHEN 'STATUS_CODE_ERROR' THEN 2"));
-        assert!(sql.contains("WHEN 'error' THEN 2"));
+        assert!(sql.contains("WHEN 'ERROR' THEN 2"));
         assert!(sql.contains(">= 2"));
     }
 

@@ -255,24 +255,8 @@ impl DuckLakeTraceBackend {
             let actual_code = canonical_status_code(actual_val);
             let expected_code = canonical_status_code(expected.as_str());
             match operation {
-                "eq" => {
-                    if let (Some(a), Some(e)) = (actual_code, expected_code) {
-                        a == e
-                    } else if let Some(a) = actual_val.strip_prefix("STATUS_CODE_") {
-                        a.eq_ignore_ascii_case(expected.as_str())
-                    } else {
-                        actual_val.eq_ignore_ascii_case(expected.as_str())
-                    }
-                }
-                "ne" => {
-                    if let (Some(a), Some(e)) = (actual_code, expected_code) {
-                        a != e
-                    } else if let Some(a) = actual_val.strip_prefix("STATUS_CODE_") {
-                        !a.eq_ignore_ascii_case(expected.as_str())
-                    } else {
-                        !actual_val.eq_ignore_ascii_case(expected.as_str())
-                    }
-                }
+                "eq" => matches!((actual_code, expected_code), (Some(a), Some(e)) if a == e),
+                "ne" => matches!((actual_code, expected_code), (Some(a), Some(e)) if a != e),
                 "regex" | "not_regex" => {
                     let canonical_name = match actual_code {
                         Some(0) => "unset",
@@ -290,19 +274,15 @@ impl DuckLakeTraceBackend {
                         !matched
                     }
                 }
-                "gt" | "gte" | "lt" | "lte" => {
-                    let a = actual_code.or_else(|| actual_val.parse::<i64>().ok());
-                    let e = expected_code.or_else(|| expected.as_str().parse::<i64>().ok());
-                    match (a, e) {
-                        (Some(a), Some(e)) => match operation {
-                            "gt" => a > e,
-                            "gte" => a >= e,
-                            "lt" => a < e,
-                            _ => a <= e,
-                        },
-                        _ => false,
-                    }
-                }
+                "gt" | "gte" | "lt" | "lte" => match (actual_code, expected_code) {
+                    (Some(a), Some(e)) => match operation {
+                        "gt" => a > e,
+                        "gte" => a >= e,
+                        "lt" => a < e,
+                        _ => a <= e,
+                    },
+                    _ => false,
+                },
                 _ => false,
             }
         } else if is_kind_field(field) {
@@ -522,7 +502,6 @@ impl TraceQueryBackend for DuckLakeTraceBackend {
         request: TraceSearchRequest,
     ) -> Result<Vec<TraceSearchHit>, CompatError> {
         let spans_with_flags = self.scan_with_match_flags(ctx, &request, None).await?;
-        let uses_http_body = request_uses_http_body_alias(&request);
         let mut by_trace: BTreeMap<
             String,
             Vec<(
@@ -547,23 +526,12 @@ impl TraceQueryBackend for DuckLakeTraceBackend {
             let matched_spans = span_pairs
                 .iter()
                 .filter_map(|(span, sql_matched, suppression_flags)| {
-                    let matched = if uses_http_body {
-                        if let Some(flag) = sql_matched {
-                            *flag
-                        } else {
-                            self.matches_tags(span, suppression_flags, &request)
-                                && request
-                                    .selector
-                                    .as_ref()
-                                    .map(|selector| {
-                                        Self::matches_selector_with_flags(
-                                            selector,
-                                            span,
-                                            suppression_flags,
-                                        )
-                                    })
-                                    .unwrap_or(true)
-                        }
+                    // R8 P1-23: Always trust the SQL per-row `sql_matched_filter` whenever the
+                    // filtered SQL template computed it, eliminating pure-vs-mixed split-brain!
+                    // Fall back to Stage 3 Rust evaluation only when no SQL match flag is present
+                    // (e.g. unfiltered scans or unit tests).
+                    let matched = if let Some(flag) = sql_matched {
+                        *flag
                     } else {
                         self.matches_tags(span, suppression_flags, &request)
                             && request
@@ -753,43 +721,6 @@ impl TraceQueryBackend for DuckLakeTraceBackend {
         }
         Ok(values.into_iter().take(ctx.limits.max_series).collect())
     }
-}
-
-fn selector_uses_http_body_alias(selector: &TraceSelector) -> bool {
-    match selector {
-        TraceSelector::All => false,
-        TraceSelector::And(left, right) | TraceSelector::Or(left, right) => {
-            selector_uses_http_body_alias(left) || selector_uses_http_body_alias(right)
-        }
-        TraceSelector::Predicate(predicate) => {
-            let field = match predicate {
-                TracePredicate::Eq(f, _)
-                | TracePredicate::NotEq(f, _)
-                | TracePredicate::Regex(f, _)
-                | TracePredicate::NotRegex(f, _)
-                | TracePredicate::Greater(f, _)
-                | TracePredicate::GreaterOrEqual(f, _)
-                | TracePredicate::Less(f, _)
-                | TracePredicate::LessOrEqual(f, _) => f,
-            };
-            matches!(
-                field,
-                TraceField::Span(key) | TraceField::Unscoped(key)
-                    if crate::payload_policy::PayloadPolicy::is_http_body_alias(key)
-            )
-        }
-    }
-}
-
-fn request_uses_http_body_alias(request: &TraceSearchRequest) -> bool {
-    request
-        .tags
-        .keys()
-        .any(|key| crate::payload_policy::PayloadPolicy::is_http_body_alias(key))
-        || request
-            .selector
-            .as_ref()
-            .is_some_and(selector_uses_http_body_alias)
 }
 
 fn span_is_payload_suppressed(span: &TraceSpan) -> bool {
@@ -1436,28 +1367,45 @@ fn field_value(field: &TraceField, span: &TraceSpan) -> Option<String> {
             span_status_code_value(span)
         }
         TraceField::Span(key) => span_or_session_attr(span, key),
-        TraceField::Unscoped(key) => span_or_session_attr(span, key)
-            .or_else(|| {
+        TraceField::Unscoped(key) => {
+            if matches!(
+                key.as_str(),
+                "agent.name" | "gen_ai.agent.name" | "sp.agent.name"
+            ) {
+                unscoped_agent_name_value(span)
+            } else {
+                span_or_session_attr(span, key)
+                    .or_else(|| {
+                        span.resource_attributes
+                            .iter()
+                            .find(|attribute| attribute.key == *key)
+                            .map(|attribute| attribute.value.clone())
+                    })
+                    .or_else(|| {
+                        (key == "service.name")
+                            .then(|| span.service_name.clone())
+                            .flatten()
+                    })
+            }
+        }
+        TraceField::Resource(key) => {
+            if matches!(
+                key.as_str(),
+                "agent.name" | "gen_ai.agent.name" | "sp.agent.name"
+            ) {
+                resource_agent_name_value(span)
+            } else {
                 span.resource_attributes
                     .iter()
                     .find(|attribute| attribute.key == *key)
                     .map(|attribute| attribute.value.clone())
-            })
-            .or_else(|| {
-                (key == "service.name")
-                    .then(|| span.service_name.clone())
-                    .flatten()
-            }),
-        TraceField::Resource(key) => span
-            .resource_attributes
-            .iter()
-            .find(|attribute| attribute.key == *key)
-            .map(|attribute| attribute.value.clone())
-            .or_else(|| {
-                (key == "service.name")
-                    .then(|| span.service_name.clone())
-                    .flatten()
-            }),
+                    .or_else(|| {
+                        (key == "service.name")
+                            .then(|| span.service_name.clone())
+                            .flatten()
+                    })
+            }
+        }
         TraceField::Instrumentation(key) => {
             instrumentation_scope_value(span.instrumentation_scope.as_ref(), key)
         }
@@ -1481,6 +1429,33 @@ fn field_value(field: &TraceField, span: &TraceSpan) -> Option<String> {
             _ => None,
         },
     }
+}
+
+fn resource_agent_name_value(span: &TraceSpan) -> Option<String> {
+    ["agent.name", "gen_ai.agent.name", "sp.agent.name"]
+        .iter()
+        .find_map(|alias| {
+            span.resource_attributes
+                .iter()
+                .find(|attribute| attribute.key == *alias)
+                .map(|attribute| attribute.value.clone())
+        })
+}
+
+fn unscoped_agent_name_value(span: &TraceSpan) -> Option<String> {
+    ["agent.name", "gen_ai.agent.name", "sp.agent.name"]
+        .iter()
+        .find_map(|alias| {
+            span.attributes
+                .iter()
+                .find(|attribute| attribute.key == *alias)
+                .or_else(|| {
+                    span.resource_attributes
+                        .iter()
+                        .find(|attribute| attribute.key == *alias)
+                })
+                .map(|attribute| attribute.value.clone())
+        })
 }
 
 fn span_status_code_value(span: &TraceSpan) -> Option<String> {
@@ -2736,6 +2711,61 @@ mod tests {
             (r#"{ kind != "server" }"#, vec!["0000000000730003"]),
         ] {
             assert_eq!(eval(q), expected, "Stage 3 Rust mismatch for {q}");
+        }
+
+        // R8 P1-23: Exact 1:1 Stage 3 Rust parity with `codex_r8_p1_23_attribute_status_normalization_and_promoted_resource_alias_parity`!
+        let mut r8_a = make("0000000000830001", Some("OK"), Some("SERVER"));
+        r8_a.resource_attributes.push(TraceAttribute {
+            key: "agent.name".into(),
+            value: "travel-bot".into(),
+        });
+        let mut r8_b = make("0000000000830002", None, None);
+        r8_b.attributes.push(TraceAttribute {
+            key: "status".into(),
+            value: "OK".into(),
+        });
+        r8_b.attributes.push(TraceAttribute {
+            key: "status_code".into(),
+            value: "Error".into(),
+        });
+        let mut r8_c = make("0000000000830003", None, None);
+        r8_c.attributes.push(TraceAttribute {
+            key: "status".into(),
+            value: "ERROR".into(),
+        });
+        r8_c.attributes.push(TraceAttribute {
+            key: "status_code".into(),
+            value: "unknown".into(),
+        });
+        let r8_all = [&r8_a, &r8_b, &r8_c];
+        let eval_r8 = |q: &str| -> Vec<&str> {
+            let sel = crate::compat::tempo::traceql::parse_traceql(q).unwrap();
+            r8_all
+                .iter()
+                .filter(|s| DuckLakeTraceBackend::matches_selector(&sel, s))
+                .map(|s| s.span_id.as_str())
+                .collect()
+        };
+        for (q, expected) in [
+            (
+                r#"{ span.status_code !~ "error" }"#,
+                vec!["0000000000830001", "0000000000830003"],
+            ),
+            (
+                r#"{ span.status_code = "error" }"#,
+                vec!["0000000000830002"],
+            ),
+            (
+                r#"{ span.status_code != "ERROR" }"#,
+                vec!["0000000000830001"],
+            ),
+            (r#"{ span.status_code != "OK" }"#, vec!["0000000000830002"]),
+            (
+                r#"{ resource.gen_ai.agent.name !~ "^$" }"#,
+                vec!["0000000000830001"],
+            ),
+        ] {
+            assert_eq!(eval_r8(q), expected, "R8 Stage 3 Rust mismatch for {q}");
         }
     }
 }

@@ -6037,4 +6037,386 @@ columns:
             assert_eq!(run_sql(&mixed), expected, "mixed SQL mismatch for {mixed}");
         }
     }
+
+    /// Codex R8 P1-20 + P2-07: Unindexed multi-message MQ batches (Branch B, missing or
+    /// contradictory counts, both arrival orders) and duplicate `index=0` anomalies MUST promote
+    /// `NULL` across BOTH `extract_telemetry_promoted_value` AND `extract_business_promoted_row`,
+    /// while compliant unindexed single-message Branch 0 and unique explicit `index=0` batches work!
+    #[test]
+    fn codex_r8_p1_20_p2_07_unindexed_multi_mq_batch_and_business_promotion() {
+        let telemetry_yaml = r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [traces]
+columns:
+  - name: mq_body
+    type: string
+    nullable: true
+    source:
+      from: event_attribute
+      event_name: messaging.message
+      key: messaging.message.body
+  - name: mq_id
+    type: string
+    nullable: true
+    source:
+      from: event_attribute
+      event_name: messaging.message
+      key: messaging.message.id
+  - name: mq_index
+    type: string
+    nullable: true
+    source:
+      from: event_attribute
+      event_name: messaging.message
+      key: messaging.message.index
+"#;
+        let business_yaml = r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: business_table
+  table: mq_orders
+  version: 1
+rowSelector:
+  attribute:
+    key: sp.workflow
+    equals: mq
+columns:
+  - name: mq_body
+    type: string
+    nullable: true
+    source:
+      from: event_attribute
+      event_name: messaging.message
+      key: messaging.message.body
+  - name: mq_id
+    type: string
+    nullable: true
+    source:
+      from: event_attribute
+      event_name: messaging.message
+      key: messaging.message.id
+  - name: mq_index
+    type: string
+    nullable: true
+    source:
+      from: event_attribute
+      event_name: messaging.message
+      key: messaging.message.index
+"#;
+        let crate::promotion::PromotionManifest::TelemetryColumns(t_manifest) =
+            crate::promotion::parse_promotion_manifest(telemetry_yaml).expect("telemetry parse")
+        else {
+            panic!();
+        };
+        let crate::promotion::PromotionManifest::BusinessTable(b_manifest) =
+            crate::promotion::parse_promotion_manifest(business_yaml).expect("business parse")
+        else {
+            panic!();
+        };
+
+        let empty = HashMap::new();
+        let eval_both = |extra_attrs: &[(&str, &str)],
+                         events: &[crate::promotion::TelemetryPromotionEvent]|
+         -> ([Option<String>; 3], [Option<String>; 3]) {
+            let mut attrs = HashMap::from([("sp.workflow".to_string(), "mq".to_string())]);
+            for &(k, v) in extra_attrs {
+                attrs.insert(k.to_string(), v.to_string());
+            }
+            let t_row = crate::promotion::TelemetryPromotionRow {
+                provenance: IngestProvenance::Observation,
+                attributes: &attrs,
+                resource_attributes: &empty,
+                events,
+                http_request_body: None,
+                http_request_headers: None,
+                http_response_body: None,
+                http_response_headers: None,
+            };
+            let t_vals = [
+                crate::promotion::extract_telemetry_promoted_value(&t_row, &t_manifest.columns[0])
+                    .unwrap(),
+                crate::promotion::extract_telemetry_promoted_value(&t_row, &t_manifest.columns[1])
+                    .unwrap(),
+                crate::promotion::extract_telemetry_promoted_value(&t_row, &t_manifest.columns[2])
+                    .unwrap(),
+            ];
+            let b_input = crate::promotion::BusinessPromotionInput {
+                session_id: "ses-r8-mq",
+                trace_id: "00000000000000000000000000800001",
+                span_id: "0000000000800001",
+                event_name: None,
+                event_timestamp: None,
+                service_name: Some("mq-svc"),
+                source_signal: "traces",
+                source_timestamp: "2026-12-20T12:00:00Z",
+                attributes: &attrs,
+                events,
+                http_request_body: None,
+                http_response_body: None,
+            };
+            let b_row = crate::promotion::extract_business_promoted_row(&b_manifest, &b_input)
+                .expect("business extract")
+                .expect("selector matched");
+            let b_vals = [
+                b_row.values.get("mq_body").cloned(),
+                b_row.values.get("mq_id").cloned(),
+                b_row.values.get("mq_index").cloned(),
+            ];
+            (t_vals, b_vals)
+        };
+
+        let ev_b_unindexed = crate::promotion::TelemetryPromotionEvent {
+            name: canonical_events::MESSAGING_MESSAGE.to_string(),
+            attributes: HashMap::from([
+                ("messaging.message.id".to_string(), "ID_B".to_string()),
+                (
+                    canonical_events::MESSAGING_MESSAGE_BODY.to_string(),
+                    "B".to_string(),
+                ),
+            ]),
+        };
+        let ev_a_unindexed = crate::promotion::TelemetryPromotionEvent {
+            name: canonical_events::MESSAGING_MESSAGE.to_string(),
+            attributes: HashMap::from([
+                ("messaging.message.id".to_string(), "ID_A".to_string()),
+                (
+                    canonical_events::MESSAGING_MESSAGE_BODY.to_string(),
+                    "A".to_string(),
+                ),
+            ]),
+        };
+
+        // 1) Branch B unindexed 2-event batch (both arrival orders, missing & contradictory count="1") -> ALL NULL!
+        for events in [
+            vec![ev_b_unindexed.clone(), ev_a_unindexed.clone()],
+            vec![ev_a_unindexed.clone(), ev_b_unindexed.clone()],
+        ] {
+            for extra in [
+                &[][..],
+                &[(canonical_events::MESSAGING_BATCH_MESSAGE_COUNT, "1")][..],
+                &[(canonical_events::MESSAGING_BATCH_MESSAGE_COUNT, "2")][..],
+            ] {
+                let (t_vals, b_vals) = eval_both(extra, &events);
+                assert_eq!(
+                    t_vals,
+                    [None, None, None],
+                    "telemetry unindexed multi-MQ MUST be NULL"
+                );
+                assert_eq!(
+                    b_vals,
+                    [None, None, None],
+                    "business unindexed multi-MQ MUST be NULL"
+                );
+            }
+        }
+
+        // 2) Duplicate `index=0` anomalous batch -> ALL NULL!
+        let dup_idx0 = vec![
+            crate::promotion::TelemetryPromotionEvent {
+                name: canonical_events::MESSAGING_MESSAGE.to_string(),
+                attributes: HashMap::from([
+                    (
+                        canonical_events::MESSAGING_MESSAGE_INDEX.to_string(),
+                        "0".to_string(),
+                    ),
+                    ("messaging.message.id".to_string(), "ID_0A".to_string()),
+                    (
+                        canonical_events::MESSAGING_MESSAGE_BODY.to_string(),
+                        "0A".to_string(),
+                    ),
+                ]),
+            },
+            crate::promotion::TelemetryPromotionEvent {
+                name: canonical_events::MESSAGING_MESSAGE.to_string(),
+                attributes: HashMap::from([
+                    (
+                        canonical_events::MESSAGING_MESSAGE_INDEX.to_string(),
+                        "0".to_string(),
+                    ),
+                    ("messaging.message.id".to_string(), "ID_0B".to_string()),
+                    (
+                        canonical_events::MESSAGING_MESSAGE_BODY.to_string(),
+                        "0B".to_string(),
+                    ),
+                ]),
+            },
+        ];
+        assert_eq!(
+            eval_both(&[], &dup_idx0),
+            ([None, None, None], [None, None, None])
+        );
+
+        // 3) Sparse indexed batch (`total=2, only index=1`) -> ALL NULL in BOTH telemetry & business!
+        let sparse_idx1 = vec![crate::promotion::TelemetryPromotionEvent {
+            name: canonical_events::MESSAGING_MESSAGE.to_string(),
+            attributes: HashMap::from([
+                (
+                    canonical_events::MESSAGING_MESSAGE_INDEX.to_string(),
+                    "1".to_string(),
+                ),
+                ("messaging.message.id".to_string(), "ID_1".to_string()),
+                (
+                    canonical_events::MESSAGING_MESSAGE_BODY.to_string(),
+                    "B".to_string(),
+                ),
+            ]),
+        }];
+        assert_eq!(
+            eval_both(
+                &[(canonical_events::MESSAGING_BATCH_MESSAGE_COUNT, "2")],
+                &sparse_idx1
+            ),
+            ([None, None, None], [None, None, None])
+        );
+
+        // 4) Reordered valid indexed batch `[index=1, index=0]` -> promotes index 0 in BOTH telemetry & business!
+        let reordered = vec![
+            sparse_idx1[0].clone(),
+            crate::promotion::TelemetryPromotionEvent {
+                name: canonical_events::MESSAGING_MESSAGE.to_string(),
+                attributes: HashMap::from([
+                    (
+                        canonical_events::MESSAGING_MESSAGE_INDEX.to_string(),
+                        "0".to_string(),
+                    ),
+                    ("messaging.message.id".to_string(), "ID_0".to_string()),
+                    (
+                        canonical_events::MESSAGING_MESSAGE_BODY.to_string(),
+                        "A".to_string(),
+                    ),
+                ]),
+            },
+        ];
+        let expected_idx0 = [
+            Some("A".to_string()),
+            Some("ID_0".to_string()),
+            Some("0".to_string()),
+        ];
+        assert_eq!(
+            eval_both(
+                &[(canonical_events::MESSAGING_BATCH_MESSAGE_COUNT, "2")],
+                &reordered
+            ),
+            (expected_idx0.clone(), expected_idx0)
+        );
+
+        // 5) Compliant unindexed single-message Branch 0 (absent count & count="1") -> promotes single message!
+        let single_expected = [Some("A".to_string()), Some("ID_A".to_string()), None];
+        for extra in [
+            &[][..],
+            &[(canonical_events::MESSAGING_BATCH_MESSAGE_COUNT, "1")][..],
+        ] {
+            assert_eq!(
+                eval_both(extra, std::slice::from_ref(&ev_a_unindexed)),
+                (single_expected.clone(), single_expected.clone())
+            );
+        }
+        // Single unindexed Event with contradictory count="2" is NOT Branch 0 -> NULL!
+        assert_eq!(
+            eval_both(
+                &[(canonical_events::MESSAGING_BATCH_MESSAGE_COUNT, "2")],
+                std::slice::from_ref(&ev_a_unindexed)
+            ),
+            ([None, None, None], [None, None, None])
+        );
+    }
+
+    /// Codex R8 P1-23: DuckDB SQL parity for mixed-case `"Error"` status attribute, conflicting
+    /// non-numeric `"unknown"` status attribute, and promoted `resource.gen_ai.agent.name` alias
+    /// when only `resource.agent.name` is present (pure vs mixed `|| span.http.request.body = "absent"`).
+    #[test]
+    fn codex_r8_p1_23_attribute_status_normalization_and_promoted_resource_alias_parity() {
+        let conn = Connection::open_in_memory().expect("duckdb");
+        conn.execute_batch(crate::sql::schema::TRACES_DDL)
+            .expect("traces ddl");
+        let base_ts = 1_764_796_000i64;
+        let trace_id = "00000000000000000000000000830001";
+
+        // Span A: physical OK + resource `agent.name = "travel-bot"`
+        let mut span_a = span_at("ses-r8-p123", base_ts);
+        span_a.trace_id = trace_id.to_string();
+        span_a.span_id = "0000000000830001".to_string();
+        span_a.status_code = Some("OK".to_string());
+        span_a
+            .resource_attributes
+            .insert("agent.name".to_string(), "travel-bot".to_string());
+        insert_span_into_duckdb(&conn, &span_a);
+
+        // Span B: Counterexample A — missing physical status, attributes `{"status":"OK","status_code":"Error"}`
+        let mut span_b = span_at("ses-r8-p123", base_ts + 1);
+        span_b.trace_id = trace_id.to_string();
+        span_b.span_id = "0000000000830002".to_string();
+        span_b.status_code = None;
+        span_b
+            .attributes
+            .insert("status".to_string(), "OK".to_string());
+        span_b
+            .attributes
+            .insert("status_code".to_string(), "Error".to_string());
+        insert_span_into_duckdb(&conn, &span_b);
+
+        // Span C: Counterexample B — missing physical status, attributes `{"status":"ERROR","status_code":"unknown"}`
+        let mut span_c = span_at("ses-r8-p123", base_ts + 2);
+        span_c.trace_id = trace_id.to_string();
+        span_c.span_id = "0000000000830003".to_string();
+        span_c.status_code = None;
+        span_c
+            .attributes
+            .insert("status".to_string(), "ERROR".to_string());
+        span_c
+            .attributes
+            .insert("status_code".to_string(), "unknown".to_string());
+        insert_span_into_duckdb(&conn, &span_c);
+
+        let start_ns = Some((base_ts - 60) * 1_000_000_000);
+        let end_ns = Some((base_ts + 60) * 1_000_000_000);
+        let run_sql = |q: &str| -> Vec<String> {
+            let sel = parse_traceql(q).expect("parse");
+            let sql = trace_scan_sql(
+                TraceScanParams {
+                    tags: &BTreeMap::new(),
+                    selector: Some(&sel),
+                    min_duration_ns: None,
+                    max_duration_ns: None,
+                    start_ns,
+                    end_ns,
+                    limit: 20,
+                },
+                None,
+            )
+            .expect("compile");
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT span_id FROM ({}) sub WHERE sql_matched_filter = TRUE ORDER BY span_id",
+                    sql.as_str()
+                ))
+                .expect("prepare");
+            stmt.query_map([], |r| r.get(0))
+                .expect("query")
+                .map(|r| r.unwrap())
+                .collect()
+        };
+
+        let a = "0000000000830001".to_string();
+        let b = "0000000000830002".to_string();
+        let c = "0000000000830003".to_string();
+
+        for (base_q, expected) in [
+            // Mixed-case "Error" canonicalizes to 2 ('error') -> Span B excluded from `!~ "error"`!
+            (r#"span.status_code !~ "error""#, vec![a.clone(), c.clone()]),
+            (r#"span.status_code = "error""#, vec![b.clone()]),
+            // Non-numeric "unknown" fails numeric parse -> Span C excluded from `!= "ERROR"`!
+            (r#"span.status_code != "ERROR""#, vec![a.clone()]),
+            (r#"span.status_code != "OK""#, vec![b.clone()]),
+            // Promoted resource alias `resource.gen_ai.agent.name` resolves `resource.agent.name`!
+            (r#"resource.gen_ai.agent.name !~ "^$""#, vec![a.clone()]),
+        ] {
+            let pure = format!("{{ {base_q} }}");
+            let mixed = format!(r#"{{ {base_q} || span.http.request.body = "absent" }}"#);
+            assert_eq!(run_sql(&pure), expected, "pure SQL mismatch for {pure}");
+            assert_eq!(run_sql(&mixed), expected, "mixed SQL mismatch for {mixed}");
+        }
+    }
 }
