@@ -1391,6 +1391,76 @@ fn event_has_non_empty_attr(event: &TelemetryPromotionEvent, key: &str) -> bool 
         .is_some_and(|v| !v.trim().is_empty())
 }
 
+/// Check whether the authoritative canonical Event for a legacy payload `key` is suppressed or
+/// carries a non-empty omission reason on an Observation row (R4 P1-18, R5 P1-22).
+fn is_canonical_payload_key_omitted(
+    row: &TelemetryPromotionRow<'_>,
+    key: &str,
+    global_suppressed: bool,
+    headers_disabled: bool,
+) -> bool {
+    use crate::payload_policy::{canonical_events, status_keys, PayloadPolicy};
+    if global_suppressed {
+        return true;
+    }
+    let has_event_attr = |event_name: &str, attr_key: &str| {
+        row.events
+            .iter()
+            .any(|ev| ev.name == event_name && event_has_non_empty_attr(ev, attr_key))
+    };
+    if PayloadPolicy::HTTP_REQUEST_BODY_ALIASES.contains(&key) {
+        return has_event_attr(
+            canonical_events::HTTP_REQUEST,
+            status_keys::PAYLOAD_OMITTED_REASON,
+        );
+    }
+    if key == canonical_events::HTTP_REQUEST_HEADERS {
+        return headers_disabled
+            || has_event_attr(
+                canonical_events::HTTP_REQUEST,
+                status_keys::PAYLOAD_HEADERS_OMITTED_REASON,
+            );
+    }
+    if PayloadPolicy::HTTP_RESPONSE_BODY_ALIASES.contains(&key) {
+        return has_event_attr(
+            canonical_events::HTTP_RESPONSE,
+            status_keys::PAYLOAD_OMITTED_REASON,
+        );
+    }
+    if key == canonical_events::HTTP_RESPONSE_HEADERS {
+        return headers_disabled
+            || has_event_attr(
+                canonical_events::HTTP_RESPONSE,
+                status_keys::PAYLOAD_HEADERS_OMITTED_REASON,
+            );
+    }
+    if key == canonical_events::DB_QUERY_TEXT || key == "db.statement" {
+        return has_event_attr(
+            canonical_events::DB_QUERY,
+            status_keys::PAYLOAD_OMITTED_REASON,
+        );
+    }
+    if key == canonical_events::RPC_REQUEST_BODY {
+        return has_event_attr(
+            canonical_events::RPC_REQUEST,
+            status_keys::PAYLOAD_OMITTED_REASON,
+        );
+    }
+    if key == canonical_events::RPC_RESPONSE_BODY {
+        return has_event_attr(
+            canonical_events::RPC_RESPONSE,
+            status_keys::PAYLOAD_OMITTED_REASON,
+        );
+    }
+    if key == canonical_events::MESSAGING_MESSAGE_BODY {
+        return has_event_attr(
+            canonical_events::MESSAGING_MESSAGE,
+            status_keys::PAYLOAD_OMITTED_REASON,
+        );
+    }
+    false
+}
+
 fn resolve_canonical_observation_event_attr(
     row: &TelemetryPromotionRow<'_>,
     event_name: &str,
@@ -1407,6 +1477,24 @@ fn resolve_canonical_observation_event_attr(
     if is_headers && headers_disabled {
         return None;
     }
+    // R5 P1-20: Independently indexed MQ messages (`messaging.message`) strictly follow frozen
+    // first-message (`index=0`) semantics — select the FIRST `messaging.message` Event and check
+    // omission ONLY on that selected Event (never letting index=1 omission blank index=0, and
+    // never falling through from metadata-only index=0 to index=1!).
+    if event_name == canonical_events::MESSAGING_MESSAGE {
+        let first = row
+            .events
+            .iter()
+            .find(|event| event.name == canonical_events::MESSAGING_MESSAGE)?;
+        if is_headers {
+            if event_has_non_empty_attr(first, status_keys::PAYLOAD_HEADERS_OMITTED_REASON) {
+                return None;
+            }
+        } else if event_has_non_empty_attr(first, status_keys::PAYLOAD_OMITTED_REASON) {
+            return None;
+        }
+        return first.attributes.get(key).cloned();
+    }
     if event_name == canonical_events::HTTP_REQUEST {
         if PayloadPolicy::HTTP_REQUEST_BODY_ALIASES.contains(&key) {
             return row.http_request_body.map(str::to_owned);
@@ -1422,6 +1510,12 @@ fn resolve_canonical_observation_event_attr(
         if key == canonical_events::HTTP_RESPONSE_HEADERS {
             return row.http_response_headers.map(str::to_owned);
         }
+    }
+    // R5 P1-22: Enforce authoritative canonical Event omission BEFORE consulting any custom or
+    // diagnostic `event_name` (e.g. `event_name: diagnostic, key: http.request.body` MUST return
+    // None whenever canonical `http.request` carries `payload.omitted_reason`).
+    if is_canonical_payload_key_omitted(row, key, global_suppressed, headers_disabled) {
+        return None;
     }
     let any_omitted = row.events.iter().any(|ev| {
         ev.name == event_name
@@ -1449,79 +1543,7 @@ fn resolve_canonical_observation_resource_payload_attr(
     global_suppressed: bool,
     headers_disabled: bool,
 ) -> Option<String> {
-    use crate::payload_policy::{canonical_events, status_keys, PayloadPolicy};
-    if global_suppressed {
-        return None;
-    }
-    let has_event_attr = |event_name: &str, attr_key: &str| {
-        row.events
-            .iter()
-            .any(|ev| ev.name == event_name && event_has_non_empty_attr(ev, attr_key))
-    };
-    if PayloadPolicy::HTTP_REQUEST_BODY_ALIASES.contains(&key)
-        && has_event_attr(
-            canonical_events::HTTP_REQUEST,
-            status_keys::PAYLOAD_OMITTED_REASON,
-        )
-    {
-        return None;
-    }
-    if key == canonical_events::HTTP_REQUEST_HEADERS
-        && (headers_disabled
-            || has_event_attr(
-                canonical_events::HTTP_REQUEST,
-                status_keys::PAYLOAD_HEADERS_OMITTED_REASON,
-            ))
-    {
-        return None;
-    }
-    if PayloadPolicy::HTTP_RESPONSE_BODY_ALIASES.contains(&key)
-        && has_event_attr(
-            canonical_events::HTTP_RESPONSE,
-            status_keys::PAYLOAD_OMITTED_REASON,
-        )
-    {
-        return None;
-    }
-    if key == canonical_events::HTTP_RESPONSE_HEADERS
-        && (headers_disabled
-            || has_event_attr(
-                canonical_events::HTTP_RESPONSE,
-                status_keys::PAYLOAD_HEADERS_OMITTED_REASON,
-            ))
-    {
-        return None;
-    }
-    if (key == canonical_events::DB_QUERY_TEXT || key == "db.statement")
-        && has_event_attr(
-            canonical_events::DB_QUERY,
-            status_keys::PAYLOAD_OMITTED_REASON,
-        )
-    {
-        return None;
-    }
-    if key == canonical_events::RPC_REQUEST_BODY
-        && has_event_attr(
-            canonical_events::RPC_REQUEST,
-            status_keys::PAYLOAD_OMITTED_REASON,
-        )
-    {
-        return None;
-    }
-    if key == canonical_events::RPC_RESPONSE_BODY
-        && has_event_attr(
-            canonical_events::RPC_RESPONSE,
-            status_keys::PAYLOAD_OMITTED_REASON,
-        )
-    {
-        return None;
-    }
-    if key == canonical_events::MESSAGING_MESSAGE_BODY
-        && has_event_attr(
-            canonical_events::MESSAGING_MESSAGE,
-            status_keys::PAYLOAD_OMITTED_REASON,
-        )
-    {
+    if is_canonical_payload_key_omitted(row, key, global_suppressed, headers_disabled) {
         return None;
     }
     row.resource_attributes.get(key).cloned()

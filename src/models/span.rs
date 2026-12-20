@@ -9,6 +9,106 @@ pub const LINKS_ATTRIBUTE: &str = "__softprobe.links";
 /// Namespace prefix reserved for internal carriers; client telemetry must not use it.
 pub const RESERVED_ATTRIBUTE_PREFIX: &str = "__softprobe.";
 pub const RESERVED_PROMOTED_ATTRIBUTE_PREFIX: &str = "__softprobe.promoted.";
+/// Internal persisted Event-omission flags stored inside `traces.attributes` so TraceQL HTTP/DB/RPC/MQ
+/// and Resource-scoped suppression checks execute with ZERO `events` scans (§1.1, R5 P0-07/P1-21).
+/// Always stripped from user-facing API/Tempo responses and blocked from `tag_index`.
+pub const RESERVED_OMITTED_ATTRIBUTE_PREFIX: &str = "__softprobe.omitted.";
+pub const OMITTED_HTTP_REQ_BODY_ATTRIBUTE: &str = "__softprobe.omitted.http_req_body";
+pub const OMITTED_HTTP_RESP_BODY_ATTRIBUTE: &str = "__softprobe.omitted.http_resp_body";
+pub const OMITTED_HTTP_REQ_HEADERS_ATTRIBUTE: &str = "__softprobe.omitted.http_req_headers";
+pub const OMITTED_HTTP_RESP_HEADERS_ATTRIBUTE: &str = "__softprobe.omitted.http_resp_headers";
+pub const OMITTED_DB_BODY_ATTRIBUTE: &str = "__softprobe.omitted.db_body";
+pub const OMITTED_RPC_REQ_BODY_ATTRIBUTE: &str = "__softprobe.omitted.rpc_req_body";
+pub const OMITTED_RPC_RESP_BODY_ATTRIBUTE: &str = "__softprobe.omitted.rpc_resp_body";
+pub const OMITTED_MQ_BODY_ATTRIBUTE: &str = "__softprobe.omitted.mq_body";
+
+pub fn is_persisted_omission_attribute(key: &str) -> bool {
+    key.starts_with(RESERVED_OMITTED_ATTRIBUTE_PREFIX)
+}
+
+/// Derive the exact set of persisted `__softprobe.omitted.*` boolean keys from a Span's `events`
+/// so both SQL (`attributes['__softprobe.omitted.*']`) and summary-row Rust readers know
+/// side-specific Event omission state WITHOUT scanning `events` (R5 P0-07, R5 P1-21).
+pub fn compute_event_omission_flags(events: &[SpanEvent]) -> Vec<&'static str> {
+    use crate::payload_policy::{canonical_events, status_keys};
+    let mut req_body = false;
+    let mut req_hdr = false;
+    let mut resp_body = false;
+    let mut resp_hdr = false;
+    let mut db_body = false;
+    let mut rpc_req = false;
+    let mut rpc_resp = false;
+    let mut mq_total = 0usize;
+    let mut mq_omitted = 0usize;
+
+    for ev in events {
+        let body_omitted = ev
+            .attributes
+            .get(status_keys::PAYLOAD_OMITTED_REASON)
+            .is_some_and(|v| !v.trim().is_empty());
+        let hdr_omitted = ev
+            .attributes
+            .get(status_keys::PAYLOAD_HEADERS_OMITTED_REASON)
+            .is_some_and(|v| !v.trim().is_empty());
+        match ev.name.as_str() {
+            canonical_events::HTTP_REQUEST => {
+                req_body |= body_omitted;
+                req_hdr |= hdr_omitted;
+            }
+            canonical_events::HTTP_RESPONSE => {
+                resp_body |= body_omitted;
+                resp_hdr |= hdr_omitted;
+            }
+            canonical_events::DB_QUERY => db_body |= body_omitted,
+            canonical_events::RPC_REQUEST => rpc_req |= body_omitted,
+            canonical_events::RPC_RESPONSE => rpc_resp |= body_omitted,
+            canonical_events::MESSAGING_MESSAGE => {
+                mq_total += 1;
+                if body_omitted {
+                    mq_omitted += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    if req_body {
+        out.push(OMITTED_HTTP_REQ_BODY_ATTRIBUTE);
+    }
+    if req_hdr {
+        out.push(OMITTED_HTTP_REQ_HEADERS_ATTRIBUTE);
+    }
+    if resp_body {
+        out.push(OMITTED_HTTP_RESP_BODY_ATTRIBUTE);
+    }
+    if resp_hdr {
+        out.push(OMITTED_HTTP_RESP_HEADERS_ATTRIBUTE);
+    }
+    if db_body {
+        out.push(OMITTED_DB_BODY_ATTRIBUTE);
+    }
+    if rpc_req {
+        out.push(OMITTED_RPC_REQ_BODY_ATTRIBUTE);
+    }
+    if rpc_resp {
+        out.push(OMITTED_RPC_RESP_BODY_ATTRIBUTE);
+    }
+    if mq_total > 0 && mq_omitted == mq_total {
+        out.push(OMITTED_MQ_BODY_ATTRIBUTE);
+    }
+    out
+}
+
+/// Stamp trusted `__softprobe.omitted.*` internal flags into `span.attributes` from `span.events`
+/// (clearing any prior/untrusted `__softprobe.omitted.*` entries first) (R5 P0-07, R5 P1-21).
+pub fn stamp_event_omission_flags(span: &mut Span) {
+    span.attributes
+        .retain(|k, _| !is_persisted_omission_attribute(k));
+    for key in compute_event_omission_flags(&span.events) {
+        span.attributes.insert(key.to_string(), "true".to_string());
+    }
+}
 
 pub fn encode_instrumentation_scope(
     scope: &opentelemetry_proto::tonic::common::v1::InstrumentationScope,

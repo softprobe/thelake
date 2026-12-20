@@ -143,12 +143,25 @@ impl DuckLakeTraceBackend {
         project_tempo_tags(&resource, &attributes, &additional, max_tags)
     }
 
-    fn matches_tags(&self, span: &TraceSpan, request: &TraceSearchRequest) -> bool {
+    fn matches_tags(
+        &self,
+        span: &TraceSpan,
+        suppression_flags: &crate::payload_policy::ObservationSuppressionFlags,
+        request: &TraceSearchRequest,
+    ) -> bool {
         if request.tags.is_empty() {
             return true;
         }
         let tags = self.tags_for(span, usize::MAX);
         request.tags.iter().all(|(key, expected)| {
+            if key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX)
+                || crate::payload_policy::PayloadPolicy::should_scrub_attribute_bag_key(
+                    suppression_flags,
+                    key,
+                )
+            {
+                return false;
+            }
             tags.get(key)
                 .map(|actual| {
                     actual
@@ -159,20 +172,38 @@ impl DuckLakeTraceBackend {
         })
     }
 
+    #[cfg(test)]
     fn matches_selector(selector: &TraceSelector, span: &TraceSpan) -> bool {
+        let flags = compute_trace_span_suppression_flags(span);
+        Self::matches_selector_with_flags(selector, span, &flags)
+    }
+
+    fn matches_selector_with_flags(
+        selector: &TraceSelector,
+        span: &TraceSpan,
+        suppression_flags: &crate::payload_policy::ObservationSuppressionFlags,
+    ) -> bool {
         match selector {
             TraceSelector::All => true,
-            TraceSelector::Predicate(predicate) => Self::matches_predicate(predicate, span),
+            TraceSelector::Predicate(predicate) => {
+                Self::matches_predicate(predicate, span, suppression_flags)
+            }
             TraceSelector::And(left, right) => {
-                Self::matches_selector(left, span) && Self::matches_selector(right, span)
+                Self::matches_selector_with_flags(left, span, suppression_flags)
+                    && Self::matches_selector_with_flags(right, span, suppression_flags)
             }
             TraceSelector::Or(left, right) => {
-                Self::matches_selector(left, span) || Self::matches_selector(right, span)
+                Self::matches_selector_with_flags(left, span, suppression_flags)
+                    || Self::matches_selector_with_flags(right, span, suppression_flags)
             }
         }
     }
 
-    fn matches_predicate(predicate: &TracePredicate, span: &TraceSpan) -> bool {
+    fn matches_predicate(
+        predicate: &TracePredicate,
+        span: &TraceSpan,
+        suppression_flags: &crate::payload_policy::ObservationSuppressionFlags,
+    ) -> bool {
         use crate::compat::tempo::traceql::{canonical_status_code, is_status_field};
 
         let (field, operation, expected) = match predicate {
@@ -185,27 +216,22 @@ impl DuckLakeTraceBackend {
             TracePredicate::Less(field, value) => (field, "lt", value),
             TracePredicate::LessOrEqual(field, value) => (field, "lte", value),
         };
-        // Defense-in-depth §4.1.C suppression guard for HTTP body predicates (Span-level
-        // `payload.capture` AND side-specific Event-level `payload.omitted_reason`) (R4 P0-07).
-        if let TraceField::Span(key) | TraceField::Unscoped(key) = field {
-            if crate::payload_policy::PayloadPolicy::is_http_body_alias(key) {
-                let side_event = if crate::payload_policy::PayloadPolicy::HTTP_REQUEST_BODY_ALIASES
-                    .contains(&key.as_str())
-                {
-                    crate::payload_policy::canonical_events::HTTP_REQUEST
-                } else {
-                    crate::payload_policy::canonical_events::HTTP_RESPONSE
-                };
-                let side_omitted = span.events.iter().any(|ev| {
-                    ev.name == side_event
-                        && ev.attributes.iter().any(|attr| {
-                            attr.key == crate::payload_policy::status_keys::PAYLOAD_OMITTED_REASON
-                                && !attr.value.trim().is_empty()
-                        })
-                });
-                if span_is_payload_suppressed(span) || side_omitted {
-                    return false;
-                }
+        // Defense-in-depth §4.1.C suppression guard for ALL payload, Target, and internal
+        // `__softprobe.*` predicates across Span, Unscoped, Resource, and Instrumentation scopes
+        // (R4/R5 P0-07, P1-21). Evaluated against pre-scrub `suppression_flags` so summary rows
+        // (which omit `events`) retain `__softprobe.omitted.*` knowledge for `!=` / `!~`!
+        if let TraceField::Span(key)
+        | TraceField::Unscoped(key)
+        | TraceField::Resource(key)
+        | TraceField::Instrumentation(key) = field
+        {
+            if key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX)
+                || crate::payload_policy::PayloadPolicy::should_scrub_attribute_bag_key(
+                    suppression_flags,
+                    key,
+                )
+            {
+                return false;
             }
         }
         let actual = field_value(field, span);
@@ -452,42 +478,61 @@ impl TraceQueryBackend for DuckLakeTraceBackend {
         ctx: &CompatWorkspaceContext,
         request: TraceSearchRequest,
     ) -> Result<Vec<TraceSearchHit>, CompatError> {
-        let mut spans_with_flags = self.scan_with_match_flags(ctx, &request, None).await?;
-        for (span, _) in &mut spans_with_flags {
-            apply_observation_suppression_to_trace_span(span);
-        }
+        let spans_with_flags = self.scan_with_match_flags(ctx, &request, None).await?;
         let uses_http_body = request_uses_http_body_alias(&request);
-        let mut by_trace: BTreeMap<String, Vec<(TraceSpan, Option<bool>)>> = BTreeMap::new();
-        for pair in spans_with_flags {
-            by_trace
-                .entry(pair.0.trace_id.clone())
-                .or_default()
-                .push(pair);
+        let mut by_trace: BTreeMap<
+            String,
+            Vec<(
+                TraceSpan,
+                Option<bool>,
+                crate::payload_policy::ObservationSuppressionFlags,
+            )>,
+        > = BTreeMap::new();
+        for (mut span, sql_matched) in spans_with_flags {
+            let suppression_flags = compute_trace_span_suppression_flags(&span);
+            apply_observation_suppression_to_trace_span_with_flags(&mut span, &suppression_flags);
+            by_trace.entry(span.trace_id.clone()).or_default().push((
+                span,
+                sql_matched,
+                suppression_flags,
+            ));
         }
 
         let mut hits = Vec::new();
         for (trace_id, span_pairs) in by_trace {
-            let spans: Vec<&TraceSpan> = span_pairs.iter().map(|(s, _)| s).collect();
+            let spans: Vec<&TraceSpan> = span_pairs.iter().map(|(s, _, _)| s).collect();
             let matched_spans = span_pairs
                 .iter()
-                .filter_map(|(span, sql_matched)| {
+                .filter_map(|(span, sql_matched, suppression_flags)| {
                     let matched = if uses_http_body {
                         if let Some(flag) = sql_matched {
                             *flag
                         } else {
-                            self.matches_tags(span, &request)
+                            self.matches_tags(span, suppression_flags, &request)
                                 && request
                                     .selector
                                     .as_ref()
-                                    .map(|selector| Self::matches_selector(selector, span))
+                                    .map(|selector| {
+                                        Self::matches_selector_with_flags(
+                                            selector,
+                                            span,
+                                            suppression_flags,
+                                        )
+                                    })
                                     .unwrap_or(true)
                         }
                     } else {
-                        self.matches_tags(span, &request)
+                        self.matches_tags(span, suppression_flags, &request)
                             && request
                                 .selector
                                 .as_ref()
-                                .map(|selector| Self::matches_selector(selector, span))
+                                .map(|selector| {
+                                    Self::matches_selector_with_flags(
+                                        selector,
+                                        span,
+                                        suppression_flags,
+                                    )
+                                })
                                 .unwrap_or(true)
                     };
                     matched.then_some(span)
@@ -711,23 +756,27 @@ fn span_is_payload_suppressed(span: &TraceSpan) -> bool {
     })
 }
 
-fn apply_observation_suppression_to_trace_span(span: &mut TraceSpan) {
-    use crate::payload_policy::{canonical_events, status_keys, PayloadPolicy};
-    let global_suppressed = span_is_payload_suppressed(span);
-    let headers_disabled = span.attributes.iter().any(|attr| {
-        attr.key == status_keys::PAYLOAD_HEADERS_CAPTURE
-            && PayloadPolicy::is_headers_capture_disabled_value(&attr.value)
-    });
+fn compute_trace_span_suppression_flags(
+    span: &TraceSpan,
+) -> crate::payload_policy::ObservationSuppressionFlags {
+    use crate::payload_policy::{
+        canonical_events, status_keys, ObservationSuppressionFlags, PayloadPolicy,
+    };
+    let mut flags = ObservationSuppressionFlags {
+        global_suppressed: span_is_payload_suppressed(span),
+        headers_disabled: span.attributes.iter().any(|attr| {
+            attr.key == status_keys::PAYLOAD_HEADERS_CAPTURE
+                && PayloadPolicy::is_headers_capture_disabled_value(&attr.value)
+        }),
+        ..Default::default()
+    };
+    for attr in &span.attributes {
+        flags.merge_internal_omission_flag(&attr.key, &attr.value);
+    }
 
-    // Pass 1: aggregate side-specific suppression decisions across ALL Events first (R3 P0-04).
-    let mut req_body_omitted = false;
-    let mut req_headers_omitted = false;
-    let mut resp_body_omitted = false;
-    let mut resp_headers_omitted = false;
-    let mut db_body_omitted = false;
-    let mut rpc_req_body_omitted = false;
-    let mut rpc_resp_body_omitted = false;
-
+    // Pass 1: aggregate side-specific suppression decisions across ALL Events first (R3/R4/R5 P0-04).
+    let mut mq_total = 0usize;
+    let mut mq_omitted = 0usize;
     for ev in &span.events {
         let body_omitted = ev.attributes.iter().any(|attr| {
             attr.key == status_keys::PAYLOAD_OMITTED_REASON && !attr.value.trim().is_empty()
@@ -737,21 +786,43 @@ fn apply_observation_suppression_to_trace_span(span: &mut TraceSpan) {
         });
         match ev.name.as_str() {
             canonical_events::HTTP_REQUEST => {
-                req_body_omitted |= body_omitted;
-                req_headers_omitted |= hdr_omitted;
+                flags.req_body_omitted |= body_omitted;
+                flags.req_headers_omitted |= hdr_omitted;
             }
             canonical_events::HTTP_RESPONSE => {
-                resp_body_omitted |= body_omitted;
-                resp_headers_omitted |= hdr_omitted;
+                flags.resp_body_omitted |= body_omitted;
+                flags.resp_headers_omitted |= hdr_omitted;
             }
-            canonical_events::DB_QUERY => db_body_omitted |= body_omitted,
-            canonical_events::RPC_REQUEST => rpc_req_body_omitted |= body_omitted,
-            canonical_events::RPC_RESPONSE => rpc_resp_body_omitted |= body_omitted,
+            canonical_events::DB_QUERY => flags.db_body_omitted |= body_omitted,
+            canonical_events::RPC_REQUEST => flags.rpc_req_body_omitted |= body_omitted,
+            canonical_events::RPC_RESPONSE => flags.rpc_resp_body_omitted |= body_omitted,
+            canonical_events::MESSAGING_MESSAGE => {
+                mq_total += 1;
+                if body_omitted {
+                    mq_omitted += 1;
+                }
+            }
             _ => {}
         }
     }
+    if mq_total > 0 && mq_omitted == mq_total {
+        flags.mq_body_omitted = true;
+    }
+    flags
+}
 
-    // Pass 2: scrub EVERY Event using global, local, AND aggregated side-specific decisions.
+fn apply_observation_suppression_to_trace_span(span: &mut TraceSpan) {
+    let flags = compute_trace_span_suppression_flags(span);
+    apply_observation_suppression_to_trace_span_with_flags(span, &flags);
+}
+
+fn apply_observation_suppression_to_trace_span_with_flags(
+    span: &mut TraceSpan,
+    flags: &crate::payload_policy::ObservationSuppressionFlags,
+) {
+    use crate::payload_policy::{canonical_events, status_keys, PayloadPolicy};
+
+    // Pass 2: scrub EVERY Event (canonical AND non-canonical/diagnostic) using aggregated flags + local omission.
     for ev in &mut span.events {
         let local_body_omitted = ev.attributes.iter().any(|attr| {
             attr.key == status_keys::PAYLOAD_OMITTED_REASON && !attr.value.trim().is_empty()
@@ -759,89 +830,44 @@ fn apply_observation_suppression_to_trace_span(span: &mut TraceSpan) {
         let local_hdr_omitted = ev.attributes.iter().any(|attr| {
             attr.key == status_keys::PAYLOAD_HEADERS_OMITTED_REASON && !attr.value.trim().is_empty()
         });
-        if global_suppressed {
-            ev.attributes
-                .retain(|attr| !PayloadPolicy::is_suppressed_read_payload_or_target_key(&attr.key));
-        } else {
-            let scrub_headers = headers_disabled
-                || local_hdr_omitted
-                || (ev.name == canonical_events::HTTP_REQUEST && req_headers_omitted)
-                || (ev.name == canonical_events::HTTP_RESPONSE && resp_headers_omitted);
-            if scrub_headers {
-                ev.attributes.retain(|attr| {
-                    attr.key != canonical_events::HTTP_REQUEST_HEADERS
-                        && attr.key != canonical_events::HTTP_RESPONSE_HEADERS
-                });
-            }
-            if local_body_omitted {
-                ev.attributes.retain(|attr| {
-                    !PayloadPolicy::is_suppressed_request_body_or_target_key(&attr.key)
-                        && !PayloadPolicy::is_suppressed_response_body_or_target_key(&attr.key)
-                        && attr.key != canonical_events::DB_QUERY_TEXT
-                        && attr.key != "db.statement"
-                        && attr.key != canonical_events::RPC_REQUEST_BODY
-                        && attr.key != canonical_events::RPC_RESPONSE_BODY
-                        && attr.key != canonical_events::MESSAGING_MESSAGE_BODY
-                });
-            }
-            if ev.name == canonical_events::HTTP_REQUEST && req_body_omitted {
-                ev.attributes.retain(|attr| {
-                    !PayloadPolicy::is_suppressed_request_body_or_target_key(&attr.key)
-                });
-            }
-            if ev.name == canonical_events::HTTP_RESPONSE && resp_body_omitted {
-                ev.attributes.retain(|attr| {
-                    !PayloadPolicy::is_suppressed_response_body_or_target_key(&attr.key)
-                });
-            }
-            if ev.name == canonical_events::DB_QUERY && db_body_omitted {
-                ev.attributes.retain(|attr| {
-                    attr.key != canonical_events::DB_QUERY_TEXT && attr.key != "db.statement"
-                });
-            }
-            if ev.name == canonical_events::RPC_REQUEST && rpc_req_body_omitted {
-                ev.attributes.retain(|attr| {
-                    attr.key != canonical_events::RPC_REQUEST_BODY
-                        && !PayloadPolicy::is_suppressed_request_body_or_target_key(&attr.key)
-                });
-            }
-            if ev.name == canonical_events::RPC_RESPONSE && rpc_resp_body_omitted {
-                ev.attributes.retain(|attr| {
-                    attr.key != canonical_events::RPC_RESPONSE_BODY
-                        && !PayloadPolicy::is_suppressed_response_body_or_target_key(&attr.key)
-                });
-            }
+        ev.attributes
+            .retain(|attr| !PayloadPolicy::should_scrub_attribute_bag_key(flags, &attr.key));
+        if local_hdr_omitted {
+            ev.attributes.retain(|attr| {
+                attr.key != canonical_events::HTTP_REQUEST_HEADERS
+                    && attr.key != canonical_events::HTTP_RESPONSE_HEADERS
+            });
+        }
+        if local_body_omitted {
+            ev.attributes.retain(|attr| {
+                !PayloadPolicy::is_suppressed_request_body_or_target_key(&attr.key)
+                    && !PayloadPolicy::is_suppressed_response_body_or_target_key(&attr.key)
+                    && !PayloadPolicy::is_suppressed_db_payload_key(&attr.key)
+                    && attr.key != canonical_events::RPC_REQUEST_BODY
+                    && attr.key != canonical_events::RPC_RESPONSE_BODY
+                    && attr.key != canonical_events::MESSAGING_MESSAGE_BODY
+            });
         }
     }
 
-    // Pass 3: scrub ALL exposed attribute bags — `span.attributes`, `span.resource_attributes`,
-    // `span.instrumentation_scope.attributes`, and `span.links[*].attributes` — including DB/RPC
-    // legacy payload aliases and dedicated recording Targets (`sp_target_req`, `sp_target_resp`,
-    // etc.) so suppressed bytes NEVER leak through Tempo observation responses (R2/R3/R4 P0-04).
-    let flags = crate::payload_policy::ObservationSuppressionFlags {
-        global_suppressed,
-        headers_disabled,
-        req_body_omitted,
-        req_headers_omitted,
-        resp_body_omitted,
-        resp_headers_omitted,
-        db_body_omitted,
-        rpc_req_body_omitted,
-        rpc_resp_body_omitted,
-    };
+    // Pass 3: scrub ALL exposed attribute bags (`attributes`, `resource_attributes`,
+    // `instrumentation_scope`, `links`) and strip internal `__softprobe.omitted.*` flags.
     for bag in [&mut span.attributes, &mut span.resource_attributes] {
-        bag.retain(|attr| !PayloadPolicy::should_scrub_attribute_bag_key(&flags, &attr.key));
+        bag.retain(|attr| {
+            !crate::models::span::is_persisted_omission_attribute(&attr.key)
+                && !PayloadPolicy::should_scrub_attribute_bag_key(flags, &attr.key)
+        });
         for attr in bag.iter_mut() {
             if attr.key == crate::models::span::INSTRUMENTATION_SCOPE_ATTRIBUTE {
                 if let Ok(mut parsed) = serde_json::from_str::<Value>(&attr.value) {
-                    PayloadPolicy::scrub_instrumentation_scope_value(&mut parsed, &flags);
+                    PayloadPolicy::scrub_instrumentation_scope_value(&mut parsed, flags);
                     if let Ok(reencoded) = serde_json::to_string(&parsed) {
                         attr.value = reencoded;
                     }
                 }
             } else if attr.key == crate::models::span::LINKS_ATTRIBUTE {
                 if let Ok(mut parsed) = serde_json::from_str::<Value>(&attr.value) {
-                    PayloadPolicy::scrub_links_value(&mut parsed, &flags);
+                    PayloadPolicy::scrub_links_value(&mut parsed, flags);
                     if let Ok(reencoded) = serde_json::to_string(&parsed) {
                         attr.value = reencoded;
                     }
@@ -850,9 +876,9 @@ fn apply_observation_suppression_to_trace_span(span: &mut TraceSpan) {
         }
     }
     if let Some(scope) = span.instrumentation_scope.as_mut() {
-        PayloadPolicy::scrub_instrumentation_scope_value(scope, &flags);
+        PayloadPolicy::scrub_instrumentation_scope_value(scope, flags);
     }
-    PayloadPolicy::scrub_links_slice(&mut span.links, &flags);
+    PayloadPolicy::scrub_links_slice(&mut span.links, flags);
 }
 
 fn cell_bool(value: &Value) -> Option<bool> {
@@ -2409,6 +2435,63 @@ mod tests {
                 now_ns,
             ),
             None
+        );
+    }
+
+    #[test]
+    fn stage3_summary_row_retains_omission_flags_for_negative_regex_after_scrubbing() {
+        let mut span = TraceSpan {
+            trace_id: "00000000000000000000000000599901".into(),
+            span_id: "0000000000599901".into(),
+            parent_span_id: None,
+            name: "GET /secret".into(),
+            kind: None,
+            service_name: Some("svc".into()),
+            start_time_unix_nano: 1_700_000_000_000_000_000,
+            end_time_unix_nano: Some(1_700_000_001_000_000_000),
+            status_code: None,
+            status_message: None,
+            attributes: vec![TraceAttribute {
+                key: crate::models::span::OMITTED_HTTP_REQ_BODY_ATTRIBUTE.into(),
+                value: "true".into(),
+            }],
+            resource_attributes: vec![TraceAttribute {
+                key: "http.request.body".into(),
+                value: "RESOURCE_SECRET".into(),
+            }],
+            instrumentation_scope: None,
+            // Summary scan omits `events` intentionally (ZERO `events` scan!).
+            events: Vec::new(),
+            links: Vec::new(),
+        };
+        let flags = compute_trace_span_suppression_flags(&span);
+        apply_observation_suppression_to_trace_span_with_flags(&mut span, &flags);
+
+        assert!(
+            span.attributes.is_empty(),
+            "__softprobe.omitted.* must be stripped from output attributes"
+        );
+        assert!(
+            span.resource_attributes.is_empty(),
+            "omitted resource http.request.body must be scrubbed"
+        );
+
+        let neg_res = crate::compat::tempo::traceql::parse_traceql(
+            r#"{ resource.http.request.body !~ "OTHER" }"#,
+        )
+        .unwrap();
+        assert!(
+            !DuckLakeTraceBackend::matches_selector_with_flags(&neg_res, &span, &flags),
+            "Stage 3 !~ on summary row MUST stay false when __softprobe.omitted.http_req_body was set"
+        );
+
+        let probe_internal = crate::compat::tempo::traceql::parse_traceql(
+            r#"{ span.__softprobe.omitted.http_req_body = "true" }"#,
+        )
+        .unwrap();
+        assert!(
+            !DuckLakeTraceBackend::matches_selector_with_flags(&probe_internal, &span, &flags),
+            "Stage 3 MUST block internal __softprobe.* probes"
         );
     }
 }

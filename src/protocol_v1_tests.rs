@@ -115,7 +115,11 @@ mod protocol_v1_tests_body {
     }
 
     fn insert_span_into_duckdb(conn: &Connection, span: &Span) {
-        let attrs_json = serde_json::to_string(&span.attributes).expect("attrs json");
+        let mut persisted_attrs = span.attributes.clone();
+        for key in crate::models::span::compute_event_omission_flags(&span.events) {
+            persisted_attrs.insert(key.to_string(), "true".to_string());
+        }
+        let attrs_json = serde_json::to_string(&persisted_attrs).expect("attrs json");
         let res_json = serde_json::to_string(&span.resource_attributes).expect("res json");
         let events_json = serde_json::to_string(
             &span
@@ -4680,6 +4684,593 @@ columns:
         assert_eq!(
             crate::promotion::extract_manifest_column_names_for_preflight(valid_logs).unwrap(),
             vec!["message_type".to_string()]
+        );
+    }
+
+    /// Codex R5 P0-07 + P1-21:
+    /// 1. Explicit HTTP body summary search MUST have ZERO `events` scan projections in DuckDB
+    ///    `EXPLAIN (FORMAT JSON)` (strictly obeying frozen §1.1!).
+    /// 2. Resource-scoped and mixed `OR` TraceQL selectors (`resource.http.request.body`,
+    ///    `resource.db.statement`, `resource.sp_target_req`, mixed with `span.http.request.body`)
+    ///    MUST exclude globally suppressed AND Event-omitted rows on BOTH summary and full-scan
+    ///    templates via persisted `attributes['__softprobe.omitted.*']`!
+    #[test]
+    fn codex_r5_p0_07_p1_21_zero_events_scan_explain_and_resource_mixed_or_traceql() {
+        let conn = Connection::open_in_memory().expect("duckdb");
+        conn.execute_batch(crate::sql::schema::TRACES_DDL)
+            .expect("traces ddl");
+        let base_ts = 1_764_790_000i64;
+
+        // Row 1: Duplicate-Event omitted AuthorizedRecording
+        let mut r1 = span_at("ses-r5-1", base_ts);
+        r1.trace_id = "00000000000000000000000000500001".to_string();
+        r1.span_id = "0000000000500001".to_string();
+        r1.ingest_provenance = IngestProvenance::AuthorizedRecording;
+        r1.http_request_body = Some("SECRET_DUP_EVENT_REQ".to_string());
+        r1.events.push(SpanEvent {
+            name: canonical_events::HTTP_REQUEST.to_string(),
+            timestamp: r1.timestamp,
+            attributes: HashMap::from([(
+                status_keys::PAYLOAD_OMITTED_REASON.to_string(),
+                "policy_suppressed".to_string(),
+            )]),
+        });
+        insert_span_into_duckdb(&conn, &r1);
+
+        // Row 2: Resource payload + Event-level omission (`http.request` & `db.query` omitted)
+        let mut r2 = span_at("ses-r5-2", base_ts);
+        r2.trace_id = "00000000000000000000000000500002".to_string();
+        r2.span_id = "0000000000500002".to_string();
+        r2.resource_attributes.insert(
+            "http.request.body".to_string(),
+            "RESOURCE_SECRET".to_string(),
+        );
+        r2.resource_attributes
+            .insert("db.statement".to_string(), "RES_DB_SECRET".to_string());
+        r2.resource_attributes
+            .insert("sp_target_req".to_string(), "RES_TARGET_SECRET".to_string());
+        r2.events.push(SpanEvent {
+            name: canonical_events::HTTP_REQUEST.to_string(),
+            timestamp: r2.timestamp,
+            attributes: HashMap::from([(
+                status_keys::PAYLOAD_OMITTED_REASON.to_string(),
+                "policy_suppressed".to_string(),
+            )]),
+        });
+        r2.events.push(SpanEvent {
+            name: canonical_events::DB_QUERY.to_string(),
+            timestamp: r2.timestamp,
+            attributes: HashMap::from([(
+                status_keys::PAYLOAD_OMITTED_REASON.to_string(),
+                "policy_suppressed".to_string(),
+            )]),
+        });
+        insert_span_into_duckdb(&conn, &r2);
+
+        // Row 3: Resource payload + Span-level `payload.capture="disabled"`
+        let mut r3 = span_at("ses-r5-3", base_ts);
+        r3.trace_id = "00000000000000000000000000500003".to_string();
+        r3.span_id = "0000000000500003".to_string();
+        r3.attributes.insert(
+            status_keys::PAYLOAD_CAPTURE.to_string(),
+            status_keys::CAPTURE_DISABLED.to_string(),
+        );
+        r3.resource_attributes.insert(
+            "http.request.body".to_string(),
+            "RESOURCE_SECRET".to_string(),
+        );
+        r3.resource_attributes
+            .insert("db.statement".to_string(), "RES_DB_SECRET".to_string());
+        r3.resource_attributes
+            .insert("sp_target_req".to_string(), "RES_TARGET_SECRET".to_string());
+        insert_span_into_duckdb(&conn, &r3);
+
+        // Row 4: Unsuppressed visible control!
+        let mut r4 = span_at("ses-r5-4", base_ts);
+        r4.trace_id = "00000000000000000000000000500004".to_string();
+        r4.span_id = "0000000000500004".to_string();
+        r4.resource_attributes.insert(
+            "http.request.body".to_string(),
+            "RESOURCE_SECRET".to_string(),
+        );
+        r4.resource_attributes
+            .insert("db.statement".to_string(), "RES_DB_SECRET".to_string());
+        r4.resource_attributes
+            .insert("sp_target_req".to_string(), "RES_TARGET_SECRET".to_string());
+        insert_span_into_duckdb(&conn, &r4);
+
+        conn.execute_batch(
+            "UPDATE traces SET instrumentation_scope = JSON '{\"name\":\"otel-rust\"}'::VARIANT;",
+        )
+        .expect("set scope");
+
+        let start_ns = Some((base_ts - 60) * 1_000_000_000);
+        let end_ns = Some((base_ts + 60) * 1_000_000_000);
+
+        // 1) EXPLAIN (FORMAT JSON) check for explicit HTTP body summary search -> ZERO `events` scans!
+        let body_sel = parse_traceql(r#"{ span.http.request.body = "foo" }"#).expect("body sel");
+        let body_sql = trace_scan_sql(
+            TraceScanParams {
+                tags: &BTreeMap::new(),
+                selector: Some(&body_sel),
+                min_duration_ns: None,
+                max_duration_ns: None,
+                start_ns,
+                end_ns,
+                limit: 10,
+            },
+            None,
+        )
+        .expect("compile body sql");
+        assert!(
+            !body_sql.as_str().contains("events"),
+            "explicit HTTP body summary SQL must NEVER reference `events` (§1.1, R5 P1-21): {}",
+            body_sql.as_str()
+        );
+        let explain_json: String = conn
+            .query_row(
+                &format!("EXPLAIN (FORMAT JSON) {}", body_sql.as_str()),
+                [],
+                |r| r.get(1),
+            )
+            .expect("explain body sql");
+        assert!(
+            !explain_json.contains("\"events\""),
+            "EXPLAIN (FORMAT JSON) for explicit HTTP body summary search MUST have 0 `events` projections: {explain_json}"
+        );
+
+        // 2) Mixed `OR` & pure Resource selectors on BOTH Summary AND Full-scan templates:
+        //    ONLY Row 4 (`0000000000500004`) may match!
+        for q in [
+            r#"{ resource.http.request.body = "RESOURCE_SECRET" || span.http.request.body = "absent" }"#,
+            r#"{ resource.http.request.body = "RESOURCE_SECRET" }"#,
+            r#"{ resource.db.statement = "RES_DB_SECRET" || span.http.request.body = "absent" }"#,
+            r#"{ resource.sp_target_req = "RES_TARGET_SECRET" || span.http.request.body = "absent" }"#,
+            r#"{ (resource.http.request.body = "RESOURCE_SECRET" || span.http.request.body = "absent") && instrumentation.name = "otel-rust" }"#,
+            r#"{ (resource.db.statement = "RES_DB_SECRET" || span.http.request.body = "absent") && instrumentation.name = "otel-rust" }"#,
+            r#"{ (resource.sp_target_req = "RES_TARGET_SECRET" || span.http.request.body = "absent") && instrumentation.name = "otel-rust" }"#,
+        ] {
+            let sel = parse_traceql(q).expect("parse");
+            let sql = trace_scan_sql(
+                TraceScanParams {
+                    tags: &BTreeMap::new(),
+                    selector: Some(&sel),
+                    min_duration_ns: None,
+                    max_duration_ns: None,
+                    start_ns,
+                    end_ns,
+                    limit: 10,
+                },
+                None,
+            )
+            .expect("compile");
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT span_id FROM ({}) sub WHERE sql_matched_filter = TRUE ORDER BY span_id",
+                    sql.as_str()
+                ))
+                .expect("prepare");
+            let matched: Vec<String> = stmt
+                .query_map([], |r| r.get(0))
+                .expect("query")
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(
+                matched,
+                vec!["0000000000500004".to_string()],
+                "query {q} MUST match ONLY unsuppressed Row 4, got {matched:?}"
+            );
+        }
+
+        // 3) Negative Resource regex (`!~`) MUST exclude Row 2 (Event-omitted) and Row 3 (globally suppressed)
+        //    AND internal `__softprobe.omitted.*` keys MUST NEVER be queryable via TraceQL!
+        for blocked_q in [
+            r#"{ span.__softprobe.omitted.http_req_body = "true" }"#,
+            r#"{ span.__softprobe.omitted.http_req_body != "false" }"#,
+            r#"{ .__softprobe.omitted.http_req_body !~ "false" }"#,
+        ] {
+            let sel = parse_traceql(blocked_q).expect("parse blocked");
+            let sql = trace_scan_sql(
+                TraceScanParams {
+                    tags: &BTreeMap::new(),
+                    selector: Some(&sel),
+                    min_duration_ns: None,
+                    max_duration_ns: None,
+                    start_ns,
+                    end_ns,
+                    limit: 10,
+                },
+                None,
+            )
+            .expect("compile blocked");
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT span_id FROM ({}) sub WHERE sql_matched_filter = TRUE ORDER BY span_id",
+                    sql.as_str()
+                ))
+                .expect("prepare");
+            let matched: Vec<String> = stmt
+                .query_map([], |r| r.get(0))
+                .expect("query")
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(
+                matched.is_empty(),
+                "internal omission probe {blocked_q} MUST match 0 rows, got {matched:?}"
+            );
+        }
+        let neg_res_sel =
+            parse_traceql(r#"{ resource.http.request.body !~ "OTHER" }"#).expect("parse neg_res");
+        let neg_res_sql = trace_scan_sql(
+            TraceScanParams {
+                tags: &BTreeMap::new(),
+                selector: Some(&neg_res_sel),
+                min_duration_ns: None,
+                max_duration_ns: None,
+                start_ns,
+                end_ns,
+                limit: 10,
+            },
+            None,
+        )
+        .expect("compile neg_res");
+        let mut neg_stmt = conn
+            .prepare(&format!(
+                "SELECT span_id FROM ({}) sub WHERE sql_matched_filter = TRUE ORDER BY span_id",
+                neg_res_sql.as_str()
+            ))
+            .expect("prepare neg_res");
+        let neg_matched: Vec<String> = neg_stmt
+            .query_map([], |r| r.get(0))
+            .expect("query neg_res")
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            neg_matched,
+            vec!["0000000000500004".to_string()],
+            "negative Resource regex MUST exclude omitted Row 1/Row 2 and suppressed Row 3, got {neg_matched:?}"
+        );
+    }
+
+    /// Codex R5 P0-04: Single-message MQ omission scrubs `messaging.message.body` from Resource/Span
+    /// bags (while preserving independent visible messages in mixed MQ batches), AND non-canonical
+    /// `diagnostic` Events carrying omitted payload aliases (`http.request.body`) are scrubbed across
+    /// ALL observation detail mappers, AND `__softprobe.omitted.*` flags are stripped from output!
+    #[test]
+    fn codex_r5_p0_04_mq_single_omission_and_noncanonical_diagnostic_event_scrubbing() {
+        let cols = vec![
+            "trace_id".to_string(),
+            "span_id".to_string(),
+            "name".to_string(),
+            "start_time".to_string(),
+            "attributes".to_string(),
+            "resource_attributes".to_string(),
+            "events".to_string(),
+        ];
+
+        // Case A: Single omitted MQ Event + Resource `messaging.message.body="MQ_SENTINEL"`
+        let row_mq_single = vec![
+            Value::String("00000000000000000000000000540001".to_string()),
+            Value::String("0000000000540001".to_string()),
+            Value::String("mq.consume".to_string()),
+            Value::String("2026-12-20T12:00:00Z".to_string()),
+            serde_json::json!({ "__softprobe.omitted.mq_body": "true", "keep.k": "ok" }),
+            serde_json::json!({ "messaging.message.body": "MQ_SENTINEL", "service.name": "mq-svc" }),
+            serde_json::json!([
+                { "name": "messaging.message", "attributes": { "payload.omitted_reason": "policy_suppressed" } }
+            ]),
+        ];
+        let d_mq = crate::api::traces::map_span_detail(&cols, &row_mq_single).expect("d_mq");
+        let d_mq_str = serde_json::to_string(&d_mq).unwrap();
+        assert!(
+            !d_mq_str.contains("MQ_SENTINEL"),
+            "leaked MQ_SENTINEL: {d_mq_str}"
+        );
+        assert!(
+            !d_mq_str.contains("__softprobe.omitted"),
+            "leaked internal omitted flag: {d_mq_str}"
+        );
+        assert_eq!(
+            d_mq.attributes.get("keep.k").map(String::as_str),
+            Some("ok")
+        );
+
+        // Case B: Mixed MQ batch (`index=0` visible `"VISIBLE_MQ_0"`, `index=1` omitted) -> Event 0 preserved!
+        let row_mq_mixed = vec![
+            Value::String("00000000000000000000000000540002".to_string()),
+            Value::String("0000000000540002".to_string()),
+            Value::String("mq.batch".to_string()),
+            Value::String("2026-12-20T12:00:00Z".to_string()),
+            serde_json::json!({}),
+            serde_json::json!({}),
+            serde_json::json!([
+                { "name": "messaging.message", "attributes": { "messaging.message.index": "0", "messaging.message.body": "VISIBLE_MQ_0" } },
+                { "name": "messaging.message", "attributes": { "messaging.message.index": "1", "payload.omitted_reason": "policy_suppressed", "messaging.message.body": "SECRET_MQ_1" } }
+            ]),
+        ];
+        let d_mixed = crate::api::traces::map_span_detail(&cols, &row_mq_mixed).expect("d_mixed");
+        let d_mixed_str = serde_json::to_string(&d_mixed).unwrap();
+        assert!(d_mixed_str.contains("VISIBLE_MQ_0"));
+        assert!(!d_mixed_str.contains("SECRET_MQ_1"));
+
+        // Case C: Omitted canonical `http.request` + non-canonical `diagnostic` Event carrying `http.request.body="DIAG_SENTINEL"`
+        let row_diag = vec![
+            Value::String("00000000000000000000000000540003".to_string()),
+            Value::String("0000000000540003".to_string()),
+            Value::String("POST /diag".to_string()),
+            Value::String("2026-12-20T12:00:00Z".to_string()),
+            serde_json::json!({ "__softprobe.omitted.http_req_body": "true" }),
+            serde_json::json!({}),
+            serde_json::json!([
+                { "name": "http.request", "attributes": { "payload.omitted_reason": "policy_suppressed" } },
+                { "name": "diagnostic", "attributes": { "http.request.body": "DIAG_SENTINEL", "diag.note": "keep" } }
+            ]),
+        ];
+        let d_diag = crate::api::traces::map_span_detail(&cols, &row_diag).expect("d_diag");
+        let d_diag_str = serde_json::to_string(&d_diag).unwrap();
+        assert!(
+            !d_diag_str.contains("DIAG_SENTINEL"),
+            "diagnostic Event leaked omitted HTTP body: {d_diag_str}"
+        );
+        assert!(d_diag_str.contains("diag.note"));
+
+        // Same check through `rows_to_objects` (`/v1/telemetry/details`)
+        let obj_cols = vec![
+            "attributes".to_string(),
+            "resource_attributes".to_string(),
+            "events".to_string(),
+        ];
+        let mapped = rows_to_objects(
+            &obj_cols,
+            &[
+                vec![
+                    serde_json::json!({ "__softprobe.omitted.mq_body": "true" }),
+                    serde_json::json!({ "messaging.message.body": "MQ_SENTINEL" }),
+                    serde_json::json!([{ "name": "messaging.message", "attributes": { "payload.omitted_reason": "policy_suppressed" } }]),
+                ],
+                vec![
+                    serde_json::json!({ "__softprobe.omitted.http_req_body": "true" }),
+                    serde_json::json!({}),
+                    serde_json::json!([
+                        { "name": "http.request", "attributes": { "payload.omitted_reason": "policy_suppressed" } },
+                        { "name": "diagnostic", "attributes": { "http.request.body": "DIAG_SENTINEL" } }
+                    ]),
+                ],
+            ],
+        );
+        for (i, obj) in mapped.iter().enumerate() {
+            let s = serde_json::to_string(obj).unwrap();
+            assert!(
+                !s.contains("SENTINEL") && !s.contains("__softprobe.omitted"),
+                "rows_to_objects row {i} leaked: {s}"
+            );
+        }
+    }
+
+    /// Codex R5 P1-20: MQ (`messaging.message`) promotion MUST preserve first-message (`index=0`)
+    /// semantics for both `EventAttribute` and canonical `Attribute` sources!
+    #[test]
+    fn codex_r5_p1_20_mq_promotion_preserves_first_message_index_0_semantics() {
+        let yaml = r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [traces]
+columns:
+  - name: mq_ev_body
+    type: string
+    nullable: true
+    source:
+      from: event_attribute
+      event_name: messaging.message
+      key: messaging.message.body
+  - name: mq_attr_body
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: messaging.message.body
+"#;
+        let crate::promotion::PromotionManifest::TelemetryColumns(manifest) =
+            crate::promotion::parse_promotion_manifest(yaml).expect("parse")
+        else {
+            panic!();
+        };
+        let ev_col = &manifest.columns[0];
+        let attr_col = &manifest.columns[1];
+        let empty = HashMap::new();
+
+        let eval = |events: &[crate::promotion::TelemetryPromotionEvent]| {
+            let row = crate::promotion::TelemetryPromotionRow {
+                provenance: IngestProvenance::Observation,
+                attributes: &empty,
+                resource_attributes: &empty,
+                events,
+                http_request_body: None,
+                http_request_headers: None,
+                http_response_body: None,
+                http_response_headers: None,
+            };
+            (
+                crate::promotion::extract_telemetry_promoted_value(&row, ev_col).unwrap(),
+                crate::promotion::extract_telemetry_promoted_value(&row, attr_col).unwrap(),
+            )
+        };
+
+        // Row 1: index=0 body "A", index=1 omitted -> MUST promote "A"!
+        let case1 = vec![
+            crate::promotion::TelemetryPromotionEvent {
+                name: canonical_events::MESSAGING_MESSAGE.to_string(),
+                attributes: HashMap::from([
+                    ("messaging.message.index".to_string(), "0".to_string()),
+                    ("messaging.message.body".to_string(), "A".to_string()),
+                ]),
+            },
+            crate::promotion::TelemetryPromotionEvent {
+                name: canonical_events::MESSAGING_MESSAGE.to_string(),
+                attributes: HashMap::from([
+                    ("messaging.message.index".to_string(), "1".to_string()),
+                    (
+                        status_keys::PAYLOAD_OMITTED_REASON.to_string(),
+                        "policy".to_string(),
+                    ),
+                ]),
+            },
+        ];
+        assert_eq!(eval(&case1), (Some("A".to_string()), Some("A".to_string())));
+
+        // Row 2: index=0 metadata-only (no omission reason), index=1 body "B" -> MUST promote NULL!
+        let case2 = vec![
+            crate::promotion::TelemetryPromotionEvent {
+                name: canonical_events::MESSAGING_MESSAGE.to_string(),
+                attributes: HashMap::from([(
+                    "messaging.message.index".to_string(),
+                    "0".to_string(),
+                )]),
+            },
+            crate::promotion::TelemetryPromotionEvent {
+                name: canonical_events::MESSAGING_MESSAGE.to_string(),
+                attributes: HashMap::from([
+                    ("messaging.message.index".to_string(), "1".to_string()),
+                    ("messaging.message.body".to_string(), "B".to_string()),
+                ]),
+            },
+        ];
+        assert_eq!(eval(&case2), (None, None));
+
+        // Row 3: index=0 omitted, index=1 body "B" -> MUST promote NULL!
+        let case3 = vec![
+            crate::promotion::TelemetryPromotionEvent {
+                name: canonical_events::MESSAGING_MESSAGE.to_string(),
+                attributes: HashMap::from([
+                    ("messaging.message.index".to_string(), "0".to_string()),
+                    (
+                        status_keys::PAYLOAD_OMITTED_REASON.to_string(),
+                        "policy".to_string(),
+                    ),
+                    ("messaging.message.body".to_string(), "A".to_string()),
+                ]),
+            },
+            crate::promotion::TelemetryPromotionEvent {
+                name: canonical_events::MESSAGING_MESSAGE.to_string(),
+                attributes: HashMap::from([
+                    ("messaging.message.index".to_string(), "1".to_string()),
+                    ("messaging.message.body".to_string(), "B".to_string()),
+                ]),
+            },
+        ];
+        assert_eq!(eval(&case3), (None, None));
+    }
+
+    /// Codex R5 P1-22 (+ P1-18 direct request-side omission): Custom `diagnostic` Event promotion
+    /// sourcing `http.request.body` (and Resource promotion sourcing `http.request.body`) MUST
+    /// obey canonical `http.request` Event omission!
+    #[test]
+    fn codex_r5_p1_22_custom_diagnostic_event_promotion_obeys_canonical_omission() {
+        let yaml = r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [traces]
+columns:
+  - name: diag_req_body
+    type: string
+    nullable: true
+    source:
+      from: event_attribute
+      event_name: diagnostic
+      key: http.request.body
+  - name: res_req_body
+    type: string
+    nullable: true
+    source:
+      from: resource_attribute
+      key: http.request.body
+"#;
+        let crate::promotion::PromotionManifest::TelemetryColumns(manifest) =
+            crate::promotion::parse_promotion_manifest(yaml).expect("parse")
+        else {
+            panic!();
+        };
+        let diag_col = &manifest.columns[0];
+        let res_col = &manifest.columns[1];
+        let empty = HashMap::new();
+        let res_attrs = HashMap::from([(
+            "http.request.body".to_string(),
+            "RESOURCE_REQ_SENTINEL".to_string(),
+        )]);
+
+        let omitted_req_events = vec![
+            crate::promotion::TelemetryPromotionEvent {
+                name: canonical_events::HTTP_REQUEST.to_string(),
+                attributes: HashMap::from([(
+                    status_keys::PAYLOAD_OMITTED_REASON.to_string(),
+                    "policy_suppressed".to_string(),
+                )]),
+            },
+            crate::promotion::TelemetryPromotionEvent {
+                name: "diagnostic".to_string(),
+                attributes: HashMap::from([(
+                    "http.request.body".to_string(),
+                    "DIAG_SENTINEL".to_string(),
+                )]),
+            },
+        ];
+        let row_omitted = crate::promotion::TelemetryPromotionRow {
+            provenance: IngestProvenance::Observation,
+            attributes: &empty,
+            resource_attributes: &res_attrs,
+            events: &omitted_req_events,
+            http_request_body: None,
+            http_request_headers: None,
+            http_response_body: None,
+            http_response_headers: None,
+        };
+        assert_eq!(
+            crate::promotion::extract_telemetry_promoted_value(&row_omitted, diag_col).unwrap(),
+            None,
+            "custom diagnostic Event promotion MUST return NULL when canonical http.request is omitted"
+        );
+        assert_eq!(
+            crate::promotion::extract_telemetry_promoted_value(&row_omitted, res_col).unwrap(),
+            None,
+            "ResourceAttribute http.request.body promotion MUST return NULL when canonical http.request is omitted"
+        );
+
+        // Independent response omission MUST NOT block unsuppressed request-side promotion!
+        let only_resp_omitted = vec![
+            crate::promotion::TelemetryPromotionEvent {
+                name: canonical_events::HTTP_RESPONSE.to_string(),
+                attributes: HashMap::from([(
+                    status_keys::PAYLOAD_OMITTED_REASON.to_string(),
+                    "policy_suppressed".to_string(),
+                )]),
+            },
+            crate::promotion::TelemetryPromotionEvent {
+                name: "diagnostic".to_string(),
+                attributes: HashMap::from([(
+                    "http.request.body".to_string(),
+                    "DIAG_OK".to_string(),
+                )]),
+            },
+        ];
+        let row_resp_only = crate::promotion::TelemetryPromotionRow {
+            provenance: IngestProvenance::Observation,
+            attributes: &empty,
+            resource_attributes: &res_attrs,
+            events: &only_resp_omitted,
+            http_request_body: None,
+            http_request_headers: None,
+            http_response_body: None,
+            http_response_headers: None,
+        };
+        assert_eq!(
+            crate::promotion::extract_telemetry_promoted_value(&row_resp_only, diag_col).unwrap(),
+            Some("DIAG_OK".to_string())
+        );
+        assert_eq!(
+            crate::promotion::extract_telemetry_promoted_value(&row_resp_only, res_col).unwrap(),
+            Some("RESOURCE_REQ_SENTINEL".to_string())
         );
     }
 }

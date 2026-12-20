@@ -151,6 +151,7 @@ pub fn normalize_authorized_recording_span(span: &mut Span) {
     span.ingest_provenance = IngestProvenance::AuthorizedRecording;
     strip_spoofed_provenance_attrs(span);
     span.extract_http_data_from_events();
+    crate::models::span::stamp_event_omission_flags(span);
 }
 
 /// Normalize an `IngestProvenance::Observation` span through Steps 3, 4, and 6 (§4.1.A).
@@ -412,6 +413,7 @@ pub fn normalize_observation_span(span: &mut Span, raw_truncated_span_attrs: &Ha
     enforce_normalized_span_attr_value_caps(&mut span.attributes);
     enforce_normalized_resource_attr_cap(&mut span.resource_attributes);
     enforce_normalized_external_attr_value_caps(&mut span.resource_attributes);
+    crate::models::span::stamp_event_omission_flags(span);
 }
 
 fn strip_spoofed_provenance_attrs(span: &mut Span) {

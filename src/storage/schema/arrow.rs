@@ -628,18 +628,36 @@ fn spans_to_record_batch_inner(
             .collect::<Vec<_>>(),
     ));
 
-    // Build attributes (direct VariantArray for Parquet ingest, or JSON Utf8 otherwise)
+    // Build attributes (direct VariantArray for Parquet ingest, or JSON Utf8 otherwise).
+    // Always preserve & auto-derive trusted `__softprobe.omitted.*` Event-omission flags inside
+    // `traces.attributes` so TraceQL predicates enforce Event-level omission with ZERO `events` scan
+    // (R5 P0-07, R5 P1-21), while stripping all other internal `__softprobe.*` carriers.
+    let persisted_span_attrs: Vec<HashMap<String, String>> = spans
+        .iter()
+        .map(|s| {
+            let mut map: HashMap<String, String> = s
+                .attributes
+                .iter()
+                .filter(|(key, _)| !key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for key in crate::models::span::compute_event_omission_flags(&s.events) {
+                map.insert(key.to_string(), "true".to_string());
+            }
+            map
+        })
+        .collect();
     let attributes_array = if direct_variant {
         let (variant_field, array) = build_span_attributes_variant_array(
-            spans.iter().map(|s| &s.attributes),
+            persisted_span_attrs.iter(),
             spans.len(),
             "attributes",
-            true,
+            false,
         );
         schema_fields[attributes_idx] = variant_field;
         array
     } else {
-        build_span_attributes_array(spans, &attributes_field)?
+        build_string_metadata_array(persisted_span_attrs.iter(), &attributes_field)?
     };
 
     let resource_attributes_idx = schema
@@ -827,26 +845,6 @@ fn spans_to_record_batch_inner(
     Ok(record_batch)
 }
 
-/// Build attributes MAP array for spans (reserved internal carriers excluded).
-fn build_span_attributes_array(
-    spans: &[Span],
-    attributes_field: &arrow::datatypes::FieldRef,
-) -> Result<ArrayRef> {
-    // Internal carriers live in dedicated columns; keep them out of the
-    // user-facing attributes MAP.
-    let filtered: Vec<HashMap<String, String>> = spans
-        .iter()
-        .map(|s| {
-            s.attributes
-                .iter()
-                .filter(|(key, _)| !key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX))
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect()
-        })
-        .collect();
-    build_string_metadata_array(filtered.iter(), attributes_field)
-}
-
 fn variant_number<'m, 'v>(n: &serde_json::Number) -> Variant<'m, 'v> {
     if let Some(i) = n.as_i64() {
         if i as i8 as i64 == i {
@@ -957,7 +955,10 @@ where
     for map in maps {
         let mut obj = builder.new_object();
         for (key, value) in map {
-            if filter_reserved && key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX) {
+            if filter_reserved
+                && key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX)
+                && !crate::models::span::is_persisted_omission_attribute(key)
+            {
                 continue;
             }
             match crate::models::decode_stored_attr(value) {

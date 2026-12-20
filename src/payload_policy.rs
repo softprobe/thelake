@@ -40,7 +40,8 @@ pub enum IngestProvenance {
 }
 
 /// Aggregated two-pass observation payload suppression flags collected across Span capture
-/// attributes and ALL Span Events before scrubbing any Event or attribute bag (R4 P0-04).
+/// attributes, persisted `__softprobe.omitted.*` internal flags, and ALL Span Events before
+/// scrubbing any Event or attribute bag (R4/R5 P0-04).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ObservationSuppressionFlags {
     pub global_suppressed: bool,
@@ -52,6 +53,30 @@ pub struct ObservationSuppressionFlags {
     pub db_body_omitted: bool,
     pub rpc_req_body_omitted: bool,
     pub rpc_resp_body_omitted: bool,
+    pub mq_body_omitted: bool,
+}
+
+impl ObservationSuppressionFlags {
+    /// Merge persisted internal `__softprobe.omitted.*` flags from `attributes` so summary rows
+    /// (which intentionally omit `events`) still enforce full Event-level omission authority
+    /// (R5 P0-07, R5 P1-21).
+    pub fn merge_internal_omission_flag(&mut self, key: &str, value: &str) {
+        if !value.trim().eq_ignore_ascii_case("true") {
+            return;
+        }
+        use crate::models::span::*;
+        match key {
+            OMITTED_HTTP_REQ_BODY_ATTRIBUTE => self.req_body_omitted = true,
+            OMITTED_HTTP_REQ_HEADERS_ATTRIBUTE => self.req_headers_omitted = true,
+            OMITTED_HTTP_RESP_BODY_ATTRIBUTE => self.resp_body_omitted = true,
+            OMITTED_HTTP_RESP_HEADERS_ATTRIBUTE => self.resp_headers_omitted = true,
+            OMITTED_DB_BODY_ATTRIBUTE => self.db_body_omitted = true,
+            OMITTED_RPC_REQ_BODY_ATTRIBUTE => self.rpc_req_body_omitted = true,
+            OMITTED_RPC_RESP_BODY_ATTRIBUTE => self.rpc_resp_body_omitted = true,
+            OMITTED_MQ_BODY_ATTRIBUTE => self.mq_body_omitted = true,
+            _ => {}
+        }
+    }
 }
 
 impl IngestProvenance {
@@ -356,6 +381,9 @@ impl PayloadPolicy {
         if flags.rpc_resp_body_omitted && Self::is_suppressed_rpc_response_payload_key(key) {
             return true;
         }
+        if flags.mq_body_omitted && key == canonical_events::MESSAGING_MESSAGE_BODY {
+            return true;
+        }
         false
     }
 
@@ -565,7 +593,8 @@ impl PayloadPolicy {
             .strip_prefix("event.")
             .or_else(|| key.strip_prefix("link."))
         {
-            if Self::is_legacy_payload_attribute(rest)
+            if rest.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX)
+                || Self::is_legacy_payload_attribute(rest)
                 || Self::is_unauthorized_target_attribute(rest)
                 || Self::is_payload_status_key(rest)
                 || Self::EXTRA_BLOCKED_TAG_KEYS.contains(&rest)

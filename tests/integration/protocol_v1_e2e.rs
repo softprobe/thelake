@@ -2904,6 +2904,13 @@ CREATE TRIGGER trg_fail_catalog_register
                                     "attributes": [
                                         { "key": "payload.omitted_reason", "value": { "stringValue": "policy_suppressed" } }
                                     ]
+                                },
+                                {
+                                    "name": "diagnostic",
+                                    "timeUnixNano": (now_ns + 4_400_000).to_string(),
+                                    "attributes": [
+                                        { "key": "http.request.body", "value": { "stringValue": "SECRET_DIAG_EVENT_REQ" } }
+                                    ]
                                 }
                             ]
                         }]
@@ -2950,8 +2957,8 @@ CREATE TRIGGER trg_fail_catalog_register
             assert_eq!(tempo_resp.status(), StatusCode::OK);
             let tempo_body = read_json(tempo_resp).await.to_string();
             assert!(
-                !tempo_body.contains("SECRET_"),
-                "Tempo /api/traces/{trace_id} leaked suppressed Target bytes: {tempo_body}"
+                !tempo_body.contains("SECRET_") && !tempo_body.contains("__softprobe.omitted"),
+                "Tempo /api/traces/{trace_id} leaked suppressed Target or internal flag: {tempo_body}"
             );
 
             let mut api_req = Request::builder()
@@ -2972,8 +2979,8 @@ CREATE TRIGGER trg_fail_catalog_register
             assert_eq!(api_resp.status(), StatusCode::OK);
             let api_body = read_json(api_resp).await.to_string();
             assert!(
-                !api_body.contains("SECRET_"),
-                "/v1/traces/{trace_id} leaked suppressed Target bytes: {api_body}"
+                !api_body.contains("SECRET_") && !api_body.contains("__softprobe.omitted"),
+                "/v1/traces/{trace_id} leaked suppressed Target or internal flag: {api_body}"
             );
 
             let mut ses_req = Request::builder()
@@ -2994,17 +3001,19 @@ CREATE TRIGGER trg_fail_catalog_register
             assert_eq!(ses_resp.status(), StatusCode::OK);
             let ses_body = read_json(ses_resp).await.to_string();
             assert!(
-                !ses_body.contains("SECRET_"),
-                "/v1/sessions/{session_id} leaked suppressed Target bytes: {ses_body}"
+                !ses_body.contains("SECRET_") && !ses_body.contains("__softprobe.omitted"),
+                "/v1/sessions/{session_id} leaked suppressed Target or internal flag: {ses_body}"
             );
         }
 
-        // Codex R4 NEW P0-07 E2E: Real Tempo `/api/search` MUST return 0 matches on BOTH positive
-        // and negative HTTP request-body predicates for `trace_dup_res` (side-specific Event-level
-        // `payload.omitted_reason`), while raw DuckLake recording storage stays 100% lossless!
+        // Codex R4/R5 P0-07 + P1-21 E2E: Real Tempo `/api/search` MUST return 0 matches on
+        // positive/negative HTTP request-body predicates, Resource-scoped predicates, AND mixed
+        // Resource/Span `OR` selectors for `trace_dup_res` — with ZERO `events` scans!
         for raw_q in [
             r#"{ span.http.request.body = "SECRET_DUP_EVENT_REQ" }"#,
             r#"{ span.http.request.body != "other" }"#,
+            r#"{ resource.sp_target_req = "SECRET_RESOURCE_TARGET_REQ" || span.http.request.body = "absent" }"#,
+            r#"{ resource.db.statement = "SECRET_RESOURCE_DB_STMT" }"#,
         ] {
             let encoded_q = raw_q
                 .replace('{', "%7B")
@@ -3012,7 +3021,8 @@ CREATE TRIGGER trg_fail_catalog_register
                 .replace(' ', "%20")
                 .replace('"', "%22")
                 .replace('!', "%21")
-                .replace('=', "%3D");
+                .replace('=', "%3D")
+                .replace('|', "%7C");
             let mut search_req = Request::builder()
                 .method("GET")
                 .uri(format!(
