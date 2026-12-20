@@ -200,6 +200,43 @@ pub(crate) static CACHE_HTTPFS_CONFIG_WARNED: Lazy<AtomicBool> =
 /// a failure instead of hanging startup.
 const SLOT_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_STALE_INLINED_RETRIES: usize = 5;
+
+fn first_line_is_stale_ducklake_inlined_error(message: &str) -> bool {
+    let head = message.trim_start().lines().next().unwrap_or("");
+    head.starts_with("Catalog Error: Failed to read inlined data from DuckLake")
+        || head.starts_with("Invalid Error: Failed to read inlined data from DuckLake")
+}
+
+/// Classify transient DuckLake stale-attachment inlined-data errors caused by a concurrent
+/// `ducklake_flush_inlined_data` / `ducklake_expire_snapshots` pass dropping superseded
+/// `ducklake_inlined_data_<table_id>_<schema_version>` tables while a pooled DuckDB connection
+/// still caches the older catalog metadata.
+///
+/// Matches ONLY genuine DuckDB/DuckLake inlined-data reader errors anchored to the first line
+/// of the DuckDB cause so caller-supplied literals or real Fail-Closed preflight failures NEVER
+/// match.
+pub(crate) fn is_stale_ducklake_inlined_data_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if let Some(ddb) = cause.downcast_ref::<duckdb::Error>() {
+            return first_line_is_stale_ducklake_inlined_error(&ddb.to_string());
+        }
+        first_line_is_stale_ducklake_inlined_error(&cause.to_string())
+    })
+}
+
+fn writer_conn_needs_rebuild(err: &anyhow::Error) -> bool {
+    is_stale_ducklake_inlined_data_error(err)
+        || err.chain().any(|cause| {
+            let msg = cause.to_string();
+            let head = msg.trim_start().lines().next().unwrap_or("");
+            head.starts_with("FATAL Error") || head.starts_with("INTERNAL Error")
+        })
+}
+
+fn stale_inlined_retry_backoff(attempt: usize) -> Duration {
+    Duration::from_millis(25u64.saturating_mul(1u64 << attempt.min(3)))
+}
 
 fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -292,14 +329,17 @@ impl CatalogPool {
         let writers = if lanes.writer_pool || reset.is_some() {
             let opened = WriterPool::open(config, &access)?;
             if let Some(reset) = &reset {
-                opened
-                    .with_conn_blocking(|conn| DuckLakeWriter::reset_lake(conn, &scope, reset))?;
+                opened.with_conn_blocking(config, &access, |conn| {
+                    DuckLakeWriter::reset_lake(conn, &scope, reset)
+                })?;
                 opened.clear_ready();
                 for table_name in ["traces", "logs"] {
                     opened.mark_table_ready(table_name);
                 }
             }
-            opened.with_conn_blocking(|conn| DuckLakeWriter::ensure_shared_schema(conn, &scope))?;
+            opened.with_conn_retrying_stale_inlined_blocking(config, &access, |conn| {
+                DuckLakeWriter::ensure_shared_schema(conn, &scope)
+            })?;
             if lanes.writer_pool {
                 opened
             } else {
@@ -307,10 +347,37 @@ impl CatalogPool {
             }
         } else {
             // Even read-only/maintenance pools must fail closed on unupgraded existing catalogs.
-            let preflight_conn = DuckLakeSessionFactory::new(config)
-                .open(&access, DuckLakeSessionKind::Maintenance)?;
-            DuckLakeSessionFactory::new(config).attach(&preflight_conn, &access)?;
-            DuckLakeWriter::verify_existing_traces_preflight(&preflight_conn, &scope)?;
+            // Retry with a fresh catalog attachment ONLY on transient DuckLake stale-inlined-table
+            // disappearance during concurrent startup maintenance flushes.
+            let mut last_err = None;
+            for attempt in 0..MAX_STALE_INLINED_RETRIES {
+                let factory = DuckLakeSessionFactory::new(config);
+                let preflight_conn = factory.open(&access, DuckLakeSessionKind::Maintenance)?;
+                factory.attach(&preflight_conn, &access)?;
+                match DuckLakeWriter::verify_existing_traces_preflight(&preflight_conn, &scope) {
+                    Ok(()) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(err)
+                        if is_stale_ducklake_inlined_data_error(&err)
+                            && attempt + 1 < MAX_STALE_INLINED_RETRIES =>
+                    {
+                        tracing::warn!(
+                            attempt = attempt + 1,
+                            max_attempts = MAX_STALE_INLINED_RETRIES,
+                            error = %err,
+                            "DuckLake read-only startup preflight hit stale inlined-data table; reattaching fresh snapshot and retrying"
+                        );
+                        std::thread::sleep(stale_inlined_retry_backoff(attempt));
+                        last_err = Some(err);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            if let Some(err) = last_err {
+                return Err(err);
+            }
             WriterPool::empty()
         };
         let maintenance = if lanes.maintenance_lane {
@@ -449,7 +516,33 @@ impl CatalogPool {
         let pool = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            pool.writers.with_conn_blocking(f)
+            pool.writers
+                .with_conn_blocking(&pool.config, &pool.access, f)
+        })
+        .await
+        .map_err(|error| anyhow!("DuckLake writer blocking task join failed: {error}"))?
+    }
+
+    /// Execute an idempotent writer operation (e.g. clean-catalog preflight, `ensure_table`,
+    /// additive promotion `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`) with bounded rebuild+retry
+    /// strictly when DuckLake surfaces a transient stale-inlined-data error from concurrent
+    /// maintenance flushes. All deterministic/fail-closed errors propagate immediately on attempt 0.
+    pub(crate) async fn with_writer_retrying_stale_inlined<R: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl Fn(&Connection) -> Result<R> + Send + 'static,
+    ) -> Result<R> {
+        if self.writers.conns.is_empty() {
+            bail!("DuckLake writer pool is empty");
+        }
+        let permit = Arc::clone(&self.writers.permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow!("DuckLake writer pool closed"))?;
+        let pool = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            pool.writers
+                .with_conn_retrying_stale_inlined_blocking(&pool.config, &pool.access, f)
         })
         .await
         .map_err(|error| anyhow!("DuckLake writer blocking task join failed: {error}"))?
@@ -639,7 +732,16 @@ impl WriterPool {
         })
     }
 
-    fn with_conn_blocking<R>(&self, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
+    fn rebuild_slot(slot: &mut Connection, config: &Config, access: &DuckLakeAccess) -> Result<()> {
+        let factory = DuckLakeSessionFactory::new(config);
+        let fresh = factory.open(access, DuckLakeSessionKind::Writer)?;
+        factory.attach(&fresh, access)?;
+        DuckLakeWriter::ensure_schema_for(&fresh, access.physical_scope())?;
+        *slot = fresh;
+        Ok(())
+    }
+
+    fn checkout_slot(&self) -> Result<MutexGuard<'_, Connection>> {
         let n = self.conns.len();
         if n == 0 {
             return Err(anyhow!("DuckLake writer pool is empty"));
@@ -648,13 +750,79 @@ impl WriterPool {
         for i in 0..n {
             let idx = (start + i) % n;
             if let Ok(guard) = self.conns[idx].try_lock() {
-                return f(&guard);
+                return Ok(guard);
             }
         }
-        let guard = self.conns[start]
+        self.conns[start]
             .lock()
-            .map_err(|_| anyhow!("DuckLake writer connection lock poisoned"))?;
-        f(&guard)
+            .map_err(|_| anyhow!("DuckLake writer connection lock poisoned"))
+    }
+
+    fn with_conn_blocking<R>(
+        &self,
+        config: &Config,
+        access: &DuckLakeAccess,
+        f: impl FnOnce(&Connection) -> Result<R>,
+    ) -> Result<R> {
+        let mut guard = self.checkout_slot()?;
+        let res = f(&guard);
+        if let Err(err) = &res {
+            if writer_conn_needs_rebuild(err) {
+                if let Err(rebuild_err) = Self::rebuild_slot(&mut guard, config, access) {
+                    tracing::warn!(
+                        error = %rebuild_err,
+                        trigger = %err,
+                        "DuckLake writer slot rebuild failed after stale/fatal error"
+                    );
+                } else {
+                    tracing::info!(
+                        trigger = %err,
+                        "DuckLake writer slot rebuilt its connection after stale/fatal error"
+                    );
+                }
+            }
+        }
+        res
+    }
+
+    fn with_conn_retrying_stale_inlined_blocking<R>(
+        &self,
+        config: &Config,
+        access: &DuckLakeAccess,
+        f: impl Fn(&Connection) -> Result<R>,
+    ) -> Result<R> {
+        let mut guard = self.checkout_slot()?;
+        for attempt in 0..MAX_STALE_INLINED_RETRIES {
+            match f(&guard) {
+                Ok(val) => return Ok(val),
+                Err(err)
+                    if is_stale_ducklake_inlined_data_error(&err)
+                        && attempt + 1 < MAX_STALE_INLINED_RETRIES =>
+                {
+                    tracing::warn!(
+                        attempt = attempt + 1,
+                        max_attempts = MAX_STALE_INLINED_RETRIES,
+                        error = %err,
+                        "DuckLake writer slot hit stale inlined-data table; rebuilding fresh catalog attachment and retrying"
+                    );
+                    if let Err(rebuild_err) = Self::rebuild_slot(&mut guard, config, access) {
+                        tracing::warn!(
+                            error = %rebuild_err,
+                            "DuckLake writer slot rebuild failed during stale-inlined retry"
+                        );
+                        return Err(err);
+                    }
+                    std::thread::sleep(stale_inlined_retry_backoff(attempt));
+                }
+                Err(err) => {
+                    if writer_conn_needs_rebuild(&err) {
+                        let _ = Self::rebuild_slot(&mut guard, config, access);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        unreachable!("loop returns on final attempt")
     }
 
     fn is_table_ready(&self, table_name: &str) -> bool {
@@ -1437,5 +1605,59 @@ mod tests {
             "CatalogPool::drop must interrupt active query workers promptly, took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn stale_ducklake_inlined_data_classifier_matches_exact_inlined_errors_only() {
+        let pg_copy_err = duckdb::Error::DuckDBFailure(
+            duckdb::ffi::Error {
+                code: duckdb::ffi::ErrorCode::Unknown,
+                extended_code: 1,
+            },
+            Some(
+                "Invalid Error: Failed to read inlined data from DuckLake: Failed to prepare COPY:\n\
+                 ERROR: relation \"softprobe.ducklake_inlined_data_2_2\" does not exist"
+                    .to_string(),
+            ),
+        );
+        let wrapped_preflight = anyhow::Error::new(pg_copy_err).context(
+            "clean-catalog startup preflight failed validating ingest_provenance values on softprobe.softprobe.traces",
+        );
+        assert!(is_stale_ducklake_inlined_data_error(&wrapped_preflight));
+
+        let catalog_err = duckdb::Error::DuckDBFailure(
+            duckdb::ffi::Error {
+                code: duckdb::ffi::ErrorCode::Unknown,
+                extended_code: 1,
+            },
+            Some(
+                "Catalog Error: Failed to read inlined data from DuckLake: Table with name ducklake_inlined_data_28_28 does not exist!"
+                    .to_string(),
+            ),
+        );
+        let wrapped_plan =
+            anyhow::Error::new(catalog_err).context("could not plan fact scan: Catalog Error");
+        assert!(is_stale_ducklake_inlined_data_error(&wrapped_plan));
+
+        // Deterministic Fail-Closed preflight errors and caller-literal errors MUST NOT match.
+        for non_retryable in [
+            anyhow!(
+                "clean-catalog startup preflight failed for softprobe.traces: missing control marker softprobe_schema_version='telemetry.v1'"
+            ),
+            anyhow!(
+                "clean-catalog startup preflight failed for softprobe.traces: column 'ingest_provenance' is nullable (expected VARCHAR NOT NULL)"
+            ),
+            anyhow!(
+                "clean-catalog startup preflight failed for softprobe.traces: found 3 row(s) with NULL or invalid ingest_provenance"
+            ),
+            anyhow!(
+                "Catalog Error: Table with name upstream does not exist!\nLINE 1: SELECT 'Invalid Error: Failed to read inlined data from DuckLake'"
+            ),
+        ] {
+            assert!(
+                !is_stale_ducklake_inlined_data_error(&non_retryable),
+                "must NOT classify deterministic error as stale inlined-data error: {non_retryable}"
+            );
+        }
     }
 }

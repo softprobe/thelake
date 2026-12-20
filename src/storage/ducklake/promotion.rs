@@ -44,7 +44,7 @@ impl DuckLakeWriter {
         let ddls = telemetry_column_add_ddls(&prefix, spec).map_err(anyhow::Error::new)?;
         let spec_cloned = spec.clone();
         self.pool
-            .with_writer(move |conn| {
+            .with_writer_retrying_stale_inlined(move |conn| {
                 super::attach::with_scope_ddl_lock(&scope, |_pg_tx| {
                     for table in &spec_cloned.target.tables {
                         let table_name = match table {
@@ -88,7 +88,7 @@ impl DuckLakeWriter {
                     }
                     Ok(())
                 })?;
-                Ok(ddls)
+                Ok(ddls.clone())
             })
             .await
     }
@@ -110,16 +110,19 @@ impl DuckLakeWriter {
         let ddls = business_table_create_ddls(&prefix, spec)
             .map_err(|err| anyhow!("business table promotion validation failed: {err}"))?;
         self.pool
-            .with_writer(move |conn| {
+            .with_writer_retrying_stale_inlined(move |conn| {
                 super::attach::with_scope_ddl_lock(&scope, |_pg_tx| {
                     for ddl in &ddls {
                         conn.execute_batch(ddl).map_err(|err| {
-                            anyhow!("business table promotion failed with prefix {prefix}: {err}")
+                            let msg = err.to_string();
+                            anyhow::Error::new(err).context(format!(
+                                "business table promotion failed with prefix {prefix}: {msg}"
+                            ))
                         })?;
                     }
                     Ok(())
                 })?;
-                Ok(ddls)
+                Ok(ddls.clone())
             })
             .await
     }

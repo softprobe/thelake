@@ -20,8 +20,8 @@ pub(crate) mod workspace_views;
 mod writer;
 
 pub(crate) use catalog_pool::{
-    CancelOnDrop, CatalogPool, CatalogPoolLanes, DevReset, QueryCaller, QueryCancelToken,
-    QuerySession, QuerySlot, QUERY_CANCELLED_MESSAGE,
+    is_stale_ducklake_inlined_data_error, CancelOnDrop, CatalogPool, CatalogPoolLanes, DevReset,
+    QueryCaller, QueryCancelToken, QuerySession, QuerySlot, QUERY_CANCELLED_MESSAGE,
 };
 pub(crate) use physical_scope::{
     DuckLakeAccess, PhysicalScope, SharedScopeError, SharedScopeErrorCode, WorkspaceBinding,

@@ -269,6 +269,22 @@ fn poison_kind(message: &str) -> Poison {
     Poison::None
 }
 
+fn poison_kind_err(err: &anyhow::Error) -> Poison {
+    let direct = poison_kind(&err.to_string());
+    if direct != Poison::None {
+        return direct;
+    }
+    for cause in err.chain() {
+        if let Some(ddb) = cause.downcast_ref::<duckdb::Error>() {
+            let k = poison_kind(&ddb.to_string());
+            if k != Poison::None {
+                return k;
+            }
+        }
+    }
+    Poison::None
+}
+
 fn recover_slot(core: &DuckDBCore, slot: &mut QuerySlot, caller: &QueryCaller) -> bool {
     match slot.recover(caller) {
         Ok(()) => {
@@ -718,24 +734,47 @@ fn run_query_job(
     let mut gate_elapsed = timed.gate_elapsed;
     let mut run_elapsed = timed.run_elapsed;
     if let Err(err) = &result {
-        let kind = poison_kind(&err.to_string());
+        let kind = poison_kind_err(err);
         if kind != Poison::None {
-            // This slot's in-memory database is dead; every future statement
-            // would fail with the same FATAL error. Rebuild before touching
-            // the next request.
-            if recover_slot(core, slot, caller)
-                && kind == Poison::Collateral
-                && !cancel_token.is_cancelled()
-            {
+            let max_collateral_retries =
+                if crate::storage::ducklake::is_stale_ducklake_inlined_data_error(err) {
+                    3
+                } else {
+                    1
+                };
+            // This slot's in-memory database is dead or its DuckLake catalog attachment
+            // points at a superseded inlined-data table. Rebuild before retrying or handing
+            // the slot to the next request.
+            for attempt in 0..max_collateral_retries {
+                if !recover_slot(core, slot, caller)
+                    || kind != Poison::Collateral
+                    || cancel_token.is_cancelled()
+                {
+                    break;
+                }
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(25 * attempt as u64));
+                    if cancel_token.is_cancelled() {
+                        break;
+                    }
+                }
                 timed = core.execute_on_slot_cancellable(slot, sql, read_only, cancel_token);
                 result = timed.result;
                 gate_elapsed = timed.gate_elapsed;
                 run_elapsed = timed.run_elapsed;
-                if let Err(retry_err) = &result {
-                    if poison_kind(&retry_err.to_string()) != Poison::None {
-                        // The retry poisoned the fresh connection too; rebuild
-                        // again so the next request does not inherit a dead one.
-                        recover_slot(core, slot, caller);
+                match &result {
+                    Ok(_) => break,
+                    Err(retry_err) => {
+                        let retry_kind = poison_kind_err(retry_err);
+                        if retry_kind == Poison::None {
+                            break;
+                        }
+                        if attempt + 1 >= max_collateral_retries || retry_kind != Poison::Collateral
+                        {
+                            // Rebuild so the next request does not inherit a poisoned slot.
+                            recover_slot(core, slot, caller);
+                            break;
+                        }
                     }
                 }
             }

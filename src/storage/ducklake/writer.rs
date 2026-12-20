@@ -566,16 +566,18 @@ impl DuckLakeWriter {
         let invalid_sql =
             crate::sql::ducklake::traces_invalid_provenance_count_sql(qualified_table);
         let mut stmt = crate::sql::prepare_checked(conn, &invalid_sql).map_err(|err| {
-            anyhow!(
+            let msg = err.to_string();
+            err.context(format!(
                 "clean-catalog startup preflight failed planning checked ingest_provenance scan on \
-                 {qualified_table}: {err}"
-            )
+                 {qualified_table}: {msg}"
+            ))
         })?;
         let invalid_rows: i64 = stmt.query_row([], |row| row.get(0)).map_err(|err| {
-            anyhow!(
+            let msg = err.to_string();
+            anyhow::Error::new(err).context(format!(
                 "clean-catalog startup preflight failed validating ingest_provenance values on \
-                 {qualified_table}: {err}"
-            )
+                 {qualified_table}: {msg}"
+            ))
         })?;
         if invalid_rows > 0 {
             return Err(anyhow!(
@@ -764,7 +766,7 @@ impl DuckLakeWriter {
         let scope = self.physical_scope().clone();
         let table_name_owned = table_name.to_string();
         self.pool
-            .with_writer(move |conn| {
+            .with_writer_retrying_stale_inlined(move |conn| {
                 Self::ensure_table_with_conn(conn, &scope, &table_name_owned, None)
             })
             .await?;
@@ -832,7 +834,7 @@ impl DuckLakeWriter {
             if !pool.is_table_ready(table_name) {
                 let scope = scope.clone();
                 let table_name_owned = table_name.to_string();
-                pool.with_writer(move |conn| {
+                pool.with_writer_retrying_stale_inlined(move |conn| {
                     Self::ensure_table_with_conn(conn, &scope, &table_name_owned, Some(&schema))
                 })
                 .await?;

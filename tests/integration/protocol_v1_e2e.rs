@@ -3540,4 +3540,190 @@ CREATE TRIGGER trg_fail_catalog_register
             }
         );
     }
+
+    #[tokio::test]
+    async fn promotion_apply_with_writer_pool_4_and_concurrent_inlined_flush_never_returns_503() {
+        let pg = pg_connect().await;
+        let suffix = Uuid::new_v4().simple().to_string();
+        let schema = format!("v1_inlined_{}", &suffix[..8]);
+        let temp = TempDir::new().expect("tempdir");
+        let mut config = base_config(&temp, &schema, WorkspaceScopeMode::Isolated);
+        // Production defaults that trigger DuckLake inlined tables + 4 pooled writer connections.
+        config.ducklake.writer_pool_size = 4;
+        config.ducklake.data_inlining_row_limit = Some(500);
+        config.maintenance.enabled = true;
+        config.maintenance.metadata_enabled = true;
+        config.maintenance.reader_safety_grace_seconds = 0;
+
+        let workspace_id = Uuid::new_v4().to_string();
+        let (router, state) = create_router(Arc::new(config.clone()), None)
+            .await
+            .expect("router");
+        state
+            .workspaces
+            .provision_scope(ScopeProvisioningRequest {
+                scope_id: workspace_id.clone(),
+                metadata_schema: schema.clone(),
+                data_path: config.ducklake.data_path.clone(),
+            })
+            .await
+            .expect("provision");
+
+        // 1) Ingest one small Observation span so `traces` + initial inlined table exist.
+        let seed_otlp = json!({
+            "resourceSpans": [{
+                "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "svc-g2-pool4" } }] },
+                "scopeSpans": [{
+                    "spans": [{
+                        "traceId": "44444444444444444444444444444444",
+                        "spanId": "4444444444444444",
+                        "name": "GET /seed",
+                        "kind": 2,
+                        "startTimeUnixNano": "1734681600000000000",
+                        "endTimeUnixNano": "1734681600010000000",
+                        "attributes": [{ "key": "session.id", "value": { "stringValue": "ses-pool4-seed" } }]
+                    }]
+                }]
+            }]
+        });
+        let seed_req = decode_otlp_traces_json(&serde_json::to_vec(&seed_otlp).unwrap()).unwrap();
+        let (seed_spans, _) = decode_and_normalize_otlp_traces(
+            seed_req,
+            &workspace_id,
+            None,
+            None,
+            &[],
+            IngestProvenance::Observation,
+        )
+        .unwrap();
+        state
+            .workspace_for_id(&workspace_id)
+            .await
+            .expect("ws")
+            .ingest()
+            .add_spans(seed_spans, 256)
+            .await
+            .expect("ingest seed span");
+
+        // 2) Apply a multi-column promotion (20 columns including `db_operation`) just like
+        //    startup `softprobe-promotion.yaml`, bumping schema_version & generating many
+        //    `ducklake_inlined_data_*` tables in PostgreSQL.
+        let mut bulk_yaml = String::from(
+            "specVersion: softprobe.promotion.v1\ntarget:\n  kind: telemetry_columns\n  tables: [traces]\ncolumns:\n  - name: db_operation\n    type: string\n    nullable: true\n    source:\n      from: attribute\n      key: db.operation.name\n",
+        );
+        for idx in 0..20 {
+            bulk_yaml.push_str(&format!(
+                "  - name: startup_promo_{idx}\n    type: string\n    nullable: true\n    source:\n      from: attribute\n      key: startup.promo.{idx}\n"
+            ));
+        }
+        let mut bulk_req = Request::builder()
+            .method("POST")
+            .uri("/v1/promotions/apply")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "manifestYaml": bulk_yaml }).to_string()))
+            .unwrap();
+        bulk_req.extensions_mut().insert(mock_auth(&workspace_id));
+        let bulk_resp = router.clone().oneshot(bulk_req).await.unwrap();
+        assert_eq!(bulk_resp.status(), StatusCode::OK);
+
+        let count_inlined_sql = include_str!("../fixtures/pg_count_inlined_data_tables.sql")
+            .replace("{{schema}}", &schema);
+        let inlined_before: i64 = pg
+            .query_one(&count_inlined_sql, &[])
+            .await
+            .expect("count inlined tables before maintenance")
+            .get(0);
+        assert!(
+            inlined_before >= 15,
+            "expected >=15 ducklake_inlined_data_* tables before maintenance, got {inlined_before}"
+        );
+
+        // 3) Run maintenance (`ducklake_flush_inlined_data` + `ducklake_expire_snapshots` +
+        //    `ducklake_cleanup_old_files`) CONCURRENTLY with immediate `POST /v1/promotions/apply`
+        //    requests across all 4 writer slots!
+        let maintenance = state
+            .workspaces
+            .maintenance_engine()
+            .await
+            .expect("maintenance engine");
+        let maint_task = tokio::spawn(async move { maintenance.run_pass().await });
+
+        let mut apply_tasks = Vec::new();
+        for col in [
+            "ws_custom_tier",
+            "ws_custom_region",
+            "ws_custom_env",
+            "ws_custom_plan",
+        ] {
+            let r = router.clone();
+            let ws_id = workspace_id.clone();
+            apply_tasks.push(tokio::spawn(async move {
+                let yaml = format!(
+                    "specVersion: softprobe.promotion.v1\ntarget:\n  kind: telemetry_columns\n  tables: [traces]\ncolumns:\n  - name: {col}\n    type: string\n    nullable: true\n    source:\n      from: attribute\n      key: custom.{col}\n"
+                );
+                let mut req = Request::builder()
+                    .method("POST")
+                    .uri("/v1/promotions/apply")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "manifestYaml": yaml }).to_string()))
+                    .unwrap();
+                req.extensions_mut().insert(mock_auth(&ws_id));
+                let resp = r.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let body = read_json(resp).await;
+                (col, status, body)
+            }));
+        }
+
+        maint_task
+            .await
+            .expect("join maintenance")
+            .expect("maintenance pass must succeed");
+        for task in apply_tasks {
+            let (col, status, body) = task.await.expect("join apply task");
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "immediate POST /v1/promotions/apply for {col} must NEVER return 503 during concurrent inlined-table cleanup: {body}"
+            );
+            assert_eq!(
+                body["applied"], true,
+                "expected applied=true for {col}: {body}"
+            );
+        }
+
+        let inlined_after: i64 = pg
+            .query_one(&count_inlined_sql, &[])
+            .await
+            .expect("count inlined tables after maintenance")
+            .get(0);
+        assert!(
+            inlined_after < inlined_before,
+            "expected maintenance to drop superseded inlined tables ({inlined_before} -> {inlined_after})"
+        );
+
+        // 4) Negative control: real invalid `ingest_provenance` rows MUST still fail closed!
+        drop(router);
+        drop(state);
+        {
+            let conn = open_attached_warehouse(
+                POSTGRES_DSN,
+                &config.ducklake.data_path,
+                &schema,
+                Some(500),
+            );
+            let corrupt_sql = include_str!("../fixtures/pg_corrupt_trace_provenance.sql")
+                .replace("{{from_ts}}", "2024-12-19 00:00:00")
+                .replace("{{to_ts}}", "2024-12-21 00:00:00")
+                .replace("{{span_id}}", "4444444444444444");
+            conn.execute_batch(&corrupt_sql)
+                .expect("corrupt provenance value for fail-closed negative control");
+        }
+        open_fresh_workspace_expect_err(
+            &config,
+            &workspace_id,
+            "NULL or invalid ingest_provenance",
+        )
+        .await;
+    }
 }
