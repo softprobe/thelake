@@ -725,14 +725,17 @@ fn span_status_code_sql() -> String {
 }
 
 fn persisted_status_code_numeric_sql(value: &str) -> String {
-    let trimmed = format!("TRIM(CAST({value} AS VARCHAR))");
+    // R9 P2-08: Reuse the exact 25-codepoint Rust `str::trim()` SQL helper (`sql_trim_ws`) and
+    // require ASCII characters before `UPPER(...)` so `"\tError\n"` -> 2 and `"unſet"` -> NULL
+    // match Rust `canonical_status_code` 100% identically!
+    let trimmed = crate::sql::sql_trim_ws(&format!("CAST({value} AS VARCHAR)"));
     let mappings = PERSISTED_OTLP_STATUS_CODES
         .iter()
         .map(|(name, code)| format!("WHEN {} THEN {code}", sql_string_literal(name)))
         .collect::<Vec<_>>()
         .join(" ");
     format!(
-        "CASE UPPER({trimmed}) {mappings} ELSE CASE WHEN regexp_matches({trimmed}, '^[+-]?[0-9]+$') THEN TRY_CAST({trimmed} AS BIGINT) ELSE NULL END END"
+        "CASE WHEN regexp_matches({trimmed}, '^[A-Za-z0-9_+-]+$') THEN CASE UPPER({trimmed}) {mappings} ELSE CASE WHEN regexp_matches({trimmed}, '^[+-]?[0-9]+$') THEN TRY_CAST({trimmed} AS BIGINT) ELSE NULL END END ELSE NULL END"
     )
 }
 
@@ -1407,7 +1410,7 @@ mod tests {
             trace_scan_sql(windowed(&empty, Some(&selector), None, None, 1), None).expect("sql");
         let sql = sql.as_str();
 
-        assert!(sql.contains("CASE UPPER(TRIM("));
+        assert!(sql.contains("CASE UPPER(regexp_replace("));
         assert!(sql.contains("WHEN 'STATUS_CODE_ERROR' THEN 2"));
         assert!(sql.contains("WHEN 'ERROR' THEN 2"));
         assert!(sql.contains(">= 2"));

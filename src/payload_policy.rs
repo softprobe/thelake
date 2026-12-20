@@ -39,6 +39,50 @@ pub enum IngestProvenance {
     Observation,
 }
 
+/// Complete-inbound pre-truncation MQ first-message (`index == 0`) eligibility captured during
+/// Step 3 normalization so Step 5 telemetry & business promotions cannot lose duplicate-`index=0`
+/// (position 65+) or Branch 0 omission-count failure evidence after 64-event cardinality reduction
+/// or `messaging.batch.omitted_body_count` settlement (R9 P1-20a/b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MqFirstMessageEligibility {
+    /// Un-normalized row/span (e.g., direct unit-test construction or `AuthorizedRecording`):
+    /// infer strictly from the row's attributes and complete event slice (enforcing all 4 Branch 0 conditions).
+    #[default]
+    Infer,
+    /// Normalized Branch 0 (all 4 frozen §4.1.A line 230 conditions met on complete inbound input):
+    /// compliant single unindexed or explicit `index == 0` Event is eligible.
+    Branch0Eligible,
+    /// Normalized Branch A (or Branch B where every inbound MQ Event had a valid non-negative integer
+    /// index and `index == 0` appeared strictly once): ONLY explicit `index == 0` is eligible.
+    ExplicitIndexZeroOnly,
+    /// Normalized Branch B where inbound `index == 0` was missing or duplicated (even if discarded
+    /// at position 65+) or any inbound Event was unindexed/malformed: promotion MUST return `None`.
+    Disqualified,
+}
+
+impl MqFirstMessageEligibility {
+    pub const fn as_attr_value(self) -> &'static str {
+        match self {
+            Self::Infer => "infer",
+            Self::Branch0Eligible => "branch0",
+            Self::ExplicitIndexZeroOnly => "explicit_index_zero",
+            Self::Disqualified => "disqualified",
+        }
+    }
+
+    pub fn from_span_attrs(attrs: &std::collections::HashMap<String, String>) -> Self {
+        match attrs
+            .get(crate::models::span::MQ_FIRST_MESSAGE_ELIGIBILITY_ATTRIBUTE)
+            .map(|raw| crate::models::decode_stored_text(raw))
+        {
+            Some("branch0") => Self::Branch0Eligible,
+            Some("explicit_index_zero") => Self::ExplicitIndexZeroOnly,
+            Some("disqualified") => Self::Disqualified,
+            _ => Self::Infer,
+        }
+    }
+}
+
 /// Aggregated two-pass observation payload suppression flags collected across Span capture
 /// attributes, persisted `__softprobe.omitted.*` internal flags, and ALL Span Events before
 /// scrubbing any Event or attribute bag (R4/R5 P0-04).
@@ -354,7 +398,9 @@ impl PayloadPolicy {
     /// `links[*].attributes`) and Events (R2/R3/R4/R6 P0-04, P2-05).
     /// Always removes the internal `__softprobe.omitted.*` namespace from every exposed container.
     pub fn should_scrub_attribute_bag_key(flags: &ObservationSuppressionFlags, key: &str) -> bool {
-        if crate::models::span::is_persisted_omission_attribute(key) {
+        if crate::models::span::is_persisted_omission_attribute(key)
+            || key == crate::models::span::MQ_FIRST_MESSAGE_ELIGIBILITY_ATTRIBUTE
+        {
             return true;
         }
         if flags.global_suppressed {

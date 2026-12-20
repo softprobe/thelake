@@ -9,6 +9,10 @@ pub const LINKS_ATTRIBUTE: &str = "__softprobe.links";
 /// Namespace prefix reserved for internal carriers; client telemetry must not use it.
 pub const RESERVED_ATTRIBUTE_PREFIX: &str = "__softprobe.";
 pub const RESERVED_PROMOTED_ATTRIBUTE_PREFIX: &str = "__softprobe.promoted.";
+/// Transient in-memory carrier carrying Step 3 pre-truncation MQ first-message (`index == 0`)
+/// eligibility into Step 5 telemetry & business promotions (R9 P1-20a/b). Stripped from untrusted
+/// OTLP input, stripped before Arrow/Parquet serialization (never persisted), and scrubbed on read.
+pub const MQ_FIRST_MESSAGE_ELIGIBILITY_ATTRIBUTE: &str = "__softprobe.mq_first_message_eligibility";
 /// Internal persisted Event-omission flags stored inside `traces.attributes` so TraceQL HTTP/DB/RPC/MQ
 /// and Resource-scoped suppression checks execute with ZERO `events` scans (§1.1, R5 P0-07/P1-21).
 /// Always stripped from user-facing API/Tempo responses and blocked from `tag_index`.

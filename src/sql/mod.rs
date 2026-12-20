@@ -65,7 +65,7 @@ impl ObservationVisibilityColumns {
 /// (`Unicode White_Space` property: ASCII `\t\n\x0b\x0c\r `, U+0085 NEL, U+00A0 NBSP,
 /// U+1680, U+2000..=U+200A, U+2028, U+2029, U+202F, U+205F, U+3000 — explicitly
 /// excluding U+FEFF BOM which Rust `str::trim()` preserves).
-fn sql_trim_ws(expr: &str) -> String {
+pub(crate) fn sql_trim_ws(expr: &str) -> String {
     format!(
         "regexp_replace({expr}, '^[\\t\\n\\x0b\\x0c\\r \\x{{0085}}\\x{{00A0}}\\x{{1680}}\\x{{2000}}-\\x{{200A}}\\x{{2028}}\\x{{2029}}\\x{{202F}}\\x{{205F}}\\x{{3000}}]+|[\\t\\n\\x0b\\x0c\\r \\x{{0085}}\\x{{00A0}}\\x{{1680}}\\x{{2000}}-\\x{{200A}}\\x{{2028}}\\x{{2029}}\\x{{202F}}\\x{{205F}}\\x{{3000}}]+$', '', 'g')"
     )

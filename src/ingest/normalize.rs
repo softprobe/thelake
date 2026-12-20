@@ -150,6 +150,8 @@ pub fn shrink_headers_json_to_budget(raw: &str, max_bytes: usize) -> HeaderShrin
 pub fn normalize_authorized_recording_span(span: &mut Span) {
     span.ingest_provenance = IngestProvenance::AuthorizedRecording;
     strip_spoofed_provenance_attrs(span);
+    span.attributes
+        .remove(crate::models::span::MQ_FIRST_MESSAGE_ELIGIBILITY_ATTRIBUTE);
     span.extract_http_data_from_events();
     crate::models::span::stamp_event_omission_flags(span);
 }
@@ -269,7 +271,7 @@ pub fn normalize_observation_span(span: &mut Span, raw_truncated_span_attrs: &Ha
     );
 
     // Step 3c (MQ): Complete-inbound mutually exclusive 3-branch MQ batch accounting.
-    let (mut retained_mq_events, mq_settlement) = normalize_mq_events(
+    let (mut retained_mq_events, mq_settlement, mq_eligibility) = normalize_mq_events(
         mq_events,
         &mut span.attributes,
         raw_truncated_span_attrs,
@@ -414,6 +416,15 @@ pub fn normalize_observation_span(span: &mut Span, raw_truncated_span_attrs: &Ha
     enforce_normalized_resource_attr_cap(&mut span.resource_attributes);
     enforce_normalized_external_attr_value_caps(&mut span.resource_attributes);
     crate::models::span::stamp_event_omission_flags(span);
+    if mq_eligibility != crate::payload_policy::MqFirstMessageEligibility::Infer {
+        span.attributes.insert(
+            crate::models::span::MQ_FIRST_MESSAGE_ELIGIBILITY_ATTRIBUTE.to_string(),
+            mq_eligibility.as_attr_value().to_string(),
+        );
+    } else {
+        span.attributes
+            .remove(crate::models::span::MQ_FIRST_MESSAGE_ELIGIBILITY_ATTRIBUTE);
+    }
 }
 
 fn strip_spoofed_provenance_attrs(span: &mut Span) {
@@ -719,7 +730,13 @@ fn normalize_mq_events(
     raw_truncated_span_attrs: &HashSet<String>,
     default_timestamp: chrono::DateTime<chrono::Utc>,
     global_suppressed: bool,
-) -> (Vec<SpanEvent>, MqBatchSettlement) {
+) -> (
+    Vec<SpanEvent>,
+    MqBatchSettlement,
+    crate::payload_policy::MqFirstMessageEligibility,
+) {
+    use crate::payload_policy::MqFirstMessageEligibility;
+    span_attrs.remove(crate::models::span::MQ_FIRST_MESSAGE_ELIGIBILITY_ATTRIBUTE);
     let raw_total =
         parse_optional_i64_attr(span_attrs, canonical_events::MESSAGING_BATCH_MESSAGE_COUNT);
     let raw_existing_omitted = parse_optional_i64_attr(
@@ -813,7 +830,11 @@ fn normalize_mq_events(
 
     // Non-MQ span with no MQ events and no batch attributes at all.
     if incoming_mq_events.is_empty() && raw_total.is_none() && raw_existing_omitted.is_none() {
-        return (Vec::new(), MqBatchSettlement::Branch0);
+        return (
+            Vec::new(),
+            MqBatchSettlement::Branch0,
+            MqFirstMessageEligibility::Infer,
+        );
     }
 
     // P1-05 (Fix B): Execute complete-inbound mutually exclusive 3-branch classification BEFORE
@@ -844,7 +865,11 @@ fn normalize_mq_events(
         } else {
             incoming_mq_events
         };
-        return (emitted, MqBatchSettlement::Branch0);
+        return (
+            emitted,
+            MqBatchSettlement::Branch0,
+            MqFirstMessageEligibility::Branch0Eligible,
+        );
     }
 
     // Branch A check on the COMPLETE inbound list BEFORE any cardinality trimming or suppression!
@@ -873,7 +898,11 @@ fn normalize_mq_events(
     if case_a_valid {
         let total = case_a_total.expect("validated total");
         if global_suppressed {
-            return (Vec::new(), MqBatchSettlement::BranchA { total });
+            return (
+                Vec::new(),
+                MqBatchSettlement::BranchA { total },
+                MqFirstMessageEligibility::ExplicitIndexZeroOnly,
+            );
         }
         let mut indexed: Vec<(i64, SpanEvent)> =
             parsed_indices.into_iter().zip(incoming_mq_events).collect();
@@ -883,10 +912,31 @@ fn normalize_mq_events(
             .take(budgets::NORMALIZED_MAX_MQ_EVENTS)
             .map(|(_, ev)| ev)
             .collect();
-        return (retained, MqBatchSettlement::BranchA { total });
+        return (
+            retained,
+            MqBatchSettlement::BranchA { total },
+            MqFirstMessageEligibility::ExplicitIndexZeroOnly,
+        );
     }
 
     // Branch B: All other batch MQ inputs — increment anomaly metric without rejecting Span.
+    // R9 P1-20a/b: Evaluate complete-inbound `index == 0` uniqueness and index validity BEFORE
+    // 64-event cardinality reduction or `omitted_body_count` settlement erases anomaly evidence!
+    let mut inbound_index_zero_count = 0usize;
+    let mut any_missing_or_invalid_index = false;
+    for ev in &incoming_mq_events {
+        match parse_optional_i64_attr(&ev.attributes, canonical_events::MESSAGING_MESSAGE_INDEX) {
+            Some(Ok(0)) => inbound_index_zero_count += 1,
+            Some(Ok(idx)) if idx > 0 => {}
+            _ => any_missing_or_invalid_index = true,
+        }
+    }
+    let branch_b_eligibility = if inbound_index_zero_count == 1 && !any_missing_or_invalid_index {
+        MqFirstMessageEligibility::ExplicitIndexZeroOnly
+    } else {
+        MqFirstMessageEligibility::Disqualified
+    };
+
     crate::self_monitoring::record_ingest_mq_batch_metadata_anomaly();
 
     let existing_omitted = match raw_existing_omitted {
@@ -902,6 +952,7 @@ fn normalize_mq_events(
                 prior_omitted,
                 newly_removed_present_bodies: total_inbound_present_bodies,
             },
+            branch_b_eligibility,
         );
     }
 
@@ -934,6 +985,7 @@ fn normalize_mq_events(
             prior_omitted,
             newly_removed_present_bodies,
         },
+        branch_b_eligibility,
     )
 }
 

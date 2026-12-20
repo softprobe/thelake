@@ -1482,18 +1482,19 @@ fn parse_mq_i64_attr(attrs: &HashMap<String, String>, key: &str) -> Option<i64> 
 }
 
 /// Generic strict first-message (`index == 0`) selector shared across telemetry & business MQ
-/// promotion lookups (§3.1, R5/R6/R7/R8 P1-20).
+/// promotion lookups (§3.1, R5/R6/R7/R8/R9 P1-20a/b).
 ///
-/// Unindexed fallback is permitted ONLY for compliant single-message Branch 0 (exactly one
-/// `messaging.message` Event, no `messaging.message.index`, and `messaging.batch.message_count`
-/// absent or equal to `1`). Every multi-event batch (including unindexed Branch B with missing or
-/// contradictory counts) and every indexed batch requires a unique explicit
-/// `messaging.message.index == 0` Event and otherwise returns `None`.
+/// Consumes Step 3's pre-truncation `MqFirstMessageEligibility` decision whenever present so
+/// 64-event cardinality reduction or `omitted_body_count` settlement can NEVER hide a duplicate
+/// inbound `index == 0` (position 65+) or a noncompliant Branch B single Event. When invoked on an
+/// un-normalized row (`Infer`), enforces ALL FOUR frozen §4.1.A Branch 0 conditions directly
+/// (including `messaging.batch.omitted_body_count` absent or `0`) and requires a unique explicit
+/// `messaging.message.index == 0` with no unindexed/invalid siblings otherwise.
 fn select_first_mq_event_slice<'a>(
     span_attrs: &HashMap<String, String>,
     events: &'a [TelemetryPromotionEvent],
 ) -> Option<&'a TelemetryPromotionEvent> {
-    use crate::payload_policy::canonical_events;
+    use crate::payload_policy::{canonical_events, MqFirstMessageEligibility};
     let mq_events: Vec<&TelemetryPromotionEvent> = events
         .iter()
         .filter(|event| event.name == canonical_events::MESSAGING_MESSAGE)
@@ -1501,31 +1502,74 @@ fn select_first_mq_event_slice<'a>(
     if mq_events.is_empty() {
         return None;
     }
-    let any_indexed = mq_events.iter().any(|event| {
-        event
-            .attributes
-            .contains_key(canonical_events::MESSAGING_MESSAGE_INDEX)
-    });
-    let compliant_single_count =
-        match span_attrs.get(canonical_events::MESSAGING_BATCH_MESSAGE_COUNT) {
-            None => true,
-            Some(raw) => {
-                crate::models::decode_stored_text(raw)
-                    .trim()
-                    .parse::<i64>()
-                    .ok()
-                    == Some(1)
+
+    let select_unique_index_zero = |events: Vec<&'a TelemetryPromotionEvent>| {
+        let mut zero_matches = events.into_iter().filter(|event| {
+            parse_mq_i64_attr(&event.attributes, canonical_events::MESSAGING_MESSAGE_INDEX)
+                == Some(0)
+        });
+        match (zero_matches.next(), zero_matches.next()) {
+            (Some(first), None) => Some(first),
+            _ => None,
+        }
+    };
+
+    match MqFirstMessageEligibility::from_span_attrs(span_attrs) {
+        MqFirstMessageEligibility::Disqualified => None,
+        MqFirstMessageEligibility::Branch0Eligible => {
+            if mq_events.len() == 1 {
+                mq_events.into_iter().next()
+            } else {
+                None
             }
-        };
-    if mq_events.len() == 1 && !any_indexed && compliant_single_count {
-        return mq_events.into_iter().next();
-    }
-    let mut zero_matches = mq_events.into_iter().filter(|event| {
-        parse_mq_i64_attr(&event.attributes, canonical_events::MESSAGING_MESSAGE_INDEX) == Some(0)
-    });
-    match (zero_matches.next(), zero_matches.next()) {
-        (Some(first), None) => Some(first),
-        _ => None,
+        }
+        MqFirstMessageEligibility::ExplicitIndexZeroOnly => select_unique_index_zero(mq_events),
+        MqFirstMessageEligibility::Infer => {
+            let any_indexed = mq_events.iter().any(|event| {
+                event
+                    .attributes
+                    .contains_key(canonical_events::MESSAGING_MESSAGE_INDEX)
+            });
+            let compliant_single_count =
+                match span_attrs.get(canonical_events::MESSAGING_BATCH_MESSAGE_COUNT) {
+                    None => true,
+                    Some(raw) => {
+                        crate::models::decode_stored_text(raw)
+                            .trim()
+                            .parse::<i64>()
+                            .ok()
+                            == Some(1)
+                    }
+                };
+            let compliant_single_omitted =
+                match span_attrs.get(canonical_events::MESSAGING_BATCH_OMITTED_BODY_COUNT) {
+                    None => true,
+                    Some(raw) => {
+                        crate::models::decode_stored_text(raw)
+                            .trim()
+                            .parse::<i64>()
+                            .ok()
+                            == Some(0)
+                    }
+                };
+            if mq_events.len() == 1
+                && !any_indexed
+                && compliant_single_count
+                && compliant_single_omitted
+            {
+                return mq_events.into_iter().next();
+            }
+            let any_missing_or_invalid_index = mq_events.iter().any(|event| {
+                !matches!(
+                    parse_mq_i64_attr(&event.attributes, canonical_events::MESSAGING_MESSAGE_INDEX),
+                    Some(idx) if idx >= 0
+                )
+            });
+            if any_missing_or_invalid_index {
+                return None;
+            }
+            select_unique_index_zero(mq_events)
+        }
     }
 }
 

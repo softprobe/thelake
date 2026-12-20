@@ -6418,5 +6418,366 @@ columns:
             assert_eq!(run_sql(&pure), expected, "pure SQL mismatch for {pure}");
             assert_eq!(run_sql(&mixed), expected, "mixed SQL mismatch for {mixed}");
         }
+
+        // R9 P2-08: Exact Rust `str::trim()` + `to_ascii_uppercase()` parity on `"\tError\n"` (2)
+        // and Unicode long-s `"un\u{017f}et"` (NULL / None, NOT 0!).
+        let mut span_d = span_at("ses-r8-p123", base_ts + 3);
+        span_d.trace_id = trace_id.to_string();
+        span_d.span_id = "0000000000830004".to_string();
+        span_d.status_code = None;
+        span_d
+            .attributes
+            .insert("status_code".to_string(), "\tError\n".to_string());
+        insert_span_into_duckdb(&conn, &span_d);
+
+        let mut span_e = span_at("ses-r8-p123", base_ts + 4);
+        span_e.trace_id = trace_id.to_string();
+        span_e.span_id = "0000000000830005".to_string();
+        span_e.status_code = None;
+        span_e
+            .attributes
+            .insert("status_code".to_string(), "un\u{017f}et".to_string());
+        insert_span_into_duckdb(&conn, &span_e);
+
+        assert_eq!(
+            crate::compat::tempo::traceql::canonical_status_code("\tError\n"),
+            Some(2)
+        );
+        assert_eq!(
+            crate::compat::tempo::traceql::canonical_status_code("un\u{017f}et"),
+            None
+        );
+        assert_eq!(
+            run_sql(r#"{ span.status_code = "error" }"#),
+            vec![b.clone(), "0000000000830004".to_string()],
+            "tab/newline-wrapped Error must canonicalize to 2 in SQL"
+        );
+        assert_eq!(
+            run_sql(r#"{ span.status_code = "unset" }"#),
+            Vec::<String>::new(),
+            "Unicode long-s 'unſet' MUST NOT canonicalize to 0 in SQL"
+        );
+    }
+
+    /// Codex R9 P1-20a + P1-20b: Full `normalize_observation_span` -> writer promotion
+    /// (`DuckLakeWriter::apply_span_promotions` + `extract_telemetry_promoted_value` +
+    /// `extract_business_promoted_row`) preserving pre-truncation MQ classification:
+    /// 1) P1-20a: 65-event batch with duplicate `index=0` at position 65 (discarded by 64-event
+    ///    cap) MUST still return `NULL` across both telemetry & business promotion!
+    /// 2) P1-20b: Single unindexed MQ Event with `messaging.batch.omitted_body_count` = `"1"`,
+    ///    `"-1"`, or `"not-a-number"` MUST return `NULL` across both telemetry & business
+    ///    promotion even after normalization settles/clears malformed counts (while absent or
+    ///    `"0"` still promotes cleanly)!
+    /// 3) Transient `__softprobe.mq_first_message_eligibility` carrier is NEVER persisted to Arrow!
+    #[test]
+    fn codex_r9_p1_20_normalized_pre_truncation_mq_eligibility_across_telemetry_and_business() {
+        let _diag_guard = crate::self_monitoring::global_diag_counter_test_lock();
+        let telemetry_yaml = r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [traces]
+columns:
+  - name: mq_body
+    type: string
+    nullable: true
+    source:
+      from: event_attribute
+      event_name: messaging.message
+      key: messaging.message.body
+  - name: mq_id
+    type: string
+    nullable: true
+    source:
+      from: event_attribute
+      event_name: messaging.message
+      key: messaging.message.id
+  - name: mq_index
+    type: string
+    nullable: true
+    source:
+      from: event_attribute
+      event_name: messaging.message
+      key: messaging.message.index
+"#;
+        let business_yaml = r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: business_table
+  table: mq_orders
+  version: 1
+rowSelector:
+  attribute:
+    key: sp.workflow
+    equals: mq
+columns:
+  - name: mq_body
+    type: string
+    nullable: true
+    source:
+      from: event_attribute
+      event_name: messaging.message
+      key: messaging.message.body
+  - name: mq_id
+    type: string
+    nullable: true
+    source:
+      from: event_attribute
+      event_name: messaging.message
+      key: messaging.message.id
+  - name: mq_index
+    type: string
+    nullable: true
+    source:
+      from: event_attribute
+      event_name: messaging.message
+      key: messaging.message.index
+"#;
+        let crate::promotion::PromotionManifest::TelemetryColumns(t_manifest) =
+            crate::promotion::parse_promotion_manifest(telemetry_yaml).expect("t parse")
+        else {
+            panic!();
+        };
+        let crate::promotion::PromotionManifest::BusinessTable(b_manifest) =
+            crate::promotion::parse_promotion_manifest(business_yaml).expect("b parse")
+        else {
+            panic!();
+        };
+
+        let eval_normalized = |mut span: Span| -> ([Option<String>; 3], [Option<String>; 3], Span) {
+            span.attributes
+                .insert("sp.workflow".to_string(), "mq".to_string());
+            normalize_observation_span(&mut span, &HashSet::new());
+
+            // Production writer path (`DuckLakeWriter::apply_span_promotions`)
+            let mut promoted_spans = vec![span.clone()];
+            DuckLakeWriter::apply_span_promotions(&mut promoted_spans, &t_manifest.columns)
+                .expect("apply_span_promotions");
+            let t_vals = [
+                promoted_spans[0]
+                    .attributes
+                    .get("__softprobe.promoted.mq_body")
+                    .cloned(),
+                promoted_spans[0]
+                    .attributes
+                    .get("__softprobe.promoted.mq_id")
+                    .cloned(),
+                promoted_spans[0]
+                    .attributes
+                    .get("__softprobe.promoted.mq_index")
+                    .cloned(),
+            ];
+
+            // Business promotion path (`extract_business_promoted_row`)
+            let b_events: Vec<crate::promotion::TelemetryPromotionEvent> = span
+                .events
+                .iter()
+                .map(|ev| crate::promotion::TelemetryPromotionEvent {
+                    name: ev.name.clone(),
+                    attributes: ev.attributes.clone(),
+                })
+                .collect();
+            let b_input = crate::promotion::BusinessPromotionInput {
+                session_id: &span.session_id,
+                trace_id: &span.trace_id,
+                span_id: &span.span_id,
+                event_name: None,
+                event_timestamp: None,
+                service_name: Some("mq-svc"),
+                source_signal: "traces",
+                source_timestamp: "2026-12-20T12:00:00Z",
+                attributes: &span.attributes,
+                events: &b_events,
+                http_request_body: span.http_request_body.as_deref(),
+                http_response_body: span.http_response_body.as_deref(),
+            };
+            let b_row = crate::promotion::extract_business_promoted_row(&b_manifest, &b_input)
+                .expect("business extract")
+                .expect("selector matched");
+            let b_vals = [
+                b_row.values.get("mq_body").cloned(),
+                b_row.values.get("mq_id").cloned(),
+                b_row.values.get("mq_index").cloned(),
+            ];
+            (t_vals, b_vals, promoted_spans.remove(0))
+        };
+
+        // 1) P1-20a: 65 body-bearing MQ events (`message_count = 65`), duplicate `index = 0` at
+        //    position 65 (index 64) discarded by 64-event cap -> MUST STILL promote NULL!
+        let mut span_65 = span_at("ses-r9-p120a", 1_764_797_000);
+        span_65.attributes.insert(
+            canonical_events::MESSAGING_BATCH_MESSAGE_COUNT.to_string(),
+            "65".to_string(),
+        );
+        for i in 0..64usize {
+            let mut ev_attrs = HashMap::from([
+                (
+                    canonical_events::MESSAGING_MESSAGE_INDEX.to_string(),
+                    i.to_string(),
+                ),
+                (
+                    canonical_events::MESSAGING_MESSAGE_ID.to_string(),
+                    format!("ID_{i}"),
+                ),
+                (
+                    canonical_events::MESSAGING_MESSAGE_BODY.to_string(),
+                    if i == 0 {
+                        "FIRST".to_string()
+                    } else {
+                        format!("MSG_{i}")
+                    },
+                ),
+            ]);
+            if i == 0 {
+                ev_attrs.insert(
+                    canonical_events::MESSAGING_MESSAGE_ID.to_string(),
+                    "ID_FIRST".to_string(),
+                );
+            }
+            span_65.events.push(SpanEvent {
+                name: canonical_events::MESSAGING_MESSAGE.to_string(),
+                timestamp: span_65.timestamp,
+                attributes: ev_attrs,
+            });
+        }
+        // Position 65 (64th zero-based): duplicate `index = 0`!
+        span_65.events.push(SpanEvent {
+            name: canonical_events::MESSAGING_MESSAGE.to_string(),
+            timestamp: span_65.timestamp,
+            attributes: HashMap::from([
+                (
+                    canonical_events::MESSAGING_MESSAGE_INDEX.to_string(),
+                    "0".to_string(),
+                ),
+                (
+                    canonical_events::MESSAGING_MESSAGE_ID.to_string(),
+                    "ID_DUP".to_string(),
+                ),
+                (
+                    canonical_events::MESSAGING_MESSAGE_BODY.to_string(),
+                    "DUPLICATE".to_string(),
+                ),
+            ]),
+        });
+        let (t65, b65, norm_65) = eval_normalized(span_65);
+        assert_eq!(
+            norm_65.events.len(),
+            64,
+            "65th duplicate event must be truncated by normalization"
+        );
+        assert_eq!(
+            t65,
+            [None, None, None],
+            "P1-20a: telemetry promotion MUST return NULL when duplicate index=0 was at pos 65"
+        );
+        assert_eq!(
+            b65,
+            [None, None, None],
+            "P1-20a: business promotion MUST return NULL when duplicate index=0 was at pos 65"
+        );
+
+        // Verify transient `__softprobe.mq_first_message_eligibility` is NEVER persisted to Arrow!
+        let batch = Span::to_record_batch(
+            std::slice::from_ref(&norm_65),
+            &crate::storage::schema::tables::TraceTable::schema(),
+        )
+        .expect("arrow batch");
+        let attr_col = batch
+            .column_by_name("attributes")
+            .expect("attributes")
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .expect("utf8 attributes");
+        assert!(
+            !attr_col
+                .value(0)
+                .contains(crate::models::span::MQ_FIRST_MESSAGE_ELIGIBILITY_ATTRIBUTE),
+            "transient MQ eligibility carrier MUST NOT be persisted into Arrow: {}",
+            attr_col.value(0)
+        );
+
+        // 2) P1-20b: Single unindexed MQ Event with positive, negative, or malformed
+        //    `messaging.batch.omitted_body_count` MUST return NULL across BOTH telemetry & business
+        //    (even when normalization clears `-1` / `"not-a-number"`, and even if caller tried to
+        //    spoof `__softprobe.mq_first_message_eligibility = "branch0"`!).
+        for bad_omitted in ["1", "-1", "not-a-number"] {
+            let mut s = span_at("ses-r9-p120b", 1_764_797_001);
+            s.attributes.insert(
+                canonical_events::MESSAGING_BATCH_MESSAGE_COUNT.to_string(),
+                "1".to_string(),
+            );
+            s.attributes.insert(
+                canonical_events::MESSAGING_BATCH_OMITTED_BODY_COUNT.to_string(),
+                bad_omitted.to_string(),
+            );
+            s.attributes.insert(
+                crate::models::span::MQ_FIRST_MESSAGE_ELIGIBILITY_ATTRIBUTE.to_string(),
+                "branch0".to_string(),
+            );
+            s.events.push(SpanEvent {
+                name: canonical_events::MESSAGING_MESSAGE.to_string(),
+                timestamp: s.timestamp,
+                attributes: HashMap::from([
+                    (
+                        canonical_events::MESSAGING_MESSAGE_ID.to_string(),
+                        "ID_A".to_string(),
+                    ),
+                    (
+                        canonical_events::MESSAGING_MESSAGE_BODY.to_string(),
+                        "A".to_string(),
+                    ),
+                ]),
+            });
+            let (t_bad, b_bad, _) = eval_normalized(s);
+            assert_eq!(
+                t_bad,
+                [None, None, None],
+                "P1-20b: telemetry promotion MUST return NULL for omitted_body_count={bad_omitted}"
+            );
+            assert_eq!(
+                b_bad,
+                [None, None, None],
+                "P1-20b: business promotion MUST return NULL for omitted_body_count={bad_omitted}"
+            );
+        }
+
+        // Control: Compliant Branch 0 (omitted_body_count absent OR "0") STILL promotes cleanly!
+        for ok_omitted in [None, Some("0")] {
+            let mut s = span_at("ses-r9-p120b-ok", 1_764_797_002);
+            s.attributes.insert(
+                canonical_events::MESSAGING_BATCH_MESSAGE_COUNT.to_string(),
+                "1".to_string(),
+            );
+            if let Some(v) = ok_omitted {
+                s.attributes.insert(
+                    canonical_events::MESSAGING_BATCH_OMITTED_BODY_COUNT.to_string(),
+                    v.to_string(),
+                );
+            }
+            s.events.push(SpanEvent {
+                name: canonical_events::MESSAGING_MESSAGE.to_string(),
+                timestamp: s.timestamp,
+                attributes: HashMap::from([
+                    (
+                        canonical_events::MESSAGING_MESSAGE_ID.to_string(),
+                        "ID_A".to_string(),
+                    ),
+                    (
+                        canonical_events::MESSAGING_MESSAGE_BODY.to_string(),
+                        "A".to_string(),
+                    ),
+                ]),
+            });
+            let expected = [Some("A".to_string()), Some("ID_A".to_string()), None];
+            let (t_ok, b_ok, _) = eval_normalized(s);
+            assert_eq!(
+                t_ok, expected,
+                "Branch 0 control failed for omitted={ok_omitted:?}"
+            );
+            assert_eq!(
+                b_ok, expected,
+                "Branch 0 business control failed for omitted={ok_omitted:?}"
+            );
+        }
     }
 }
