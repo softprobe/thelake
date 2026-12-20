@@ -147,7 +147,7 @@ fn run_reduce(conn: &Connection, session_ids: &[&str], from_secs: i64, to_secs: 
     let sql = compile_session_summary_reduce_sql("traces", &ids, from, to).expect("sql");
     let lower = sql.to_lowercase();
     let stripped = lower.replace(
-        &crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL.to_lowercase(),
+        &crate::sql::observation_visible_base_sql().to_lowercase(),
         "",
     );
     assert!(

@@ -28,6 +28,7 @@ pub(super) const POSTGRES_ATTACH_LOCK_ALIAS: &str = "__thelake_attach_lock";
 
 struct PostgresAttachLock<'a> {
     conn: &'a Connection,
+    finished: bool,
 }
 
 impl<'a> PostgresAttachLock<'a> {
@@ -44,21 +45,54 @@ impl<'a> PostgresAttachLock<'a> {
             &escape_sql_literal(&remote_lock),
         );
         conn.execute_batch(&sql)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            finished: false,
+        })
+    }
+
+    fn commit(mut self) -> Result<()> {
+        self.finished = true;
+        let commit_sql = crate::sql::ducklake::attach_lock_commit_sql(POSTGRES_ATTACH_LOCK_ALIAS);
+        if let Err(err) = self.conn.execute_batch(&commit_sql) {
+            let rollback_sql =
+                crate::sql::ducklake::attach_lock_rollback_sql(POSTGRES_ATTACH_LOCK_ALIAS);
+            let _ = self.conn.execute_batch(&rollback_sql);
+            let detach_if_exists =
+                crate::sql::ducklake::detach_sql(POSTGRES_ATTACH_LOCK_ALIAS, true);
+            let _ = self.conn.execute_batch(&detach_if_exists);
+            return Err(anyhow::anyhow!(
+                "DuckLake Postgres catalog lock COMMIT failed: {err}"
+            ));
+        }
+        let detach = crate::sql::ducklake::detach_sql(POSTGRES_ATTACH_LOCK_ALIAS, false);
+        if let Err(err) = self.conn.execute_batch(&detach) {
+            let detach_if_exists =
+                crate::sql::ducklake::detach_sql(POSTGRES_ATTACH_LOCK_ALIAS, true);
+            let _ = self.conn.execute_batch(&detach_if_exists);
+            return Err(anyhow::anyhow!(
+                "DuckLake Postgres catalog lock release failed after commit: {err}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn rollback(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let rollback_sql =
+            crate::sql::ducklake::attach_lock_rollback_sql(POSTGRES_ATTACH_LOCK_ALIAS);
+        let _ = self.conn.execute_batch(&rollback_sql);
+        let detach_if_exists = crate::sql::ducklake::detach_sql(POSTGRES_ATTACH_LOCK_ALIAS, true);
+        let _ = self.conn.execute_batch(&detach_if_exists);
     }
 }
 
 impl Drop for PostgresAttachLock<'_> {
     fn drop(&mut self) {
-        let commit_sql = crate::sql::ducklake::attach_lock_commit_sql(POSTGRES_ATTACH_LOCK_ALIAS);
-        if self.conn.execute_batch(&commit_sql).is_err() {
-            let detach_if_exists =
-                crate::sql::ducklake::detach_sql(POSTGRES_ATTACH_LOCK_ALIAS, true);
-            let _ = self.conn.execute_batch(&detach_if_exists);
-            return;
-        }
-        let detach = crate::sql::ducklake::detach_sql(POSTGRES_ATTACH_LOCK_ALIAS, false);
-        let _ = self.conn.execute_batch(&detach);
+        self.rollback();
     }
 }
 
@@ -69,16 +103,23 @@ pub(super) fn with_scope_ddl_lock<T>(
 ) -> Result<T> {
     let lock = attach_lock(scope);
     let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _postgres_lock = PostgresAttachLock::acquire(conn, scope)?;
     let mut attempt = 0u8;
     loop {
+        let mut postgres_lock = PostgresAttachLock::acquire(conn, scope)?;
         match f() {
-            Ok(value) => return Ok(value),
+            Ok(value) => {
+                postgres_lock.commit()?;
+                return Ok(value);
+            }
             Err(err) if attempt < 3 && err.to_string().contains("Transaction conflict") => {
+                postgres_lock.rollback();
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                postgres_lock.rollback();
+                return Err(err);
+            }
         }
     }
 }
@@ -216,19 +257,26 @@ impl<'a> DuckLakeSessionFactory<'a> {
         let lock = attach_lock(scope);
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // Normal runtime path: always the Postgres DuckLake catalog.
-        let _postgres_lock = PostgresAttachLock::acquire(conn, scope)?;
+        let mut postgres_lock = PostgresAttachLock::acquire(conn, scope)?;
         // DuckLake's default ATTACH mode initializes a catalog when it is
         // missing. That initialization is not idempotent across independent
         // DuckDB connections: a second connection can race or re-enter the
         // CREATE TABLE path and report `ducklake_metadata already exists`.
         // Connect to an existing catalog first; only a genuinely missing
         // catalog is allowed to take the creation path.
-        match self.attach_ducklake_once(conn, scope, false) {
+        let attach_res = match self.attach_ducklake_once(conn, scope, false) {
             Ok(()) => Ok(()),
             Err(existing_error) if ducklake_catalog_is_missing(&existing_error.to_string()) => {
                 self.attach_ducklake_once(conn, scope, true)
             }
             Err(error) => Err(error),
+        };
+        match attach_res {
+            Ok(()) => postgres_lock.commit(),
+            Err(error) => {
+                postgres_lock.rollback();
+                Err(error)
+            }
         }
     }
 

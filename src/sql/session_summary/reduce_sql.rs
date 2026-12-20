@@ -108,7 +108,7 @@ pub fn compile_session_summary_aggregate_sql_for_workspace(
                 .replace("{{timestamp_filter}}", bound)
                 .replace(
                     "{{obs_isolation_filter}}",
-                    crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL,
+                    crate::sql::observation_visible_base_sql(),
                 )
                 .replace("{{usage_leaf_ctes}}", &usage_leaf_ctes)
                 .replace("{{observation_type}}", observation_type)
@@ -275,7 +275,7 @@ mod tests {
         assert!(sql.contains("SUM(input_tokens)"));
         assert!(sql.contains("SUM(total_cost)"));
         let lower = sql.to_lowercase();
-        let isolation_lower = crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL.to_lowercase();
+        let isolation_lower = crate::sql::observation_visible_base_sql().to_lowercase();
         assert!(lower.contains(&isolation_lower), "{sql}");
         let stripped = lower.replace(&isolation_lower, "");
         assert!(!stripped.contains("attributes"), "{sql}");

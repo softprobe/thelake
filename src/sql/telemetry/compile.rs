@@ -250,7 +250,7 @@ pub fn compile_search_sql(request: &TelemetrySearchRequest) -> Result<String, St
             if let Some(filter) = &request.filter {
                 extra.push(compile_filter_expr(filter)?);
             }
-            extra.push(crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL.to_string());
+            extra.push(crate::sql::observation_visible_base_sql().to_string());
             let mut conditions = Vec::new();
             push_otlp_time_predicates(&mut conditions, &window, extra);
             let where_sql = if conditions.is_empty() {
@@ -303,7 +303,7 @@ fn compile_trace_search_sql(
                 .replace("{{observation_type}}", obs_expr)
                 .replace(
                     "{{obs_isolation_filter}}",
-                    crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL,
+                    crate::sql::observation_visible_base_sql(),
                 )
                 .replace("{{having_filter}}", &having_filter)
                 .replace("{{cursor_filter}}", &cursor_filter)
@@ -497,7 +497,7 @@ pub fn compile_details_sql(
         &window,
         [
             span_filter,
-            crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL.to_string(),
+            crate::sql::observation_visible_base_sql().to_string(),
         ],
     );
     let mut log_conds = Vec::new();
@@ -544,7 +544,7 @@ pub fn compile_field_values_sql(field_sql: &str, window: &QueryWindow, limit: us
         window,
         [
             format!("{field_sql} IS NOT NULL"),
-            crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL.to_string(),
+            crate::sql::observation_visible_base_sql().to_string(),
         ],
     );
     super::field_values_sql(field_sql, &conditions.join(" AND "), limit)

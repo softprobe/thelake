@@ -334,7 +334,8 @@ pub fn decode_and_normalize_otlp_traces(
     let mut app: Option<String> = None;
 
     for resource_spans in request.resource_spans {
-        let resource_attributes = SpanData::extract_resource_attributes(&resource_spans);
+        let resource_attributes =
+            SpanData::extract_resource_attributes_with_provenance(&resource_spans, provenance);
         if app.is_none() {
             app = resource_attributes.get("service.name").cloned();
         }

@@ -192,7 +192,8 @@ impl DuckLakeWriter {
         custom_schema: Option<&Arc<Schema>>,
     ) -> Result<()> {
         super::attach::with_scope_ddl_lock(conn, scope, || {
-            Self::ensure_table_with_conn_inner(conn, scope, table_name, custom_schema)
+            Self::ensure_table_with_conn_inner(conn, scope, table_name, custom_schema, true)?;
+            Ok(())
         })
     }
 
@@ -330,50 +331,14 @@ impl DuckLakeWriter {
         Ok(())
     }
 
-    fn verify_traces_clean_catalog_preflight_locked(
+    fn verify_traces_ingest_provenance_schema_locked(
         conn: &Connection,
         scope: &PhysicalScope,
         qualified_table: &str,
-        existing_cols: &HashMap<String, crate::storage::schema::ColumnDescribe>,
+        cols: &HashMap<String, crate::storage::schema::ColumnDescribe>,
     ) -> Result<()> {
         let pg_schema = scope.pg_namespace();
-
-        // 1) Control marker softprobe_schema_version = 'telemetry.v1' in physical metadata schema.
-        if !Self::pg_table_exists_locked(conn, pg_schema, "softprobe_catalog_metadata")? {
-            return Err(anyhow!(
-                "clean-catalog startup preflight failed for {qualified_table}: missing control marker \
-                 {}='{}' (metadata table '{pg_schema}.softprobe_catalog_metadata' does not exist); \
-                 refusing to open legacy catalog — initialize a fresh v1 catalog",
-                crate::payload_policy::CATALOG_SCHEMA_MARKER_KEY,
-                crate::payload_policy::CATALOG_SCHEMA_MARKER_VALUE,
-            ));
-        }
-        let read_marker_sql = crate::sql::ducklake::catalog_metadata_read_sql(
-            super::attach::POSTGRES_ATTACH_LOCK_ALIAS,
-            pg_schema,
-            crate::payload_policy::CATALOG_SCHEMA_MARKER_KEY,
-        );
-        let marker: Option<String> = match conn.query_row(&read_marker_sql, [], |row| row.get(0)) {
-            Ok(v) => Some(v),
-            Err(duckdb::Error::QueryReturnedNoRows) => None,
-            Err(err) => {
-                return Err(anyhow!(
-                    "clean-catalog startup preflight failed reading control marker in '{pg_schema}': {err}"
-                ));
-            }
-        };
-        if marker.as_deref() != Some(crate::payload_policy::CATALOG_SCHEMA_MARKER_VALUE) {
-            return Err(anyhow!(
-                "clean-catalog startup preflight failed for {qualified_table}: control marker {}={:?}, \
-                 expected '{}'; refusing to open unupgraded catalog — initialize a fresh v1 catalog",
-                crate::payload_policy::CATALOG_SCHEMA_MARKER_KEY,
-                marker,
-                crate::payload_policy::CATALOG_SCHEMA_MARKER_VALUE,
-            ));
-        }
-
-        // 2) Physical column `ingest_provenance` exists, is VARCHAR, and is NOT NULL (even with 0 NULL rows).
-        let prov_col = existing_cols
+        let prov_col = cols
             .get(crate::payload_policy::INGEST_PROVENANCE_COLUMN)
             .ok_or_else(|| {
                 anyhow!(
@@ -420,6 +385,58 @@ impl DuckLakeWriter {
                 nulls_allowed
             ));
         }
+        Ok(())
+    }
+
+    fn verify_traces_clean_catalog_preflight_locked(
+        conn: &Connection,
+        scope: &PhysicalScope,
+        qualified_table: &str,
+        existing_cols: &HashMap<String, crate::storage::schema::ColumnDescribe>,
+    ) -> Result<()> {
+        let pg_schema = scope.pg_namespace();
+
+        // 1) Control marker softprobe_schema_version = 'telemetry.v1' in physical metadata schema.
+        if !Self::pg_table_exists_locked(conn, pg_schema, "softprobe_catalog_metadata")? {
+            return Err(anyhow!(
+                "clean-catalog startup preflight failed for {qualified_table}: missing control marker \
+                 {}='{}' (metadata table '{pg_schema}.softprobe_catalog_metadata' does not exist); \
+                 refusing to open legacy catalog — initialize a fresh v1 catalog",
+                crate::payload_policy::CATALOG_SCHEMA_MARKER_KEY,
+                crate::payload_policy::CATALOG_SCHEMA_MARKER_VALUE,
+            ));
+        }
+        let read_marker_sql = crate::sql::ducklake::catalog_metadata_read_sql(
+            super::attach::POSTGRES_ATTACH_LOCK_ALIAS,
+            pg_schema,
+            crate::payload_policy::CATALOG_SCHEMA_MARKER_KEY,
+        );
+        let marker: Option<String> = match conn.query_row(&read_marker_sql, [], |row| row.get(0)) {
+            Ok(v) => Some(v),
+            Err(duckdb::Error::QueryReturnedNoRows) => None,
+            Err(err) => {
+                return Err(anyhow!(
+                    "clean-catalog startup preflight failed reading control marker in '{pg_schema}': {err}"
+                ));
+            }
+        };
+        if marker.as_deref() != Some(crate::payload_policy::CATALOG_SCHEMA_MARKER_VALUE) {
+            return Err(anyhow!(
+                "clean-catalog startup preflight failed for {qualified_table}: control marker {}={:?}, \
+                 expected '{}'; refusing to open unupgraded catalog — initialize a fresh v1 catalog",
+                crate::payload_policy::CATALOG_SCHEMA_MARKER_KEY,
+                marker,
+                crate::payload_policy::CATALOG_SCHEMA_MARKER_VALUE,
+            ));
+        }
+
+        // 2) Physical column `ingest_provenance` exists, is VARCHAR, and is NOT NULL (even with 0 NULL rows).
+        Self::verify_traces_ingest_provenance_schema_locked(
+            conn,
+            scope,
+            qualified_table,
+            existing_cols,
+        )?;
 
         // 3) No active OR inactive promotion_specs declaring `ingest_provenance` or any other reserved Traces column.
         Self::verify_no_reserved_traces_promotion_specs_locked(conn, scope)?;
@@ -450,7 +467,8 @@ impl DuckLakeWriter {
         scope: &PhysicalScope,
         table_name: &str,
         custom_schema: Option<&Arc<Schema>>,
-    ) -> Result<()> {
+        publish_fresh_traces_marker: bool,
+    ) -> Result<bool> {
         let qualified_table = ducklake_qualified_table_name(scope, table_name);
         let traces_existed_before = if table_name == "traces" {
             match crate::storage::schema::describe_table_column_details(conn, &qualified_table) {
@@ -484,13 +502,15 @@ impl DuckLakeWriter {
         conn.execute_batch(&ddl)
             .map_err(|error| anyhow!("DuckLake base DDL failed for {qualified_table}: {error}"))?;
 
-        if table_name == "traces" && !traces_existed_before {
-            Self::write_catalog_schema_marker_locked(conn, scope)?;
-        }
-
-        // IF NOT EXISTS preserves a live table. Verify the live base types so
-        // an old physical schema cannot silently survive the clean cutover.
-        let found = crate::storage::schema::describe_table_columns(conn, &qualified_table)?;
+        // IF NOT EXISTS preserves a live table. Verify the live base types and nullability
+        // BEFORE publishing the v1 schema marker so an incomplete or mismatched physical table
+        // can never be marked valid.
+        let found_details =
+            crate::storage::schema::describe_table_column_details(conn, &qualified_table)?;
+        let found = found_details
+            .iter()
+            .map(|(k, v)| (k.clone(), v.data_type.clone()))
+            .collect::<HashMap<_, _>>();
         let base = crate::storage::schema::tables::base_schema(table_name);
         let base_names = base
             .fields()
@@ -520,6 +540,14 @@ impl DuckLakeWriter {
                     field.name()
                 ));
             }
+        }
+        if table_name == "traces" && !traces_existed_before {
+            Self::verify_traces_ingest_provenance_schema_locked(
+                conn,
+                scope,
+                &qualified_table,
+                &found_details,
+            )?;
         }
 
         // Only active promotion manifests may extend the SQL-owned base.
@@ -580,7 +608,15 @@ impl DuckLakeWriter {
             ensure_otlp_table_partition_sort(conn, &qualified_table)?;
             super::layout::apply_otlp_writer_session(conn, table_name)?;
         }
-        Ok(())
+
+        let created_fresh_traces = table_name == "traces" && !traces_existed_before;
+        if created_fresh_traces && publish_fresh_traces_marker {
+            // Publish the control marker strictly AFTER base DDL, type/nullability verification,
+            // custom columns, and partition/sort layout all succeed; the enclosing PG lock
+            // transaction commits this write only if the entire initialization returns Ok.
+            Self::write_catalog_schema_marker_locked(conn, scope)?;
+        }
+        Ok(created_fresh_traces)
     }
 
     pub(super) async fn ensure_telemetry_table_for(&self, table: &TelemetryTable) -> Result<()> {
@@ -602,26 +638,42 @@ impl DuckLakeWriter {
     /// Create the complete shared physical schema before query slots install
     /// workspace-filtered views. Base columns come from SQL DDL; active
     /// manifests add only their declared promotion columns.
+    ///
+    /// Runs under a single Postgres DDL lock transaction and publishes the v1
+    /// control marker strictly after ALL four shared tables, their types,
+    /// `traces.ingest_provenance VARCHAR NOT NULL`, OTLP partition/sort layout,
+    /// and shared `workspace_id` ownership validation all succeed.
     pub(super) fn ensure_shared_schema(conn: &Connection, scope: &PhysicalScope) -> Result<()> {
-        for table_name in ["traces", "logs", "scores", "score_configs"] {
-            let qualified_table = ducklake_qualified_table_name(scope, table_name);
-            match crate::storage::schema::describe_table_columns(conn, &qualified_table) {
-                Ok(columns) if !columns.contains_key("workspace_id") => {
-                    return Err(anyhow::anyhow!(
-                        "{}: table {table_name} is missing workspace_id; recreate it during clean cutover",
-                        SharedScopeError::new(
-                            SharedScopeErrorCode::SchemaIncompatible,
-                            format!("shared workspace table {table_name} has no ownership column"),
-                        )
-                    ));
+        super::attach::with_scope_ddl_lock(conn, scope, || {
+            let mut created_fresh_traces = false;
+            for table_name in ["traces", "logs", "scores", "score_configs"] {
+                let qualified_table = ducklake_qualified_table_name(scope, table_name);
+                match crate::storage::schema::describe_table_columns(conn, &qualified_table) {
+                    Ok(columns) if !columns.contains_key("workspace_id") => {
+                        return Err(anyhow::anyhow!(
+                            "{}: table {table_name} is missing workspace_id; recreate it during clean cutover",
+                            SharedScopeError::new(
+                                SharedScopeErrorCode::SchemaIncompatible,
+                                format!(
+                                    "shared workspace table {table_name} has no ownership column"
+                                ),
+                            )
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.to_string().contains("does not exist") => {}
+                    Err(error) => return Err(error),
                 }
-                Ok(_) => {}
-                Err(error) if error.to_string().contains("does not exist") => {}
-                Err(error) => return Err(error),
+                if Self::ensure_table_with_conn_inner(conn, scope, table_name, None, false)? {
+                    created_fresh_traces = true;
+                }
             }
-            Self::ensure_table_with_conn(conn, scope, table_name, None)?;
-        }
-        crate::storage::ducklake::validate_shared_workspace_schema(conn, scope)
+            crate::storage::ducklake::validate_shared_workspace_schema(conn, scope)?;
+            if created_fresh_traces {
+                Self::write_catalog_schema_marker_locked(conn, scope)?;
+            }
+            Ok(())
+        })
     }
 
     pub(super) async fn write_record_batches_internal_with_ducklake(

@@ -30,6 +30,10 @@ pub(crate) fn attach_lock_commit_sql(alias: &str) -> String {
     include_str!("lock_commit.sql").replace("{{alias}}", alias)
 }
 
+pub(crate) fn attach_lock_rollback_sql(alias: &str) -> String {
+    include_str!("lock_rollback.sql").replace("{{alias}}", alias)
+}
+
 pub(crate) fn detach_sql(alias: &str, if_exists: bool) -> String {
     let clause = if if_exists { "IF EXISTS " } else { "" };
     include_str!("release_alias.sql")

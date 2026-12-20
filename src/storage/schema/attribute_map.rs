@@ -154,15 +154,14 @@ pub fn encode_attributes_json(map: &HashMap<String, String>) -> String {
     Value::Object(obj).to_string()
 }
 
-fn typed_json_value(value: &str) -> Value {
-    if let Some(payload) = crate::models::strip_nested_json_prefix(value) {
-        match serde_json::from_str::<Value>(payload) {
-            Ok(parsed @ (Value::Object(_) | Value::Array(_))) => return parsed,
-            Ok(other) => return other,
-            Err(_) => return Value::String(value.to_string()),
+pub(crate) fn typed_json_value(value: &str) -> Value {
+    match crate::models::decode_stored_attr(value) {
+        crate::models::DecodedStoredAttr::StructuredJson(payload) => {
+            serde_json::from_str::<Value>(payload)
+                .unwrap_or_else(|_| Value::String(payload.to_string()))
         }
+        crate::models::DecodedStoredAttr::String(plain) => Value::String(plain.to_string()),
     }
-    Value::String(value.to_string())
 }
 
 #[cfg(test)]

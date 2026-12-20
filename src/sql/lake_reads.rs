@@ -281,7 +281,7 @@ pub(crate) fn session_traces(
             .replace("{{timestamp_filter}}", timestamp_filter)
             .replace(
                 "{{obs_isolation_filter}}",
-                crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL,
+                crate::sql::observation_visible_base_sql(),
             )
     });
     approved_query(sql.into_sql())

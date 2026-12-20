@@ -30,17 +30,12 @@ struct DirtyHintLimiter {
 }
 
 impl DirtyHintLimiter {
-    fn allow_at(&self, span: &Span, now: Instant) -> bool {
-        let sid = span.session_id.trim();
+    fn allow_candidate_at(&self, session_id: &str, agent_id: Option<&str>, now: Instant) -> bool {
+        let sid = session_id.trim();
         if sid.is_empty() {
             return false;
         }
-        let Some(agent_id) = span
-            .agent_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-        else {
+        let Some(agent_id) = agent_id.map(str::trim).filter(|id| !id.is_empty()) else {
             return true;
         };
         let mut guard = self.windows.lock().expect("dirty hint limiter lock");
@@ -77,6 +72,10 @@ impl DirtyHintLimiter {
         win.seen_sessions.insert(sid.to_owned());
         true
     }
+
+    fn allow_at(&self, span: &Span, now: Instant) -> bool {
+        self.allow_candidate_at(&span.session_id, span.agent_id.as_deref(), now)
+    }
 }
 
 /// One dirty-queue row hint from a flush batch.
@@ -85,6 +84,80 @@ pub struct DirtyHint {
     pub session_id: String,
     pub min_ts_ns: i64,
     pub max_ts_ns: i64,
+}
+
+#[derive(Debug, Clone)]
+struct DirtyCandidate {
+    hint: DirtyHint,
+    /// Distinct non-empty agent ids contributing visible spans to this session in the batch.
+    /// If ANY span for this session has no agent_id (workspace-level), `has_unscoped_span = true`
+    /// so it is never throttled by a single noisy agent.
+    agent_ids: Vec<String>,
+    has_unscoped_span: bool,
+}
+
+type DirtyCandidateAcc = (DateTime<Utc>, DateTime<Utc>, HashSet<String>, bool);
+
+fn fold_dirty_candidates<'a, I>(spans: I) -> Vec<DirtyCandidate>
+where
+    I: IntoIterator<Item = &'a Span>,
+{
+    let mut map: HashMap<String, DirtyCandidateAcc> = HashMap::new();
+    for span in spans {
+        // Filter visibility BEFORE any quota admission (P1-01).
+        if crate::models::span::is_recording_span(span)
+            || !crate::models::span::is_observation_visible_span(span)
+        {
+            continue;
+        }
+        let sid = span.session_id.trim();
+        if sid.is_empty() {
+            continue;
+        }
+        let ts = span.timestamp;
+        let agent_id = span
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let entry = map
+            .entry(sid.to_string())
+            .or_insert_with(|| (ts, ts, HashSet::new(), false));
+        if ts < entry.0 {
+            entry.0 = ts;
+        }
+        if ts > entry.1 {
+            entry.1 = ts;
+        }
+        match agent_id {
+            Some(aid) => {
+                entry.2.insert(aid.to_owned());
+            }
+            None => {
+                entry.3 = true;
+            }
+        }
+    }
+    let mut out: Vec<DirtyCandidate> = map
+        .into_iter()
+        .map(
+            |(session_id, (min_ts, max_ts, agents, has_unscoped_span))| {
+                let mut agent_ids: Vec<String> = agents.into_iter().collect();
+                agent_ids.sort();
+                DirtyCandidate {
+                    hint: DirtyHint {
+                        session_id,
+                        min_ts_ns: crate::models::event_time::to_ns(min_ts),
+                        max_ts_ns: crate::models::event_time::to_ns(max_ts),
+                    },
+                    agent_ids,
+                    has_unscoped_span,
+                }
+            },
+        )
+        .collect();
+    out.sort_by(|a, b| a.hint.session_id.cmp(&b.hint.session_id));
+    out
 }
 
 /// Fold distinct `session_id → {min_ts,max_ts}` from this batch only. No retained state.
@@ -247,18 +320,32 @@ impl SessionSummaryDirty {
 
 impl crate::ingest::SpanCommitHook for SessionSummaryDirty {
     fn prepare(&self, batches: &[Vec<Span>]) -> Option<crate::ingest::CommitWrite> {
-        let hints = fold_dirty_hints(
-            batches
-                .iter()
-                .flatten()
-                .filter(|span| self.allow_span(span)),
-        );
-        if hints.is_empty() {
+        // Step 7 (P1-01): filter visibility first and fold immutable candidates WITHOUT mutating
+        // `DirtyHintLimiter` rolling quota until Step 8 confirms the DuckLake commit succeeded.
+        let candidates = fold_dirty_candidates(batches.iter().flatten());
+        if candidates.is_empty() {
             return None;
         }
         let dirty = self.clone();
         Some(Box::pin(async move {
-            dirty.apply_hints(&hints).await;
+            let now = Instant::now();
+            let admitted: Vec<DirtyHint> = candidates
+                .into_iter()
+                .filter(|cand| {
+                    if cand.has_unscoped_span {
+                        return true;
+                    }
+                    cand.agent_ids.iter().any(|aid| {
+                        dirty
+                            .limiter
+                            .allow_candidate_at(&cand.hint.session_id, Some(aid), now)
+                    })
+                })
+                .map(|cand| cand.hint)
+                .collect();
+            if !admitted.is_empty() {
+                dirty.apply_hints(&admitted).await;
+            }
         }))
     }
 }

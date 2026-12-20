@@ -182,53 +182,68 @@ pub mod canonical_events {
 pub struct PayloadPolicy;
 
 impl PayloadPolicy {
-    /// Shared 4-key HTTP request body aliases in precedence order (short key first).
-    pub const HTTP_REQUEST_BODY_ALIASES: &'static [&'static str] = &[
-        "http.request.body",
-        "http.request.body.content",
-        "http.request_body",
-        "sp.http.request.body",
+    /// Single source of truth for the frozen 8-key HTTP body alias → physical column mapping (§4.1.C).
+    /// Request aliases appear first (indices 0..4), response aliases second (indices 4..8),
+    /// each in strict precedence order (short canonical key first).
+    pub const HTTP_BODY_ALIAS_SPECS: &'static [(&'static str, &'static str)] = &[
+        ("http.request.body", "http_request_body"),
+        ("http.request.body.content", "http_request_body"),
+        ("http.request_body", "http_request_body"),
+        ("sp.http.request.body", "http_request_body"),
+        ("http.response.body", "http_response_body"),
+        ("http.response.body.content", "http_response_body"),
+        ("http.response_body", "http_response_body"),
+        ("sp.http.response.body", "http_response_body"),
     ];
 
-    /// Shared 4-key HTTP response body aliases in precedence order (short key first).
+    /// Shared 4-key HTTP request body aliases in precedence order (derived from `HTTP_BODY_ALIAS_SPECS`).
+    pub const HTTP_REQUEST_BODY_ALIASES: &'static [&'static str] = &[
+        Self::HTTP_BODY_ALIAS_SPECS[0].0,
+        Self::HTTP_BODY_ALIAS_SPECS[1].0,
+        Self::HTTP_BODY_ALIAS_SPECS[2].0,
+        Self::HTTP_BODY_ALIAS_SPECS[3].0,
+    ];
+
+    /// Shared 4-key HTTP response body aliases in precedence order (derived from `HTTP_BODY_ALIAS_SPECS`).
     pub const HTTP_RESPONSE_BODY_ALIASES: &'static [&'static str] = &[
-        "http.response.body",
-        "http.response.body.content",
-        "http.response_body",
-        "sp.http.response.body",
+        Self::HTTP_BODY_ALIAS_SPECS[4].0,
+        Self::HTTP_BODY_ALIAS_SPECS[5].0,
+        Self::HTTP_BODY_ALIAS_SPECS[6].0,
+        Self::HTTP_BODY_ALIAS_SPECS[7].0,
     ];
 
     /// Frozen 8-key shared HTTP body alias table used by normalization, TraceQL 3-stage routing,
-    /// promotion canonical lookup, and read-side normalization (§4.1.C).
+    /// promotion canonical lookup, and read-side normalization (§4.1.C; derived from `HTTP_BODY_ALIAS_SPECS`).
     pub const HTTP_BODY_ALIASES: &'static [&'static str] = &[
-        "http.request.body",
-        "http.request.body.content",
-        "http.request_body",
-        "sp.http.request.body",
-        "http.response.body",
-        "http.response.body.content",
-        "http.response_body",
-        "sp.http.response.body",
+        Self::HTTP_BODY_ALIAS_SPECS[0].0,
+        Self::HTTP_BODY_ALIAS_SPECS[1].0,
+        Self::HTTP_BODY_ALIAS_SPECS[2].0,
+        Self::HTTP_BODY_ALIAS_SPECS[3].0,
+        Self::HTTP_BODY_ALIAS_SPECS[4].0,
+        Self::HTTP_BODY_ALIAS_SPECS[5].0,
+        Self::HTTP_BODY_ALIAS_SPECS[6].0,
+        Self::HTTP_BODY_ALIAS_SPECS[7].0,
     ];
 
     /// All 15 legacy payload attribute keys migrated into canonical Span Events and stripped from
-    /// normalized observation `span.attributes` (§4.1.A Step 3 & Step 6).
+    /// normalized observation `span.attributes` (§4.1.A Step 3 & Step 6; HTTP body keys derived
+    /// from `HTTP_BODY_ALIAS_SPECS`).
     pub const LEGACY_PAYLOAD_ATTRIBUTES: &'static [&'static str] = &[
-        "http.request.body",
-        "http.request.body.content",
-        "http.request_body",
-        "sp.http.request.body",
-        "http.request.headers",
-        "http.response.body",
-        "http.response.body.content",
-        "http.response_body",
-        "sp.http.response.body",
-        "http.response.headers",
-        "db.query.text",
+        Self::HTTP_BODY_ALIAS_SPECS[0].0,
+        Self::HTTP_BODY_ALIAS_SPECS[1].0,
+        Self::HTTP_BODY_ALIAS_SPECS[2].0,
+        Self::HTTP_BODY_ALIAS_SPECS[3].0,
+        canonical_events::HTTP_REQUEST_HEADERS,
+        Self::HTTP_BODY_ALIAS_SPECS[4].0,
+        Self::HTTP_BODY_ALIAS_SPECS[5].0,
+        Self::HTTP_BODY_ALIAS_SPECS[6].0,
+        Self::HTTP_BODY_ALIAS_SPECS[7].0,
+        canonical_events::HTTP_RESPONSE_HEADERS,
+        canonical_events::DB_QUERY_TEXT,
         "db.statement",
-        "rpc.request.body",
-        "rpc.response.body",
-        "messaging.message.body",
+        canonical_events::RPC_REQUEST_BODY,
+        canonical_events::RPC_RESPONSE_BODY,
+        canonical_events::MESSAGING_MESSAGE_BODY,
     ];
 
     /// All 6 unauthorized legacy Target attribute keys stripped from `Observation` spans before
@@ -301,13 +316,9 @@ impl PayloadPolicy {
 
     /// Map any of the 8 shared HTTP body aliases to its physical column on `traces`.
     pub fn http_body_physical_column(key: &str) -> Option<&'static str> {
-        if Self::HTTP_REQUEST_BODY_ALIASES.contains(&key) {
-            Some("http_request_body")
-        } else if Self::HTTP_RESPONSE_BODY_ALIASES.contains(&key) {
-            Some("http_response_body")
-        } else {
-            None
-        }
+        Self::HTTP_BODY_ALIAS_SPECS
+            .iter()
+            .find_map(|&(alias, col)| (alias == key).then_some(col))
     }
 
     pub fn is_http_body_alias(key: &str) -> bool {

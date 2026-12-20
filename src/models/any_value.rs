@@ -1,9 +1,16 @@
 //! Shared OTLP `AnyValue` → stored-string encoding for attribute maps.
 //!
-//! Scalars use stable string forms. Arrays and kvlists become internally tagged compact
-//! JSON using a non-printable control sentinel so MAP-backed attribute storage can
-//! rehydrate nested structure without EVER colliding with or stripping native OTLP
-//! `StringValue` payloads (including literals beginning with `sp.json:` or `sp-json:`).
+//! Uses a bijective, collision-free reversible escaping scheme on the ASCII Record Separator
+//! (`U+001E`) so internal `HashMap<String, String>` attribute maps can faithfully distinguish
+//! structured OTLP `ArrayValue` / `KvlistValue` payloads from ANY native UTF-8 `StringValue`
+//! (including literals starting with `"sp.json:"`, `"sp-json:"`, or even `"\u{001e}"` itself!).
+//!
+//! Encoding rules (decoded **exactly once** at the storage/projection boundary):
+//! - Native `StringValue(s)`:
+//!   - If `s` starts with `'\u{001e}'` → `"\u{001e}s:{s}"`
+//!   - Otherwise → `s` verbatim (zero allocation overhead for ordinary strings)
+//! - OTLP `ArrayValue` / `KvlistValue` → `"\u{001e}j:{compact_json}"`
+//! - Scalars (`Int`, `Double`, `Bool`, `Bytes`) → stable plain string forms (never start with `'\u{001e}'`)
 //!
 //! Nested children that cannot be encoded are stored as JSON `null` (never
 //! silently omitted from arrays/objects).
@@ -14,17 +21,64 @@ use opentelemetry_proto::tonic::common::v1::{any_value, AnyValue, KeyValue};
 use serde_json::{Map as JsonMap, Number, Value as JsonValue};
 use std::collections::HashMap;
 
-/// Collision-free internal sentinel prefix for non-string OTLP `ArrayValue` / `KvlistValue`
-/// stored in `HashMap<String, String>` attribute maps.
-///
-/// Uses ASCII Record Separator (`0x1E`) so native OTLP `StringValue` literals such as
-/// `"sp.json:hello"` or `"sp-json:hello"` are strictly opaque and never stripped (§2, §5.2.5).
-pub const NESTED_JSON_PREFIX: &str = "\u{001e}sp.structured:";
+/// Sentinel byte (`ASCII Record Separator`, `0x1E`) reserved for reversible internal tagging.
+const STRUCTURED_SENTINEL: char = '\u{001e}';
+
+/// Internal tag for structured OTLP `ArrayValue` / `KvlistValue` compact JSON.
+pub const NESTED_JSON_PREFIX: &str = "\u{001e}j:";
+
+/// Internal escape tag for native OTLP `StringValue` literals that begin with `'\u{001e}'`.
+pub const ESCAPED_STRING_PREFIX: &str = "\u{001e}s:";
+
+/// Typed result of decoding a stored attribute map value **once**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodedStoredAttr<'a> {
+    /// Genuine opaque string (already unescaped once if it originally began with `'\u{001e}'`).
+    String(&'a str),
+    /// Structured JSON produced from an OTLP `ArrayValue` or `KvlistValue`.
+    StructuredJson(&'a str),
+}
+
+impl<'a> DecodedStoredAttr<'a> {
+    /// Return the underlying text representation (unescaped string or compact JSON text).
+    pub const fn as_str(self) -> &'a str {
+        match self {
+            Self::String(s) | Self::StructuredJson(s) => s,
+        }
+    }
+}
+
+/// Encode a native UTF-8 string into the reversible stored-attribute representation.
+pub fn encode_native_stored_string(s: &str) -> String {
+    if s.starts_with(STRUCTURED_SENTINEL) {
+        format!("{ESCAPED_STRING_PREFIX}{s}")
+    } else {
+        s.to_owned()
+    }
+}
+
+/// Decode a stored attribute value **once**, distinguishing genuine native strings from
+/// structured OTLP `ArrayValue`/`KvlistValue` JSON with zero collisions.
+pub fn decode_stored_attr(value: &str) -> DecodedStoredAttr<'_> {
+    if let Some(orig) = value.strip_prefix(ESCAPED_STRING_PREFIX) {
+        DecodedStoredAttr::String(orig)
+    } else if let Some(json) = value.strip_prefix(NESTED_JSON_PREFIX) {
+        DecodedStoredAttr::StructuredJson(json)
+    } else {
+        DecodedStoredAttr::String(value)
+    }
+}
+
+/// Decode a stored attribute value to its plain text form (unescaping `ESCAPED_STRING_PREFIX`
+/// or stripping `NESTED_JSON_PREFIX` once).
+pub fn decode_stored_text(value: &str) -> &str {
+    decode_stored_attr(value).as_str()
+}
 
 /// Encode an OTLP AnyValue for `HashMap<String, String>` attribute maps.
 pub fn any_value_to_stored_string(value: &AnyValue) -> Option<String> {
     match value.value.as_ref()? {
-        any_value::Value::StringValue(s) => Some(s.clone()),
+        any_value::Value::StringValue(s) => Some(encode_native_stored_string(s)),
         any_value::Value::IntValue(i) => Some(i.to_string()),
         any_value::Value::DoubleValue(d) => Some(d.to_string()),
         any_value::Value::BoolValue(b) => Some(b.to_string()),
@@ -88,9 +142,13 @@ pub fn key_values_to_map(attrs: &[KeyValue]) -> HashMap<String, String> {
     out
 }
 
-/// Strip the nested-JSON tag if present; returns `(is_tagged, payload)`.
+/// Return the inner compact JSON slice ONLY when `value` is a tagged structured OTLP value
+/// (returns `None` for ALL native strings, including strings starting with `'\u{001e}'`).
 pub fn strip_nested_json_prefix(value: &str) -> Option<&str> {
-    value.strip_prefix(NESTED_JSON_PREFIX)
+    match decode_stored_attr(value) {
+        DecodedStoredAttr::StructuredJson(json) => Some(json),
+        DecodedStoredAttr::String(_) => None,
+    }
 }
 
 #[cfg(test)]
@@ -149,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn string_looking_like_json_is_not_tagged() {
+    fn native_strings_including_sentinel_prefixes_never_collide_with_structured_values() {
         for literal in [
             r#"{"a":1}"#,
             "sp.json:hello",
@@ -158,11 +216,26 @@ mod tests {
             "  hello  ",
             "SGVsbG8=",
             "",
+            "\u{001e}",
+            "\u{001e}sp.structured:hello",
+            "\u{001e}sp.structured:[1,2]",
+            "\u{001e}j:[1,2]",
+            "\u{001e}j:{\"k\":true}",
+            "\u{001e}s:nested",
+            "\u{001e}s:\u{001e}j:[1,2]",
         ] {
-            let s = any_value_to_stored_string(&av(any_value::Value::StringValue(literal.into())))
-                .unwrap();
-            assert_eq!(s, literal);
-            assert!(strip_nested_json_prefix(&s).is_none());
+            let stored =
+                any_value_to_stored_string(&av(any_value::Value::StringValue(literal.into())))
+                    .unwrap();
+            assert_eq!(
+                decode_stored_attr(&stored),
+                DecodedStoredAttr::String(literal),
+                "native string {literal:?} must round-trip as opaque String without collision"
+            );
+            assert!(
+                strip_nested_json_prefix(&stored).is_none(),
+                "native string {literal:?} must never be misclassified as StructuredJson"
+            );
         }
     }
 

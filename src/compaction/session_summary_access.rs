@@ -116,9 +116,12 @@ pub(crate) async fn aggregate_sessions_from_lake_pooled_cancellable(
     to: DateTime<Utc>,
     cancel_token: Option<crate::storage::ducklake::QueryCancelToken>,
 ) -> Result<Vec<SummaryRow>> {
+    let from_table = crate::storage::ducklake::ducklake_qualified_table_name(scope, "traces");
     let sql = aggregate_sql(scope, session_ids, workspace_id, from, to)?;
     let (rows, _cold, _elapsed) = pool
         .with_session_summary_cancellable(cancel_token, move |conn| {
+            let vis_cols = crate::sql::probe_traces_visibility_columns(conn, &from_table);
+            let sql = crate::sql::specialize_observation_visibility_sql(&sql, vis_cols);
             let mut stmt =
                 crate::sql::prepare_checked(conn, &sql).context("prepare aggregate SQL")?;
             stmt.query_map([], map_duck_row)

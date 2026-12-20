@@ -1187,6 +1187,24 @@ impl DuckDBCore {
             None
         };
 
+        // Schema-aware §1.2 `isObservationVisible` specialization (P0-02): when an internal lake
+        // recipe filters via the unified observation visibility predicate, inspect live `traces`
+        // columns (using the qualified table ref in Isolated mode and logical view in Shared mode)
+        // and enforce physical `record_replay_id` / `record_environment` if present.
+        let mut query_run = query_run;
+        if !read_only && crate::sql::sql_contains_observation_visibility_predicate(&query_run) {
+            let traces_ref =
+                if self.config.ducklake.workspace_scope_mode == WorkspaceScopeMode::Shared {
+                    "traces".to_string()
+                } else {
+                    self.ducklake_qualified_table("traces")
+                };
+            let vis_cols = crate::sql::probe_traces_visibility_columns(&state.conn, &traces_ref);
+            if vis_cols.has_any_promoted_replay_col() {
+                query_run = crate::sql::specialize_observation_visibility_sql(&query_run, vis_cols);
+            }
+        }
+
         // Optional query-worker fact-scan gate (`query.sql_gate`, default off)
         // plus strict DuckDB parser verification for read-only `/v1/query/sql`.
         let gate_start = std::time::Instant::now();

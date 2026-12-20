@@ -20,7 +20,7 @@ impl DuckLakeWriter {
         batches.into_iter().flatten().collect()
     }
 
-    pub(super) fn telemetry_columns_for_table(
+    pub(crate) fn telemetry_columns_for_table(
         manifests: &[TelemetryColumnsManifest],
         table: TelemetryTable,
     ) -> Vec<PromotionColumn> {
@@ -99,9 +99,9 @@ impl DuckLakeWriter {
         Ok(())
     }
 
-    pub(crate) async fn write_span_batches(
+    pub(crate) async fn write_promoted_span_batches(
         &self,
-        manifests: &[TelemetryColumnsManifest],
+        columns: &[PromotionColumn],
         batches: Vec<Vec<Span>>,
     ) -> Result<()> {
         if batches.is_empty() {
@@ -112,13 +112,11 @@ impl DuckLakeWriter {
                 self.validate_shared_ownership(span.workspace_id.as_deref(), "span")?;
             }
         }
-        let mut spans = Self::flatten_spans(batches);
+        let spans = Self::flatten_spans(batches);
         if spans.is_empty() {
             return Ok(());
         }
-        let columns = Self::telemetry_columns_for_table(manifests, TelemetryTable::Traces);
-        Self::apply_span_promotions(&mut spans, &columns)?;
-        let schema = Arc::new(TraceTable::schema_with_promoted_columns(&columns));
+        let schema = Arc::new(TraceTable::schema_with_promoted_columns(columns));
         let record_batches = Span::to_variant_record_batches_by_date(spans, schema.as_ref())?;
         self.write_record_batches_internal_with_ducklake(
             self.physical_scope(),

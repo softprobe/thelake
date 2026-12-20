@@ -381,71 +381,133 @@ impl Span {
         Ok((span, truncated_span_attrs))
     }
 
-    /// Extract resource attributes from OTLP ResourceSpans
+    /// Extract resource attributes from OTLP ResourceSpans (unrestricted compatibility wrapper).
     pub fn extract_resource_attributes(
         resource_spans: &opentelemetry_proto::tonic::trace::v1::ResourceSpans,
     ) -> HashMap<String, String> {
-        let mut map = match &resource_spans.resource {
-            Some(resource) => crate::models::key_values_to_map(&resource.attributes),
-            None => HashMap::new(),
+        Self::extract_resource_attributes_with_provenance(
+            resource_spans,
+            crate::payload_policy::IngestProvenance::AuthorizedRecording,
+        )
+    }
+
+    /// Extract resource attributes with provenance-aware raw OTLP anti-OOM limits (§4.1.A Step 1):
+    /// `Observation` enforces raw decode caps (`512` attrs, `1 MiB` value); `AuthorizedRecording`
+    /// remains 100% lossless. Spoofed `ingest_provenance` is always stripped.
+    pub fn extract_resource_attributes_with_provenance(
+        resource_spans: &opentelemetry_proto::tonic::trace::v1::ResourceSpans,
+        provenance: crate::payload_policy::IngestProvenance,
+    ) -> HashMap<String, String> {
+        use crate::payload_policy::{budgets, IngestProvenance};
+
+        let mut map = match (&resource_spans.resource, provenance) {
+            (Some(resource), IngestProvenance::Observation) => {
+                let (decoded, _) = crate::ingest::normalize::decode_otlp_key_values_bounded(
+                    &resource.attributes,
+                    budgets::RAW_DECODE_MAX_ATTRIBUTES,
+                    budgets::RAW_DECODE_MAX_VALUE_BYTES,
+                );
+                decoded
+            }
+            (Some(resource), IngestProvenance::AuthorizedRecording) => {
+                crate::models::key_values_to_map(&resource.attributes)
+            }
+            (None, _) => HashMap::new(),
         };
         map.retain(|k, _| !k.eq_ignore_ascii_case(crate::payload_policy::INGEST_PROVENANCE_COLUMN));
         map
     }
 
-    /// Extract HTTP data from span events and attribute aliases (all 8 shared HTTP body aliases).
+    /// Extract HTTP data across ALL same-side `http.request` / `http.response` Events and attribute
+    /// aliases (all 8 shared HTTP body aliases) for `AuthorizedRecording` (§4.1.B, P0-04).
+    ///
+    /// - Resolves request and response bodies independently across every same-side Event (so a
+    ///   headers-only first Event never masks a body-bearing second Event with >1 MiB Target).
+    /// - If >1 same-side Events carry a body, leaves the physical body column `None` while retaining
+    ///   all original Events intact so downstream `MockerRowMapper` detects `UNKNOWN_OR_AMBIGUOUS`.
     pub(crate) fn extract_http_data_from_events(&mut self) {
-        use crate::payload_policy::PayloadPolicy;
+        use crate::payload_policy::{canonical_events, PayloadPolicy};
 
-        // Find http.request event
-        if let Some(request_event) = self.events.iter().find(|e| e.name == "http.request") {
-            self.http_request_headers = request_event
-                .attributes
-                .get("http.request.headers")
-                .cloned();
-            self.http_request_body = PayloadPolicy::HTTP_REQUEST_BODY_ALIASES
+        // Request side: scan ALL `http.request` events independently.
+        let mut req_bodies: Vec<String> = Vec::new();
+        let mut req_headers: Option<String> = None;
+        for ev in self
+            .events
+            .iter()
+            .filter(|e| e.name == canonical_events::HTTP_REQUEST)
+        {
+            if req_headers.is_none() {
+                if let Some(h) = ev.attributes.get(canonical_events::HTTP_REQUEST_HEADERS) {
+                    req_headers = Some(crate::models::decode_stored_text(h).to_owned());
+                }
+            }
+            if let Some(body) = PayloadPolicy::HTTP_REQUEST_BODY_ALIASES
                 .iter()
-                .find_map(|alias| request_event.attributes.get(*alias).cloned());
+                .find_map(|alias| ev.attributes.get(*alias))
+            {
+                req_bodies.push(crate::models::decode_stored_text(body).to_owned());
+            }
         }
+        self.http_request_headers = req_headers.or_else(|| {
+            self.attributes
+                .get(canonical_events::HTTP_REQUEST_HEADERS)
+                .map(|v| crate::models::decode_stored_text(v).to_owned())
+        });
+        self.http_request_body = match req_bodies.len() {
+            1 => req_bodies.into_iter().next(),
+            0 => PayloadPolicy::HTTP_REQUEST_BODY_ALIASES
+                .iter()
+                .find_map(|alias| self.attributes.get(*alias))
+                .map(|v| crate::models::decode_stored_text(v).to_owned()),
+            _ => None, // Preserve Backend UNKNOWN_OR_AMBIGUOUS detection for competing same-side bodies.
+        };
 
-        // Find http.response event
-        if let Some(response_event) = self.events.iter().find(|e| e.name == "http.response") {
-            self.http_response_headers = response_event
-                .attributes
-                .get("http.response.headers")
-                .cloned();
-            self.http_response_body = PayloadPolicy::HTTP_RESPONSE_BODY_ALIASES
+        // Response side: scan ALL `http.response` events independently.
+        let mut resp_bodies: Vec<String> = Vec::new();
+        let mut resp_headers: Option<String> = None;
+        for ev in self
+            .events
+            .iter()
+            .filter(|e| e.name == canonical_events::HTTP_RESPONSE)
+        {
+            if resp_headers.is_none() {
+                if let Some(h) = ev.attributes.get(canonical_events::HTTP_RESPONSE_HEADERS) {
+                    resp_headers = Some(crate::models::decode_stored_text(h).to_owned());
+                }
+            }
+            if let Some(body) = PayloadPolicy::HTTP_RESPONSE_BODY_ALIASES
                 .iter()
-                .find_map(|alias| response_event.attributes.get(*alias).cloned());
+                .find_map(|alias| ev.attributes.get(*alias))
+            {
+                resp_bodies.push(crate::models::decode_stored_text(body).to_owned());
+            }
         }
-
-        // Fall back to span attributes when events do not carry HTTP payload fields.
-        if self.http_request_headers.is_none() {
-            self.http_request_headers = self.attributes.get("http.request.headers").cloned();
-        }
-        if self.http_request_body.is_none() {
-            self.http_request_body = PayloadPolicy::HTTP_REQUEST_BODY_ALIASES
+        self.http_response_headers = resp_headers.or_else(|| {
+            self.attributes
+                .get(canonical_events::HTTP_RESPONSE_HEADERS)
+                .map(|v| crate::models::decode_stored_text(v).to_owned())
+        });
+        self.http_response_body = match resp_bodies.len() {
+            1 => resp_bodies.into_iter().next(),
+            0 => PayloadPolicy::HTTP_RESPONSE_BODY_ALIASES
                 .iter()
-                .find_map(|alias| self.attributes.get(*alias).cloned());
-        }
-        if self.http_response_headers.is_none() {
-            self.http_response_headers = self.attributes.get("http.response.headers").cloned();
-        }
-        if self.http_response_body.is_none() {
-            self.http_response_body = PayloadPolicy::HTTP_RESPONSE_BODY_ALIASES
-                .iter()
-                .find_map(|alias| self.attributes.get(*alias).cloned());
-        }
+                .find_map(|alias| self.attributes.get(*alias))
+                .map(|v| crate::models::decode_stored_text(v).to_owned()),
+            _ => None, // Preserve Backend UNKNOWN_OR_AMBIGUOUS detection for competing same-side bodies.
+        };
 
         // Extract standard HTTP attributes from span attributes
-        self.http_request_method = self.attributes.get("http.request.method").cloned();
+        self.http_request_method = self
+            .attributes
+            .get("http.request.method")
+            .map(|v| crate::models::decode_stored_text(v).to_owned());
         self.http_request_path = self
             .attributes
             .get("http.request.path")
             .or_else(|| self.attributes.get("http.target"))
             .or_else(|| self.attributes.get("url.path"))
             .or_else(|| self.attributes.get("http.route"))
-            .cloned();
+            .map(|v| crate::models::decode_stored_text(v).to_owned());
 
         // Extract response status code from span attributes
         if let Some(status_code_str) = self.attributes.get("http.response.status_code") {
@@ -590,21 +652,27 @@ fn canonicalize_multi_standard_llm_attributes(
         }),
     };
 
+    // Strict raw `session.id` extraction without pre-validation trimming (§2, P1-02).
     let session_id = if is_recording {
-        first_non_empty(
-            attrs,
-            &[
-                sp::SESSION_ID,
-                sp::SESSION_ID_UNDERSCORE,
-                crate::models::attr_keys::otel::SESSION_ID,
-            ],
-        )
-        .map(str::to_owned)
+        [
+            sp::SESSION_ID,
+            sp::SESSION_ID_UNDERSCORE,
+            crate::models::attr_keys::otel::SESSION_ID,
+        ]
+        .iter()
+        .find_map(|key| attrs.get(*key).filter(|val| is_valid_session_id(val)))
+        .cloned()
     } else {
-        first_non_empty(attrs, SESSION_ID_PRECEDENCE).map(str::to_owned)
+        SESSION_ID_PRECEDENCE
+            .iter()
+            .find_map(|key| attrs.get(*key).filter(|val| is_valid_session_id(val)))
+            .cloned()
     };
     if let Some(ref sid) = session_id {
-        if first_non_empty(attrs, &[sp::SESSION_ID]).is_none() {
+        if attrs
+            .get(sp::SESSION_ID)
+            .is_none_or(|val| !is_valid_session_id(val))
+        {
             attrs.insert(sp::SESSION_ID.to_string(), sid.clone());
         }
     }
@@ -644,11 +712,17 @@ impl std::fmt::Display for SpanValidationError {
 
 impl std::error::Error for SpanValidationError {}
 
+/// Validate raw `session.id` against the frozen §2 cross-repo syntax WITHOUT trimming:
+/// exact `1..=128` bytes, every byte in printable non-whitespace ASCII `0x21..=0x7E`.
 pub fn is_valid_session_id(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    !trimmed.is_empty()
-        && trimmed.len() <= 128
-        && trimmed.bytes().all(|b| (b'!'..=b'~').contains(&b))
+    use crate::payload_policy::{
+        SESSION_ID_ASCII_MAX, SESSION_ID_ASCII_MIN, SESSION_ID_MAX_BYTES, SESSION_ID_MIN_BYTES,
+    };
+    let bytes = raw.as_bytes();
+    (SESSION_ID_MIN_BYTES..=SESSION_ID_MAX_BYTES).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|&b| (SESSION_ID_ASCII_MIN..=SESSION_ID_ASCII_MAX).contains(&b))
 }
 
 pub fn is_recording_span(span: &Span) -> bool {
@@ -707,12 +781,17 @@ pub fn is_observation_visible_span(span: &Span) -> bool {
     }
 
     // 3) Replay environment == 2 (all 4 keys) on Span, Resource, or promoted carrier.
+    // Use numeric parsing matching SQL `TRY_CAST(trimmed AS BIGINT) = 2` (covers `"2"`, `"02"`, `"\r2\n"`).
+    let is_replay_env_two = |raw: &str| raw.trim().parse::<i64>().ok() == Some(2);
     for key in visibility::REPLAY_ENVIRONMENT_KEYS {
-        if span.attributes.get(*key).is_some_and(|v| v.trim() == "2")
+        if span
+            .attributes
+            .get(*key)
+            .is_some_and(|v| is_replay_env_two(v))
             || span
                 .resource_attributes
                 .get(*key)
-                .is_some_and(|v| v.trim() == "2")
+                .is_some_and(|v| is_replay_env_two(v))
         {
             return false;
         }
@@ -721,7 +800,7 @@ pub fn is_observation_visible_span(span: &Span) -> bool {
     if span
         .attributes
         .get(&promoted_env)
-        .is_some_and(|v| v.trim() == "2")
+        .is_some_and(|v| is_replay_env_two(v))
     {
         return false;
     }
@@ -750,7 +829,7 @@ fn recording_span_session_id(span: &Span) -> Option<String> {
                 .get(key)
                 .filter(|val| is_valid_session_id(val))
         })
-        .map(|val| val.trim().to_owned())
+        .cloned()
 }
 
 fn strip_invalid_session_aliases(attrs: &mut std::collections::HashMap<String, String>) {
@@ -812,13 +891,13 @@ fn parse_baggage_header_pair(header: &str) -> (Option<String>, Option<String>) {
         if key != "sp.session.id" && key != "session.id" {
             continue;
         }
-        let Some(decoded) = percent_decode_strict(raw_v.trim()) else {
+        let Some(decoded) = percent_decode_strict(raw_v) else {
             continue;
         };
         if !is_valid_session_id(&decoded) {
             continue;
         }
-        let sid = decoded.trim().to_string();
+        let sid = decoded;
         if key == "sp.session.id" {
             return (Some(sid), fallback);
         }
@@ -847,7 +926,7 @@ where
 }
 
 fn extract_baggage_from_raw_value(raw: &str) -> (Option<String>, Option<String>) {
-    let stripped = crate::models::strip_nested_json_prefix(raw).unwrap_or(raw);
+    let stripped = crate::models::decode_stored_text(raw);
     if stripped.trim_start().starts_with('[') {
         if let Ok(items) = serde_json::from_str::<Vec<String>>(stripped) {
             let mut fallback: Option<String> = None;
@@ -880,7 +959,7 @@ fn extract_baggage_from_map(attrs: &HashMap<String, String>) -> Option<String> {
         }
     }
     if let Some(raw_headers) = attrs.get("http.request.headers") {
-        let stripped = crate::models::strip_nested_json_prefix(raw_headers).unwrap_or(raw_headers);
+        let stripped = crate::models::decode_stored_text(raw_headers);
         if let Ok(obj) = serde_json::from_str::<HashMap<String, serde_json::Value>>(stripped) {
             for (k, v) in obj {
                 if !k.eq_ignore_ascii_case("baggage") {
@@ -981,7 +1060,7 @@ pub fn validate_and_normalize_ingest_batch_with_baggage(
                         .filter(|val| is_valid_session_id(val))
                 })
             })
-            .map(|val| val.trim().to_owned());
+            .cloned();
 
         strip_invalid_session_aliases(&mut span.attributes);
         strip_invalid_session_aliases(&mut span.resource_attributes);
@@ -2072,8 +2151,10 @@ mod tests {
         };
         use chrono::Utc;
 
-        assert!(is_valid_session_id("sess-123_ABC:ok+plus"));
-        assert!(is_valid_session_id("  trimmed-ok  "));
+        assert!(is_valid_session_id("sess-123_ABC:ok+plus=eq"));
+        assert!(!is_valid_session_id("  trimmed-ok  "));
+        assert!(!is_valid_session_id(" abc "));
+        assert!(!is_valid_session_id("\tabc\n"));
         assert!(!is_valid_session_id(""));
         assert!(!is_valid_session_id("   "));
         assert!(!is_valid_session_id("has space"));

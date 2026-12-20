@@ -113,17 +113,11 @@ pub fn parse_timestamp_text(text: &str) -> Option<DateTime<Utc>> {
 }
 
 pub fn map_string_map(value: Option<&Value>) -> HashMap<String, String> {
+    // Stored VARIANT/JSON attribute values are already decoded once at the write boundary;
+    // never strip any string prefix on read (§2, §5.2.5).
     value
         .map(attribute_map_json_to_string_map)
         .unwrap_or_default()
-        .into_iter()
-        .map(|(k, v)| {
-            let cleaned = crate::models::strip_nested_json_prefix(&v)
-                .map(str::to_owned)
-                .unwrap_or(v);
-            (k, cleaned)
-        })
-        .collect()
 }
 
 pub fn map_events(value: Option<&Value>) -> Vec<Value> {
@@ -277,9 +271,7 @@ pub fn rows_to_objects(columns: &[String], rows: &[Vec<Value>]) -> Vec<Value> {
                         Some("") => Value::Null,
                         _ => raw,
                     },
-                    "attributes" | "resource_attributes" => {
-                        strip_projected_attribute_map_prefixes(parse_projected_json_value(raw))
-                    }
+                    "attributes" | "resource_attributes" => parse_projected_json_value(raw),
                     "events" => Value::Array(map_events(Some(&raw))),
                     "start_time" | "end_time" | "timestamp" | "end_timestamp"
                     | "observed_timestamp" => parse_timestamp_value(&raw)
@@ -448,28 +440,6 @@ fn apply_observation_payload_suppression_to_span_object(object: &mut Map<String,
     }
 }
 
-fn strip_projected_attribute_map_prefixes(value: Value) -> Value {
-    match value {
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(k, v)| {
-                    let cleaned = match v {
-                        Value::String(text) => {
-                            match crate::models::strip_nested_json_prefix(&text) {
-                                Some(stripped) => Value::String(stripped.to_owned()),
-                                None => Value::String(text),
-                            }
-                        }
-                        other => other,
-                    };
-                    (k, cleaned)
-                })
-                .collect(),
-        ),
-        other => other,
-    }
-}
-
 fn rows_to_search_response(
     scope: &TelemetrySearchScope,
     columns: &[String],
@@ -621,24 +591,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rows_to_objects_preserves_opaque_sp_json_strings_and_strips_only_internal_sentinel() {
-        let p = crate::models::NESTED_JSON_PREFIX;
+    fn rows_to_objects_preserves_opaque_strings_including_sentinel_literals() {
         let columns = vec![
             "span_id".to_string(),
             "attributes".to_string(),
             "resource_attributes".to_string(),
         ];
+        // Simulates DuckDB VARIANT -> JSON projection: structured arrays are native JSON arrays,
+        // and native strings (even those starting with U+001E / sp.json: / sp-json:) are opaque strings.
         let attr_obj = serde_json::json!({
-            "gen_ai.response.finish_reasons": format!(r#"{p}["stop"]"#),
+            "gen_ai.response.finish_reasons": ["stop"],
             "plain": r#"{"a":1}"#,
             "opaque.dot": "sp.json:hello",
             "opaque.dash": "sp-json:hello",
             "opaque.dot.json": r#"sp.json:["stop"]"#,
+            "opaque.sentinel.plain": "\u{001e}sp.structured:hello",
+            "opaque.sentinel.json": "\u{001e}j:[1,2]",
+            "opaque.sentinel.escaped": "\u{001e}s:nested",
         });
         let res_obj = serde_json::json!({
             "service.name": "travel-agent",
-            "process.command_args": format!(r#"{p}["node"]"#),
+            "process.command_args": ["node"],
             "opaque.resource": "sp.json:keep-me",
+            "opaque.resource.sentinel": "\u{001e}j:{\"k\":1}",
         });
         let rows = vec![vec![
             Value::String("sp_1".to_string()),
@@ -650,7 +625,7 @@ mod tests {
         assert_eq!(objects.len(), 1);
         assert_eq!(
             objects[0]["attributes"]["gen_ai.response.finish_reasons"],
-            "[\"stop\"]"
+            serde_json::json!(["stop"])
         );
         assert_eq!(objects[0]["attributes"]["plain"], "{\"a\":1}");
         assert_eq!(objects[0]["attributes"]["opaque.dot"], "sp.json:hello");
@@ -660,12 +635,28 @@ mod tests {
             r#"sp.json:["stop"]"#
         );
         assert_eq!(
+            objects[0]["attributes"]["opaque.sentinel.plain"],
+            "\u{001e}sp.structured:hello"
+        );
+        assert_eq!(
+            objects[0]["attributes"]["opaque.sentinel.json"],
+            "\u{001e}j:[1,2]"
+        );
+        assert_eq!(
+            objects[0]["attributes"]["opaque.sentinel.escaped"],
+            "\u{001e}s:nested"
+        );
+        assert_eq!(
             objects[0]["resource_attributes"]["process.command_args"],
-            "[\"node\"]"
+            serde_json::json!(["node"])
         );
         assert_eq!(
             objects[0]["resource_attributes"]["opaque.resource"],
             "sp.json:keep-me"
+        );
+        assert_eq!(
+            objects[0]["resource_attributes"]["opaque.resource.sentinel"],
+            "\u{001e}j:{\"k\":1}"
         );
         assert_eq!(
             objects[0]["resource_attributes"]["service.name"],

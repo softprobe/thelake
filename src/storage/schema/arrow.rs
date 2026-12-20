@@ -684,42 +684,57 @@ fn spans_to_record_batch_inner(
     );
     let links_array = build_reserved_metadata_array(spans, "__softprobe.links", &links_field)?;
 
-    // Events are nested payload values. Serialize once to JSON text for the
-    // Parquet staging file; the traces ingest projection casts this field to
-    // DuckDB JSON before it enters DuckLake.
+    // Events are nested payload values. Decode each stored attribute value once (rehydrating
+    // structured OTLP values while keeping escaped native strings opaque) before JSON staging.
     let events_array: ArrayRef = Arc::new(StringArray::from(
         spans
             .iter()
-            .map(|span| serde_json::to_string(&span.events))
-            .collect::<std::result::Result<Vec<_>, _>>()?,
+            .map(|span| encode_span_events_json(&span.events))
+            .collect::<Result<Vec<_>>>()?,
     ));
 
-    // HTTP body fields (extracted from span events by extract_http_data_from_events())
+    // HTTP body fields (extracted from span events / aliases; unescaped once from stored representation).
     let http_request_methods: ArrayRef = Arc::new(StringArray::from(
         spans
             .iter()
-            .map(|s| s.http_request_method.as_deref())
+            .map(|s| {
+                s.http_request_method
+                    .as_deref()
+                    .map(crate::models::decode_stored_text)
+            })
             .collect::<Vec<_>>(),
     ));
 
     let http_request_paths: ArrayRef = Arc::new(StringArray::from(
         spans
             .iter()
-            .map(|s| s.http_request_path.as_deref())
+            .map(|s| {
+                s.http_request_path
+                    .as_deref()
+                    .map(crate::models::decode_stored_text)
+            })
             .collect::<Vec<_>>(),
     ));
 
     let http_request_headers: ArrayRef = Arc::new(StringArray::from(
         spans
             .iter()
-            .map(|s| s.http_request_headers.as_deref())
+            .map(|s| {
+                s.http_request_headers
+                    .as_deref()
+                    .map(crate::models::decode_stored_text)
+            })
             .collect::<Vec<_>>(),
     ));
 
     let http_request_bodies: ArrayRef = Arc::new(StringArray::from(
         spans
             .iter()
-            .map(|s| s.http_request_body.as_deref())
+            .map(|s| {
+                s.http_request_body
+                    .as_deref()
+                    .map(crate::models::decode_stored_text)
+            })
             .collect::<Vec<_>>(),
     ));
 
@@ -733,14 +748,22 @@ fn spans_to_record_batch_inner(
     let http_response_headers: ArrayRef = Arc::new(StringArray::from(
         spans
             .iter()
-            .map(|s| s.http_response_headers.as_deref())
+            .map(|s| {
+                s.http_response_headers
+                    .as_deref()
+                    .map(crate::models::decode_stored_text)
+            })
             .collect::<Vec<_>>(),
     ));
 
     let http_response_bodies: ArrayRef = Arc::new(StringArray::from(
         spans
             .iter()
-            .map(|s| s.http_response_body.as_deref())
+            .map(|s| {
+                s.http_response_body
+                    .as_deref()
+                    .map(crate::models::decode_stored_text)
+            })
             .collect::<Vec<_>>(),
     ));
 
@@ -919,6 +942,30 @@ fn insert_json_value_into_object<S: BuilderSpecificState>(
     }
 }
 
+fn encode_span_events_json(events: &[crate::models::SpanEvent]) -> Result<String> {
+    let encoded: Vec<Value> = events
+        .iter()
+        .map(|ev| {
+            let attrs: serde_json::Map<String, Value> = ev
+                .attributes
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        crate::storage::schema::attribute_map::typed_json_value(v),
+                    )
+                })
+                .collect();
+            serde_json::json!({
+                "name": ev.name,
+                "timestamp": ev.timestamp,
+                "attributes": Value::Object(attrs),
+            })
+        })
+        .collect();
+    Ok(serde_json::to_string(&encoded)?)
+}
+
 fn build_span_attributes_variant_array<'a, I>(
     maps: I,
     row_capacity: usize,
@@ -935,13 +982,16 @@ where
             if filter_reserved && key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX) {
                 continue;
             }
-            if let Some(payload) = crate::models::strip_nested_json_prefix(value) {
-                match serde_json::from_str::<Value>(payload) {
-                    Ok(parsed) => insert_json_value_into_object(&mut obj, key, &parsed),
-                    Err(_) => obj.insert(key.as_str(), value.as_str()),
+            match crate::models::decode_stored_attr(value) {
+                crate::models::DecodedStoredAttr::StructuredJson(payload) => {
+                    match serde_json::from_str::<Value>(payload) {
+                        Ok(parsed) => insert_json_value_into_object(&mut obj, key, &parsed),
+                        Err(_) => obj.insert(key.as_str(), payload),
+                    }
                 }
-            } else {
-                obj.insert(key.as_str(), value.as_str());
+                crate::models::DecodedStoredAttr::String(plain) => {
+                    obj.insert(key.as_str(), plain);
+                }
             }
         }
         obj.finish();

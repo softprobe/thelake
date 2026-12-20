@@ -38,7 +38,6 @@ const TRACE_UNFILTERED_SUMMARY_SCAN_SQL: &str = include_str!("trace_unfiltered_s
 const TRACE_LOOKUP_SCAN_SQL: &str = include_str!("trace_lookup_scan.sql");
 const TRACE_ID_FILTER_SQL: &str = include_str!("trace_id_filter.sql");
 const EXCLUDE_RECORDING_FILTER_SQL: &str = include_str!("exclude_recording_filter.sql");
-const OBS_ISOLATION_FILTER_SQL: &str = include_str!("mixed_fleet_obs_isolation_filter.sql");
 const TAG_NAMES_MAP_KEYS_SQL: &str = include_str!("tag_names_map_keys.sql");
 const TAG_EVENT_LINK_ROWS_SQL: &str = include_str!("tag_event_link_rows.sql");
 const TAG_VALUES_SQL: &str = include_str!("tag_values.sql");
@@ -149,7 +148,10 @@ pub(crate) fn tag_names_map_keys_sql(
         .scan_with_timestamp_filter("", |bound| {
             TAG_NAMES_MAP_KEYS_SQL
                 .replace("{{timestamp_filter}}", bound)
-                .replace("{{obs_isolation_filter}}", OBS_ISOLATION_FILTER_SQL)
+                .replace(
+                    "{{obs_isolation_filter}}",
+                    crate::sql::tempo_obs_isolation_filter_sql(),
+                )
                 .replace("{{limit}}", &limit.to_string())
         })
         .into_sql();
@@ -168,7 +170,10 @@ pub(crate) fn tag_event_link_rows_sql(
         .scan_with_timestamp_filter("", |bound| {
             TAG_EVENT_LINK_ROWS_SQL
                 .replace("{{timestamp_filter}}", bound)
-                .replace("{{obs_isolation_filter}}", OBS_ISOLATION_FILTER_SQL)
+                .replace(
+                    "{{obs_isolation_filter}}",
+                    crate::sql::tempo_obs_isolation_filter_sql(),
+                )
                 .replace("{{limit}}", &limit.to_string())
         })
         .into_sql();
@@ -189,7 +194,10 @@ pub(crate) fn tag_values_sql(
         .scan_with_timestamp_filter("", |bound| {
             TAG_VALUES_SQL
                 .replace("{{timestamp_filter}}", bound)
-                .replace("{{obs_isolation_filter}}", OBS_ISOLATION_FILTER_SQL)
+                .replace(
+                    "{{obs_isolation_filter}}",
+                    crate::sql::tempo_obs_isolation_filter_sql(),
+                )
                 .replace("{{tag_expr}}", &tag_expr)
                 .replace("{{limit}}", &limit.to_string())
         })
@@ -276,6 +284,13 @@ fn compile_trace_scan_sql(
     let trimmed_attributes = trimmed_map_json_expr("attributes", &preserve_keys);
     let trimmed_resource_attributes = trimmed_map_json_expr("resource_attributes", &preserve_keys);
 
+    let outer_row_predicate = row_predicate
+        .replace("start_time_unix_nano", TRACE_START_NS_EXPR)
+        .replace(
+            "end_time_unix_nano",
+            "CAST(epoch_ns(end_timestamp) AS BIGINT)",
+        );
+
     Ok(window
         .scan_with_timestamp_filter("", |bound| {
             let trace_id_prefix = match trace_id.as_deref() {
@@ -285,10 +300,14 @@ fn compile_trace_scan_sql(
             template
                 .replace("{{trace_id_prefix}}", &trace_id_prefix)
                 .replace("{{timestamp_filter}}", bound)
-                .replace("{{obs_isolation_filter}}", OBS_ISOLATION_FILTER_SQL)
+                .replace(
+                    "{{obs_isolation_filter}}",
+                    crate::sql::tempo_obs_isolation_filter_sql(),
+                )
                 .replace("{{default_observation_filter}}", default_observation_filter)
                 .replace("{{filter_extra_columns}}", &filter_extra_columns)
                 .replace("{{row_predicate}}", &row_predicate)
+                .replace("{{outer_row_predicate}}", &outer_row_predicate)
                 .replace("{{duration_predicate}}", &duration_predicate)
                 .replace("{{trace_limit}}", &trace_limit.to_string())
                 .replace("{{cap}}", &cap.to_string())
@@ -1097,7 +1116,8 @@ mod tests {
                 .expect("outer SELECT boundary after WITH block");
             let qualification_sql = &sql[..outer_pos];
             let outer_select = &sql[outer_pos..];
-            let stripped_obs_mode = qualification_sql.replace(OBS_ISOLATION_FILTER_SQL, "");
+            let stripped_obs_mode =
+                qualification_sql.replace(crate::sql::tempo_obs_isolation_filter_sql(), "");
             assert!(
                 !stripped_obs_mode.contains("attributes"),
                 "qualification CTE must not project or read non-obs-mode attributes/resource_attributes for scalar query {query}: {qualification_sql}"
@@ -1141,7 +1161,8 @@ mod tests {
             trace_scan_sql(windowed(&empty, Some(&span_sel), None, None, 10), None).expect("sql");
         let span_qual =
             &span_sql.as_str()[..span_sql.as_str().find("qualified_traces AS").unwrap()];
-        let span_qual_stripped = span_qual.replace(OBS_ISOLATION_FILTER_SQL, "");
+        let span_qual_stripped =
+            span_qual.replace(crate::sql::tempo_obs_isolation_filter_sql(), "");
         assert!(span_qual_stripped.contains("attributes"));
         assert!(!span_qual_stripped.contains("resource_attributes"));
         assert!(!span_qual_stripped.contains("instrumentation_scope"));
@@ -1240,10 +1261,11 @@ mod tests {
             .expect("quoted sql");
         let filter_head = quoted_sql
             .as_str()
-            .split("matching_spans AS")
+            .split("matching_traces AS")
             .next()
             .expect("filter_base section");
-        let filter_head_stripped = filter_head.replace(OBS_ISOLATION_FILTER_SQL, "");
+        let filter_head_stripped =
+            filter_head.replace(crate::sql::tempo_obs_isolation_filter_sql(), "");
         assert!(!filter_head_stripped.contains("resource_attributes"));
         assert!(!filter_head_stripped.contains("events"));
 

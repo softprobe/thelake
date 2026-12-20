@@ -7,14 +7,10 @@ WITH filter_base AS (
     FROM traces
     WHERE {{trace_id_prefix}}{{timestamp_filter}}{{obs_isolation_filter}}{{default_observation_filter}}
 ),
-matching_spans AS (
-    SELECT DISTINCT trace_id, span_id
-    FROM filter_base
-    WHERE {{row_predicate}}
-),
 matching_traces AS (
     SELECT DISTINCT trace_id
-    FROM matching_spans
+    FROM filter_base
+    WHERE {{row_predicate}}
 ),
 qualified_traces AS (
     SELECT trace_id
@@ -27,36 +23,30 @@ qualified_traces AS (
     LIMIT {{trace_limit}}
 )
 SELECT
-    r.*,
-    (ms.span_id IS NOT NULL) AS sql_matched_filter
-FROM (
-    SELECT
-        trace_id,
-        span_id,
-        parent_span_id,
-        message_type,
-        span_kind,
-        app_id,
-        agent_id,
-        agent_name,
-        session_id,
-        CAST(epoch_ns(timestamp) AS BIGINT) AS start_time_unix_nano,
-        CAST(epoch_ns(end_timestamp) AS BIGINT) AS end_time_unix_nano,
-        {{trimmed_attributes}} AS attributes,
-        {{trimmed_resource_attributes}} AS resource_attributes,
-        status_code,
-        status_message,
-        observation_type,
-        model_name,
-        model_provider,
-        user_id,
-        session_attr_id,
-        service_name
-    FROM traces
-    WHERE {{trace_id_prefix}}{{timestamp_filter}}{{obs_isolation_filter}}{{default_observation_filter}}
-      AND trace_id IN (SELECT trace_id FROM qualified_traces)
-) AS r
-LEFT JOIN matching_spans ms
-  ON ms.trace_id = r.trace_id AND ms.span_id = r.span_id
-ORDER BY r.trace_id ASC, r.start_time_unix_nano ASC, r.span_id ASC
+    trace_id,
+    span_id,
+    parent_span_id,
+    message_type,
+    span_kind,
+    app_id,
+    agent_id,
+    agent_name,
+    session_id,
+    CAST(epoch_ns(timestamp) AS BIGINT) AS start_time_unix_nano,
+    CAST(epoch_ns(end_timestamp) AS BIGINT) AS end_time_unix_nano,
+    {{trimmed_attributes}} AS attributes,
+    {{trimmed_resource_attributes}} AS resource_attributes,
+    status_code,
+    status_message,
+    observation_type,
+    model_name,
+    model_provider,
+    user_id,
+    session_attr_id,
+    service_name,
+    COALESCE(({{outer_row_predicate}}), FALSE) AS sql_matched_filter
+FROM traces
+WHERE {{trace_id_prefix}}{{timestamp_filter}}{{obs_isolation_filter}}{{default_observation_filter}}
+  AND trace_id IN (SELECT trace_id FROM qualified_traces)
+ORDER BY trace_id ASC, start_time_unix_nano ASC, span_id ASC
 LIMIT {{cap}}

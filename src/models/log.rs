@@ -222,6 +222,7 @@ impl Log {
         use crate::models::attr_keys::SESSION_ID_PRECEDENCE;
         use crate::models::span::is_valid_session_id;
 
+        // Strict raw `0x21..=0x7E`, `1..=128` B validation without trimming (§2, §5.2.6).
         SESSION_ID_PRECEDENCE
             .iter()
             .find_map(|key| attributes.get(*key).filter(|val| is_valid_session_id(val)))
@@ -232,7 +233,7 @@ impl Log {
                         .filter(|val| is_valid_session_id(val))
                 })
             })
-            .map(|val| val.trim().to_owned())
+            .cloned()
     }
 
     /// Extract log body as string (preserves non-scalar AnyValues as JSON text).

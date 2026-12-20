@@ -268,15 +268,36 @@ pub struct PromotionSpecActivation {
     pub target_tables: String,
 }
 
+/// Canonicalize telemetry table enum values into deterministic alphabetical order without duplicates.
+pub fn canonicalize_telemetry_tables(tables: &[TelemetryTable]) -> Vec<TelemetryTable> {
+    let mut out = tables.to_vec();
+    out.sort_by_key(telemetry_table_bare_name);
+    out.dedup();
+    out
+}
+
+/// Canonicalize raw telemetry table names (trim, lowercase, sort, dedup) for family identity.
+pub fn canonicalize_telemetry_table_names(target_tables: &[String]) -> Vec<String> {
+    let mut out = target_tables
+        .iter()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>();
+    out.sort();
+    out.dedup();
+    out
+}
+
 pub fn telemetry_spec_activation(
     manifest_yaml: &str,
     target_tables: &[String],
 ) -> PromotionSpecActivation {
+    let canonical_tables = canonicalize_telemetry_table_names(target_tables);
     PromotionSpecActivation {
         spec_id: telemetry_spec_id(manifest_yaml),
         manifest_hash: promotion_manifest_hash(manifest_yaml),
         target_kind: "telemetry_columns",
-        target_tables: target_tables.join(","),
+        target_tables: canonical_tables.join(","),
     }
 }
 
@@ -401,10 +422,9 @@ pub async fn load_active_telemetry_columns_manifests(
     client: &tokio_postgres::Client,
     tenant_schema: &str,
 ) -> Result<Vec<TelemetryColumnsManifest>, PromotionSpecLoadError> {
-    let schema = quote_sql_ident(tenant_schema);
-    let sql = format!(
-        "SELECT spec_id, manifest_json FROM {schema}.promotion_specs WHERE status = 'active' AND target_kind = 'telemetry_columns';"
-    );
+    let schema = tenant_schema.replace('"', "\"\"");
+    let sql = include_str!("sql/schema/promotion_specs_load_active_telemetry.sql")
+        .replace("{{schema}}", &schema);
     let rows = client
         .query(&sql, &[])
         .await
@@ -815,6 +835,7 @@ pub fn merge_telemetry_columns_manifests(
         }
     }
 
+    let tables = canonicalize_telemetry_tables(&tables);
     let merged = TelemetryColumnsManifest {
         target: TelemetryColumnsTarget { tables },
         columns,
@@ -870,12 +891,11 @@ fn raw_column_from_domain(column: &PromotionColumn) -> RawPromotionColumn {
 /// deserializes from (via `serde_yaml`) so there is one source of truth for the wire shape and no
 /// risk of un-escaped scalars from hand-built YAML strings.
 pub fn telemetry_columns_manifest_to_yaml(manifest: &TelemetryColumnsManifest) -> String {
+    let canonical_tables = canonicalize_telemetry_tables(&manifest.target.tables);
     let raw = RawPromotionManifest {
         spec_version: PROMOTION_SPEC_VERSION.to_string(),
         target: RawTarget::TelemetryColumns {
-            tables: manifest
-                .target
-                .tables
+            tables: canonical_tables
                 .iter()
                 .map(|t| telemetry_table_bare_name(t).to_string())
                 .collect(),
@@ -942,20 +962,21 @@ pub fn extract_manifest_column_names_raw(manifest_yaml: &str) -> Vec<String> {
 
 /// Merge an incoming `telemetry_columns` manifest with existing active manifests targeting the
 /// exact same table set, preserving compatible non-overlapping workspace custom columns and
-/// rejecting type/nullability conflicts before DDL or activation (§4.1.A Step 5).
+/// rejecting type/nullability conflicts (and incompatible duplicate sources across overlapping
+/// active table families) before DDL or activation (§4.1.A Step 5).
 pub fn merge_telemetry_promotion_preserving_custom(
     existing: &[TelemetryColumnsManifest],
     incoming: &TelemetryColumnsManifest,
 ) -> Result<TelemetryColumnsManifest, PromotionValidationError> {
     validate_telemetry_column_additive(incoming)?;
-    let incoming_tables: HashSet<&'static str> = incoming
-        .target
-        .tables
+    let canonical_incoming_tables = canonicalize_telemetry_tables(&incoming.target.tables);
+    let incoming_tables: HashSet<&'static str> = canonical_incoming_tables
         .iter()
         .map(telemetry_table_bare_name)
         .collect();
     let mut columns: Vec<PromotionColumn> = Vec::new();
     let mut index_by_name: HashMap<String, usize> = HashMap::new();
+    let mut overlapping_columns: HashMap<String, Vec<PromotionColumn>> = HashMap::new();
 
     for manifest in existing {
         let table_set: HashSet<&'static str> = manifest
@@ -964,21 +985,64 @@ pub fn merge_telemetry_promotion_preserving_custom(
             .iter()
             .map(telemetry_table_bare_name)
             .collect();
-        if table_set != incoming_tables {
-            continue;
-        }
-        for col in &manifest.columns {
-            let key = col.name.to_ascii_lowercase();
-            if index_by_name.contains_key(&key) {
-                continue;
+        if table_set == incoming_tables {
+            for col in &manifest.columns {
+                let key = col.name.to_ascii_lowercase();
+                if index_by_name.contains_key(&key) {
+                    continue;
+                }
+                index_by_name.insert(key, columns.len());
+                columns.push(col.clone());
             }
-            index_by_name.insert(key, columns.len());
-            columns.push(col.clone());
+        } else if !table_set.is_disjoint(&incoming_tables) {
+            // Different active family that shares at least one target table (e.g. `[traces]` vs
+            // `[logs, traces]`). Both families remain active simultaneously, so any column shared
+            // between them must have an identical type, nullability, and source definition.
+            for col in &manifest.columns {
+                overlapping_columns
+                    .entry(col.name.to_ascii_lowercase())
+                    .or_default()
+                    .push(col.clone());
+            }
         }
     }
 
     for (idx, col) in incoming.columns.iter().enumerate() {
         let key = col.name.to_ascii_lowercase();
+        if let Some(overlaps) = overlapping_columns.get(&key) {
+            for overlap in overlaps {
+                if overlap.data_type != col.data_type {
+                    return Err(PromotionValidationError::new(
+                        "column_type_conflict",
+                        format!("columns[{idx}].type"),
+                        format!(
+                            "column '{}' has active type {:?} in an overlapping table family, conflicting with requested type {:?}",
+                            col.name, overlap.data_type, col.data_type
+                        ),
+                    ));
+                }
+                if overlap.nullable != col.nullable {
+                    return Err(PromotionValidationError::new(
+                        "column_nullability_conflict",
+                        format!("columns[{idx}].nullable"),
+                        format!(
+                            "column '{}' has active nullable={} in an overlapping table family, conflicting with requested nullable={}",
+                            col.name, overlap.nullable, col.nullable
+                        ),
+                    ));
+                }
+                if overlap.source != col.source {
+                    return Err(PromotionValidationError::new(
+                        "merge_conflicting_duplicate_column",
+                        format!("columns[{idx}].source"),
+                        format!(
+                            "column '{}' is already declared with a different source in an overlapping active table family",
+                            col.name
+                        ),
+                    ));
+                }
+            }
+        }
         if let Some(&pos) = index_by_name.get(&key) {
             let prev = &columns[pos];
             if prev.data_type != col.data_type {
@@ -1009,7 +1073,9 @@ pub fn merge_telemetry_promotion_preserving_custom(
     }
 
     let merged = TelemetryColumnsManifest {
-        target: incoming.target.clone(),
+        target: TelemetryColumnsTarget {
+            tables: canonical_incoming_tables,
+        },
         columns,
     };
     validate_telemetry_column_additive(&merged)?;
@@ -1160,17 +1226,35 @@ pub fn extract_telemetry_promoted_value(
             }
         }
         PromotionSource::HttpRequestBody { json_path } => {
-            if global_suppressed {
+            if global_suppressed
+                || (row.provenance.is_observation()
+                    && row.events.iter().any(|ev| {
+                        ev.name == crate::payload_policy::canonical_events::HTTP_REQUEST
+                            && event_has_non_empty_attr(
+                                ev,
+                                crate::payload_policy::status_keys::PAYLOAD_OMITTED_REASON,
+                            )
+                    }))
+            {
                 Ok(None)
             } else {
-                extract_json_path_string(row.http_request_body, json_path, &column.name)
+                extract_json_path_string(row.http_request_body, json_path, &column.name, true)
             }
         }
         PromotionSource::HttpResponseBody { json_path } => {
-            if global_suppressed {
+            if global_suppressed
+                || (row.provenance.is_observation()
+                    && row.events.iter().any(|ev| {
+                        ev.name == crate::payload_policy::canonical_events::HTTP_RESPONSE
+                            && event_has_non_empty_attr(
+                                ev,
+                                crate::payload_policy::status_keys::PAYLOAD_OMITTED_REASON,
+                            )
+                    }))
+            {
                 Ok(None)
             } else {
-                extract_json_path_string(row.http_response_body, json_path, &column.name)
+                extract_json_path_string(row.http_response_body, json_path, &column.name, true)
             }
         }
     };
@@ -1393,10 +1477,10 @@ fn extract_business_column_value(
             .and_then(|event| event.attributes.get(key))
             .cloned()),
         PromotionSource::HttpRequestBody { json_path } => {
-            extract_json_path_string(input.http_request_body, json_path, &column.name)
+            extract_json_path_string(input.http_request_body, json_path, &column.name, false)
         }
         PromotionSource::HttpResponseBody { json_path } => {
-            extract_json_path_string(input.http_response_body, json_path, &column.name)
+            extract_json_path_string(input.http_response_body, json_path, &column.name, false)
         }
     }
 }
@@ -1436,6 +1520,7 @@ fn extract_json_path_string(
     body: Option<&str>,
     json_path: &str,
     column_name: &str,
+    report_missing_path_as_error: bool,
 ) -> Result<Option<String>, PromotionValidationError> {
     let Some(body) = body else {
         return Ok(None);
@@ -1448,6 +1533,13 @@ fn extract_json_path_string(
         )
     })?;
     let Some(value) = select_simple_json_path(&doc, json_path) else {
+        if report_missing_path_as_error {
+            return Err(PromotionValidationError::new(
+                "promotion_value_missing_path",
+                format!("columns.{column_name}"),
+                format!("JSON path '{json_path}' did not match any field in HTTP body"),
+            ));
+        }
         return Ok(None);
     };
     Ok(Some(json_value_to_storage_string(value)))
@@ -1664,6 +1756,7 @@ fn validate_telemetry_target(
         }
         out.push(parsed);
     }
+    let out = canonicalize_telemetry_tables(&out);
     Ok(TelemetryColumnsTarget { tables: out })
 }
 
@@ -2209,11 +2302,11 @@ columns:
         assert_eq!(ddls.len(), 4);
         assert_eq!(
             ddls[0],
-            r#"ALTER TABLE "softprobe"."tenant_alpha".traces ADD COLUMN IF NOT EXISTS "division_name" VARCHAR;"#
+            r#"ALTER TABLE "softprobe"."tenant_alpha".logs ADD COLUMN IF NOT EXISTS "division_name" VARCHAR;"#
         );
         assert_eq!(
             ddls[3],
-            r#"ALTER TABLE "softprobe"."tenant_alpha".logs ADD COLUMN IF NOT EXISTS "checkout_latency_ms" DOUBLE;"#
+            r#"ALTER TABLE "softprobe"."tenant_alpha".traces ADD COLUMN IF NOT EXISTS "checkout_latency_ms" DOUBLE;"#
         );
     }
 
@@ -2888,12 +2981,15 @@ columns:
 "#,
         );
 
-        let merged = super::merge_telemetry_columns_manifests(&[a, b]).expect("merge");
+        let merged =
+            super::merge_telemetry_columns_manifests(&[a.clone(), b.clone()]).expect("merge");
+        let merged_rev = super::merge_telemetry_columns_manifests(&[b, a]).expect("merge rev");
 
         assert_eq!(
             merged.target.tables,
-            vec![super::TelemetryTable::Traces, super::TelemetryTable::Logs]
+            vec![super::TelemetryTable::Logs, super::TelemetryTable::Traces]
         );
+        assert_eq!(merged_rev.target.tables, merged.target.tables);
         assert_eq!(merged.columns.len(), 2);
     }
 

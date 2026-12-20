@@ -231,7 +231,7 @@ pub fn compile_session_search_sql(
                 .replace("{{timestamp_filter}}", bound)
                 .replace(
                     "{{obs_isolation_filter}}",
-                    crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL,
+                    crate::sql::observation_visible_base_sql(),
                 )
                 .replace("{{usage_leaf_ctes}}", &usage_leaf_ctes)
                 .replace("{{having_sql}}", &having_sql)
@@ -385,7 +385,7 @@ pub fn compile_span_search_sql(request: &SpanSearchRequest) -> Result<String, St
                 .replace("{{timestamp_filter}}", bound)
                 .replace(
                     "{{obs_isolation_filter}}",
-                    crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL,
+                    crate::sql::observation_visible_base_sql(),
                 )
                 .replace("{{cursor_suffix}}", &cursor_suffix)
                 .replace("{{fetch}}", &fetch)
@@ -409,7 +409,7 @@ pub fn compile_span_detail_sql(
                 .replace("{{timestamp_filter}}", bound)
                 .replace(
                     "{{obs_isolation_filter}}",
-                    crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL,
+                    crate::sql::observation_visible_base_sql(),
                 )
         })
         .into_sql())
@@ -455,7 +455,7 @@ pub fn compile_trace_summary_sql(
                 .replace("{{timestamp_filter}}", bound)
                 .replace(
                     "{{obs_isolation_filter}}",
-                    crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL,
+                    crate::sql::observation_visible_base_sql(),
                 )
                 .replace("{{usage_leaf_ctes}}", &usage_leaf_ctes)
         })
@@ -494,7 +494,7 @@ pub fn compile_trace_spans_sql(
                 .replace("{{timestamp_filter}}", bound)
                 .replace(
                     "{{obs_isolation_filter}}",
-                    crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL,
+                    crate::sql::observation_visible_base_sql(),
                 )
                 .replace("{{cursor_suffix}}", &cursor_suffix)
                 .replace("{{fetch}}", &fetch)
@@ -562,7 +562,7 @@ fn exclude_recording_observation_sql() -> String {
     format!(
         "COALESCE({}, '') <> 'recording' AND {}",
         expr_observation_type(),
-        crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL
+        crate::sql::observation_visible_base_sql()
     )
 }
 
@@ -604,7 +604,7 @@ pub fn compile_scores_for_trace_sql(
                 .replace("{{timestamp_filter}}", bound)
                 .replace(
                     "{{obs_isolation_filter}}",
-                    crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL,
+                    crate::sql::observation_visible_base_sql(),
                 )
         })
         .into_sql())
