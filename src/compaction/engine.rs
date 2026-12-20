@@ -649,7 +649,14 @@ fn build_daily_partition_ttl_scripts_for_conn(
     for table in maintenance_table_names() {
         let (exists, has_mocker_cols): (bool, bool) = conn.query_row(
             metadata_sql,
-            duckdb::params![attach_alias, pg_namespace, table, attach_alias, pg_namespace, table],
+            duckdb::params![
+                attach_alias,
+                pg_namespace,
+                table,
+                attach_alias,
+                pg_namespace,
+                table
+            ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         if exists {
@@ -685,19 +692,20 @@ fn build_daily_partition_ttl_scripts(
         return Ok(Vec::new());
     }
     if config.daily_partition_ttl_days == 0 {
-        anyhow::bail!("daily_partition_ttl_days must be >= 1 when daily_partition_ttl_enabled is true");
+        anyhow::bail!(
+            "daily_partition_ttl_days must be >= 1 when daily_partition_ttl_enabled is true"
+        );
     }
     let days = i64::try_from(config.daily_partition_ttl_days)
         .map_err(|_| anyhow!("daily_partition_ttl_days overflows i64"))?;
     let cutoff = now - chrono::Duration::days(days);
-    let replay_retention = config
-        .rolling_case_index_table
-        .as_deref()
-        .map(|rolling| crate::sql::maintenance::ReplayRetentionSources {
+    let replay_retention = config.rolling_case_index_table.as_deref().map(|rolling| {
+        crate::sql::maintenance::ReplayRetentionSources {
             rolling_case_index_table: rolling,
             pinned_mocker_table: config.pinned_mocker_table.as_deref(),
             active_replay_traces_table: config.active_replay_traces_table.as_deref(),
-        });
+        }
+    });
     let fence = Some(crate::sql::maintenance::DailyPartitionTtlFence {
         registry_schema,
         scope_key,
@@ -984,7 +992,9 @@ mod tests {
     fn daily_partition_ttl_maintenance_wiring_respects_config_and_fails_closed() {
         use chrono::TimeZone;
 
-        let now = chrono::Utc.with_ymd_and_hms(2026, 12, 19, 12, 0, 0).unwrap();
+        let now = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 19, 12, 0, 0)
+            .unwrap();
         let tables = [("traces", true), ("logs", false), ("scores", false)];
 
         // Disabled by default -> emits zero scripts
@@ -1005,11 +1015,13 @@ mod tests {
         assert!(scripts.is_empty());
 
         // Enabled without complete PG reconciliation tables -> MUST fail closed
-        let mut incomplete = crate::config::MaintenanceConfig::default();
-        incomplete.daily_partition_ttl_enabled = true;
-        incomplete.rolling_case_index_table = Some("pg.public.rolling_case_index".to_string());
-        incomplete.pinned_mocker_table = None;
-        incomplete.active_replay_traces_table = Some("pg.public.active_replay_traces".to_string());
+        let incomplete = crate::config::MaintenanceConfig {
+            daily_partition_ttl_enabled: true,
+            rolling_case_index_table: Some("pg.public.rolling_case_index".to_string()),
+            pinned_mocker_table: None,
+            active_replay_traces_table: Some("pg.public.active_replay_traces".to_string()),
+            ..Default::default()
+        };
         let err = super::build_daily_partition_ttl_scripts(
             &incomplete,
             "softprobe",
@@ -1044,7 +1056,12 @@ mod tests {
         assert!(rendered[0].contains("FROM pg.public.pinned_mocker AS p"));
         assert!(rendered[0].contains("FROM pg.public.active_replay_traces AS p"));
         assert!(rendered[0].contains("CALL ducklake_rewrite_data_files("));
-        assert_eq!(rendered[0].matches("error('maintenance lease lost')").count(), 2);
+        assert_eq!(
+            rendered[0]
+                .matches("error('maintenance lease lost')")
+                .count(),
+            2
+        );
         assert!(rendered[1].contains("DELETE FROM \"softprobe\".\"shared\".\"logs\""));
         assert!(rendered[2].contains("DELETE FROM \"softprobe\".\"shared\".\"scores\""));
 
@@ -1062,7 +1079,10 @@ mod tests {
         )
         .expect("manual TTL pass must still fence");
         assert_eq!(manual.len(), 1);
-        assert_eq!(manual[0].matches("error('maintenance lease lost')").count(), 2);
+        assert_eq!(
+            manual[0].matches("error('maintenance lease lost')").count(),
+            2
+        );
         assert!(manual[0].contains("(0 = 0 AND NOT EXISTS"));
 
         // Logs-only scope MUST also fail closed if any PG reconciliation table is missing

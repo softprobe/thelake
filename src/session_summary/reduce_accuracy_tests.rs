@@ -986,9 +986,18 @@ fn reduce_enforces_three_state_sp_obs_mode_isolation() {
 
     for (sid, bag) in [
         ("ses-obs", "JSON '{}'::VARIANT"),
-        ("ses-legacy", "JSON '{\"sp.obs.mode\": \"legacy\"}'::VARIANT"),
-        ("ses-direct", "JSON '{\"sp.obs.mode\": \"direct_obs\"}'::VARIANT"),
-        ("ses-disabled", "JSON '{\"sp.obs.mode\": \"obs_disabled\"}'::VARIANT"),
+        (
+            "ses-legacy",
+            "JSON '{\"sp.obs.mode\": \"legacy\"}'::VARIANT",
+        ),
+        (
+            "ses-direct",
+            "JSON '{\"sp.obs.mode\": \"direct_obs\"}'::VARIANT",
+        ),
+        (
+            "ses-disabled",
+            "JSON '{\"sp.obs.mode\": \"obs_disabled\"}'::VARIANT",
+        ),
     ] {
         let sql = include_str!("test_traces_bag_insert.sql")
             .replace("'bag-only'", &format!("'{sid}'"))

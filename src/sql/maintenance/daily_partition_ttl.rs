@@ -14,8 +14,7 @@ use chrono::{DateTime, Utc};
 
 const DAILY_PARTITION_TTL_SQL: &str = include_str!("daily_partition_ttl.sql");
 const LEASE_FENCE_SQL: &str = include_str!("daily_partition_ttl_lease_fence.sql");
-const PREFLIGHT_PG_ROLLING_SQL: &str =
-    include_str!("daily_partition_ttl_preflight_pg_rolling.sql");
+const PREFLIGHT_PG_ROLLING_SQL: &str = include_str!("daily_partition_ttl_preflight_pg_rolling.sql");
 const PREFLIGHT_PG_SQL: &str = include_str!("daily_partition_ttl_preflight_pg.sql");
 const GUARD_ROLLING_SQL: &str = include_str!("daily_partition_ttl_guard_rolling.sql");
 const GUARD_TRACE_SET_SQL: &str = include_str!("daily_partition_ttl_guard_trace_set.sql");
@@ -198,7 +197,10 @@ fn render_lease_fence_sql(fence: &DailyPartitionTtlFence<'_>) -> String {
         None => "NULL".to_string(),
     };
     LEASE_FENCE_SQL
-        .replace("{{registry_schema}}", &quote_identifier(fence.registry_schema))
+        .replace(
+            "{{registry_schema}}",
+            &quote_identifier(fence.registry_schema),
+        )
         .replace("{{scope_key}}", &sql_string_literal(fence.scope_key))
         .replace("{{holder_id}}", &holder_literal)
         .replace("{{lease_epoch}}", &fence.lease_epoch.to_string())
@@ -417,7 +419,8 @@ mod tests {
     }
 
     #[test]
-    fn daily_partition_ttl_preserves_live_rolling_pinned_dedup_sp_trace_id_and_active_replay_rows_in_duckdb() {
+    fn daily_partition_ttl_preserves_live_rolling_pinned_dedup_sp_trace_id_and_active_replay_rows_in_duckdb(
+    ) {
         let conn = duckdb::Connection::open_in_memory().expect("open duckdb");
         conn.execute_batch(
             r#"
@@ -612,7 +615,9 @@ mod tests {
         let preflight_pos = sql
             .find("SELECT app_id, trace_id, expiration_time FROM __pg.public.rolling_case_index LIMIT 0")
             .unwrap();
-        let delete_pos = sql.find("DELETE FROM \"softprobe\".\"shared\".\"traces\"").unwrap();
+        let delete_pos = sql
+            .find("DELETE FROM \"softprobe\".\"shared\".\"traces\"")
+            .unwrap();
         let rewrite_pos = sql.find("CALL ducklake_rewrite_data_files(").unwrap();
         assert!(preflight_pos < delete_pos);
         assert!(delete_pos < rewrite_pos);
@@ -620,7 +625,8 @@ mod tests {
     }
 
     #[test]
-    fn daily_partition_ttl_preserves_logs_and_scores_for_live_rolling_pinned_and_active_replay_traces() {
+    fn daily_partition_ttl_preserves_logs_and_scores_for_live_rolling_pinned_and_active_replay_traces(
+    ) {
         let conn = duckdb::Connection::open_in_memory().expect("open duckdb");
         conn.execute_batch(
             r#"

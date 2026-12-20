@@ -3,11 +3,11 @@
 pub mod daily_partition_ttl;
 pub(crate) mod workspace_purge;
 
+pub(crate) use daily_partition_ttl::table_ttl_metadata_sql;
 pub use daily_partition_ttl::{
     render_daily_partition_ttl_sql, DailyPartitionTtlFence, DailyPartitionTtlParams,
     ReplayRetentionSources,
 };
-pub(crate) use daily_partition_ttl::table_ttl_metadata_sql;
 
 use crate::sql::literal::sql_string_literal;
 

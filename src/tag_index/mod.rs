@@ -1322,7 +1322,8 @@ mod tests {
             s.attributes
                 .insert(secret_key.to_string(), secret_val.to_string());
             if let Some(m) = mode {
-                s.attributes.insert("sp.obs.mode".to_string(), m.to_string());
+                s.attributes
+                    .insert("sp.obs.mode".to_string(), m.to_string());
             }
             s
         };
@@ -1330,13 +1331,23 @@ mod tests {
         let batch = vec![
             make_span("obs", None, "visible.obs.tag", "obs-val"),
             make_span("legacy", Some("legacy"), "visible.legacy.tag", "legacy-val"),
-            make_span("direct", Some("direct_obs"), "hidden.direct.tag", "direct-val"),
-            make_span("disabled", Some("obs_disabled"), "hidden.disabled.tag", "disabled-val"),
+            make_span(
+                "direct",
+                Some("direct_obs"),
+                "hidden.direct.tag",
+                "direct-val",
+            ),
+            make_span(
+                "disabled",
+                Some("obs_disabled"),
+                "hidden.disabled.tag",
+                "disabled-val",
+            ),
             make_span("empty", Some(""), "hidden.empty.tag", "empty-val"),
             make_span("upper", Some("LEGACY"), "hidden.upper.tag", "upper-val"),
         ];
 
-        let tag_names: Vec<String> = fold_tag_entries(&[batch.clone()])
+        let tag_names: Vec<String> = fold_tag_entries(std::slice::from_ref(&batch))
             .into_iter()
             .map(|e| e.tag)
             .collect();
