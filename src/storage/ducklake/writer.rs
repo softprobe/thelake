@@ -842,6 +842,46 @@ impl DuckLakeWriter {
         Ok(())
     }
 
+    fn spawn_browser_commit_and_hooks<F>(
+        write_and_commit: F,
+        tenant: String,
+        commit_started: std::time::Instant,
+    ) -> (
+        tokio::sync::oneshot::Receiver<Result<()>>,
+        tokio::task::JoinHandle<()>,
+    )
+    where
+        F: std::future::Future<Output = Result<(u64, Vec<crate::ingest::CommitWrite>)>>
+            + Send
+            + 'static,
+    {
+        let (commit_tx, commit_rx) = tokio::sync::oneshot::channel::<Result<()>>();
+        let hook_handle = tokio::spawn(async move {
+            match write_and_commit.await {
+                Ok((accepted_rows, pending_writes)) => {
+                    // Signal DuckLake commit completion BEFORE awaiting async post-commit hooks so
+                    // `write_timeout_seconds` covers strictly DuckLake persistence (R13 P1-01).
+                    let _ = commit_tx.send(Ok(()));
+                    if accepted_rows > 0 {
+                        crate::ingest::maybe_after_traces_commit(
+                            true,
+                            &tenant,
+                            accepted_rows,
+                            true,
+                            commit_started.elapsed(),
+                            pending_writes,
+                        )
+                        .await;
+                    }
+                }
+                Err(err) => {
+                    let _ = commit_tx.send(Err(err));
+                }
+            }
+        });
+        (commit_rx, hook_handle)
+    }
+
     pub(super) async fn write_browser_span_batches(
         &self,
         daily_batches: Vec<(crate::sql::QueryWindow, RecordBatch)>,
@@ -849,9 +889,9 @@ impl DuckLakeWriter {
         post_commit: crate::ingest::PostCommitHooks,
         tenant: String,
         commit_started: std::time::Instant,
-    ) -> Result<()> {
+    ) -> Result<Option<tokio::task::JoinHandle<()>>> {
         let Some((_, first)) = daily_batches.first() else {
-            return Ok(());
+            return Ok(None);
         };
         let scope = self.physical_scope();
         self.ensure_write_table(scope, "traces", first.schema())
@@ -931,48 +971,23 @@ impl DuckLakeWriter {
                 .await
         };
 
-        // R12 P1-03: Bind commit + post-commit hook continuation inside an owned spawned task so
-        // an outer caller timeout cannot cancel delivery of prepared hooks if DuckLake finishes
-        // committing in the background (preventing permanent 0-delivery across client retries).
-        let commit_task = if is_sqlite {
-            tokio::spawn(async move {
-                let (accepted_rows, pending_writes) = write.await?;
-                if accepted_rows > 0 {
-                    crate::ingest::maybe_after_traces_commit(
-                        true,
-                        &tenant,
-                        accepted_rows,
-                        true,
-                        commit_started.elapsed(),
-                        pending_writes,
-                    )
-                    .await;
-                }
-                Ok::<(), anyhow::Error>(())
-            })
+        // R12 P1-03 + R13 P1-01/P2-01: Single shared completion spawner across SQLite & PG.
+        // `commit_rx` resolves strictly on DuckLake commit so `write_timeout_seconds` never wraps
+        // async post-commit hooks, while `hook_handle` remains owned by Tokio if the caller times out.
+        let (commit_rx, hook_handle) = if is_sqlite {
+            Self::spawn_browser_commit_and_hooks(write, tenant, commit_started)
         } else {
             let registrar = pool.direct_registrar().await?.clone();
-            tokio::spawn(async move {
-                let (accepted_rows, pending_writes) = registrar
-                    .with_browser_span_write_lock(&schema, write)
-                    .await?;
-                if accepted_rows > 0 {
-                    crate::ingest::maybe_after_traces_commit(
-                        true,
-                        &tenant,
-                        accepted_rows,
-                        true,
-                        commit_started.elapsed(),
-                        pending_writes,
-                    )
-                    .await;
-                }
-                Ok::<(), anyhow::Error>(())
-            })
+            Self::spawn_browser_commit_and_hooks(
+                async move { registrar.with_browser_span_write_lock(&schema, write).await },
+                tenant,
+                commit_started,
+            )
         };
-        commit_task
+        commit_rx
             .await
-            .map_err(|err| anyhow!("browser span commit task failed: {err}"))?
+            .map_err(|_| anyhow!("browser span commit task exited unexpectedly"))??;
+        Ok(Some(hook_handle))
     }
 
     pub(super) async fn write_record_batches_internal_with_ducklake(

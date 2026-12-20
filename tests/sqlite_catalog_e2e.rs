@@ -2340,3 +2340,155 @@ async fn browser_delayed_commit_after_caller_timeout_delivers_hook_exactly_once_
         "deduplicated retry must not record session_summary_dirty"
     );
 }
+
+#[tokio::test]
+async fn browser_slow_post_commit_hook_does_not_timeout_or_drop_ordinary_spans_in_mixed_batch() {
+    use sqlx::Row;
+    use std::sync::Mutex;
+
+    struct SlowBrowserAsyncHook {
+        delivered: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl SpanCommitHook for SlowBrowserAsyncHook {
+        fn prepare(&self, batches: &[Vec<softprobe_runtime::models::Span>]) -> Option<CommitWrite> {
+            let sessions: Vec<String> = batches
+                .iter()
+                .flatten()
+                .map(|s| s.session_id.clone())
+                .collect();
+            let is_slow_browser = sessions.iter().any(|s| s == "mixed-browser-sess");
+            let sink = Arc::clone(&self.delivered);
+            Some(Box::pin(async move {
+                if is_slow_browser {
+                    // Exceed write_timeout_seconds (1s) AFTER DuckLake commit succeeds!
+                    tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+                }
+                sink.lock().unwrap().extend(sessions);
+            }))
+        }
+    }
+
+    let temp = TempDir::new().expect("tempdir");
+    let catalog_path = temp.path().join("browser_mixed_slow_hook.sqlite");
+    let meta_path = temp.path().join("browser_mixed_slow_hook.meta.sqlite");
+    let data_path = temp.path().join("data");
+    let mut cfg = local_sqlite_config(&catalog_path, &data_path);
+    cfg.ingest.write_timeout_seconds = 1;
+    let config = Arc::new(cfg);
+
+    let delivered = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (router, _state) = softprobe_runtime::api::create_router_with_roles_and_hooks(
+        Arc::clone(&config),
+        None,
+        &ThelakeRoleSet::all(),
+        vec![Arc::new(SlowBrowserAsyncHook {
+            delivered: Arc::clone(&delivered),
+        })],
+    )
+    .await
+    .expect("SQLite router with 1s write timeout");
+
+    let now = Utc::now().timestamp_nanos_opt().unwrap() as u64;
+    let browser_tid = [0x98; 16];
+    let ordinary_tid = [0x99; 16];
+    let mixed_req = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            resource: Some(Resource {
+                attributes: vec![kv_str("service.name", "mixed-svc")],
+                ..Default::default()
+            }),
+            scope_spans: vec![
+                ScopeSpans {
+                    scope: Some(InstrumentationScope {
+                        name: "@opentelemetry/browser-instrumentation/fetch".to_string(),
+                        ..Default::default()
+                    }),
+                    spans: vec![Span {
+                        trace_id: browser_tid.to_vec(),
+                        span_id: [0xA8; 8].to_vec(),
+                        name: "browser.mixed".to_string(),
+                        kind: span::SpanKind::Client as i32,
+                        start_time_unix_nano: now,
+                        end_time_unix_nano: now + 1_000,
+                        attributes: vec![kv_str("sp.session.id", "mixed-browser-sess")],
+                        ..Default::default()
+                    }],
+                    schema_url: String::new(),
+                },
+                ScopeSpans {
+                    scope: Some(InstrumentationScope {
+                        name: "app.backend".to_string(),
+                        ..Default::default()
+                    }),
+                    spans: vec![Span {
+                        trace_id: ordinary_tid.to_vec(),
+                        span_id: [0xA9; 8].to_vec(),
+                        name: "backend.mixed".to_string(),
+                        kind: span::SpanKind::Server as i32,
+                        start_time_unix_nano: now + 2_000,
+                        end_time_unix_nano: now + 3_000,
+                        attributes: vec![kv_str("sp.session.id", "mixed-ordinary-sess")],
+                        ..Default::default()
+                    }],
+                    schema_url: String::new(),
+                },
+            ],
+            schema_url: String::new(),
+        }],
+    };
+    let mut buf = Vec::new();
+    mixed_req.encode(&mut buf).unwrap();
+
+    // Mixed batch MUST succeed with 200 OK (no false DuckLake write timeout) even though the
+    // browser post-commit hook takes 1.5s (> 1s write_timeout_seconds).
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/traces")
+                .header(header::CONTENT_TYPE, "application/x-protobuf")
+                .body(Body::from(buf))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "slow async browser post-commit hook must NOT trigger a DuckLake write timeout or drop ordinary spans"
+    );
+
+    // Verify BOTH browser span B and ordinary span N persisted exactly once!
+    for (label, tid) in [("browser", browser_tid), ("ordinary", ordinary_tid)] {
+        let (st, detail) =
+            get_json(&router, &format!("/v1/traces/{}", hex::encode(tid)), None).await;
+        assert_eq!(st, StatusCode::OK, "{label} trace detail: {detail}");
+        assert_eq!(
+            detail["spans"].as_array().unwrap().len(),
+            1,
+            "{label} span must persist exactly once: {detail}"
+        );
+    }
+
+    // Verify BOTH hooks delivered exactly once and BOTH sessions recorded dirty hints!
+    let mut got_sessions = delivered.lock().unwrap().clone();
+    got_sessions.sort();
+    assert_eq!(
+        got_sessions,
+        vec!["mixed-browser-sess", "mixed-ordinary-sess"],
+        "both browser and ordinary post-commit hooks must deliver exactly once"
+    );
+
+    let mut meta_conn = open_sqlite_conn(&meta_path).await;
+    for sid in ["mixed-browser-sess", "mixed-ordinary-sess"] {
+        let cnt: i64 = sqlx::query(include_str!("fixtures/sqlite_dirty_count_for_session.sql"))
+            .bind(sid)
+            .fetch_one(&mut meta_conn)
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(cnt, 1, "expected 1 dirty row for {sid}");
+    }
+}

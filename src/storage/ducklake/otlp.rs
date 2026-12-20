@@ -181,9 +181,9 @@ impl DuckLakeWriter {
         post_commit: crate::ingest::PostCommitHooks,
         tenant: String,
         commit_started: std::time::Instant,
-    ) -> Result<()> {
+    ) -> Result<Option<tokio::task::JoinHandle<()>>> {
         if browser_spans.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         for span in &browser_spans {
             self.validate_shared_ownership(span.workspace_id.as_deref(), "span")?;
@@ -239,14 +239,15 @@ impl DuckLakeWriter {
             spans.into_iter().partition(is_browser_span);
         // Commit retries separately first. If the regular append fails, a
         // subsequent attempt can safely re-submit the browser spans.
-        self.write_browser_spans_with_hooks(
-            columns,
-            browser_spans,
-            crate::ingest::PostCommitHooks::default(),
-            String::new(),
-            std::time::Instant::now(),
-        )
-        .await?;
+        let _ = self
+            .write_browser_spans_with_hooks(
+                columns,
+                browser_spans,
+                crate::ingest::PostCommitHooks::default(),
+                String::new(),
+                std::time::Instant::now(),
+            )
+            .await?;
         self.write_non_browser_span_batches(columns, vec![other_spans])
             .await
     }

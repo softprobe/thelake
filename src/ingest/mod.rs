@@ -214,7 +214,7 @@ impl IngestEngine {
                             .flatten()
                             .partition(crate::storage::ducklake::DuckLakeWriter::is_browser_span);
                         let browser_started = std::time::Instant::now();
-                        ducklake_write_with_timeout(
+                        let browser_hooks_handle = ducklake_write_with_timeout(
                             write_timeout_seconds,
                             w.write_browser_spans_with_hooks(
                                 &columns,
@@ -226,6 +226,9 @@ impl IngestEngine {
                         )
                         .await?;
                         if other_spans.is_empty() {
+                            if let Some(handle) = browser_hooks_handle {
+                                let _ = handle.await;
+                            }
                             return Ok(());
                         }
                         let other_rows = other_spans.len() as u64;
@@ -246,6 +249,9 @@ impl IngestEngine {
                             pending_other_writes,
                         )
                         .await;
+                        if let Some(handle) = browser_hooks_handle {
+                            let _ = handle.await;
+                        }
                         r
                     })
                 }),
