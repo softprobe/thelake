@@ -43,6 +43,7 @@ impl TraceService for GrpcTraceService {
             body_size,
             Some(auth),
             &baggage_headers,
+            crate::payload_policy::IngestProvenance::Observation,
         )
         .await
         .map_err(|e| {

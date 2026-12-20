@@ -33,7 +33,7 @@ impl DuckLakeWriter {
             .collect()
     }
 
-    pub(super) fn apply_span_promotions(
+    pub(crate) fn apply_span_promotions(
         spans: &mut [Span],
         columns: &[PromotionColumn],
     ) -> Result<()> {
@@ -51,7 +51,10 @@ impl DuckLakeWriter {
                 attributes: &span.attributes,
                 events: &events,
                 http_request_body: span.http_request_body.as_deref(),
+                http_request_headers: span.http_request_headers.as_deref(),
                 http_response_body: span.http_response_body.as_deref(),
+                http_response_headers: span.http_response_headers.as_deref(),
+                provenance: span.ingest_provenance,
             };
             let mut promoted = Vec::new();
             for column in columns {
@@ -77,7 +80,10 @@ impl DuckLakeWriter {
                 attributes: &log.attributes,
                 events: &[],
                 http_request_body: None,
+                http_request_headers: None,
                 http_response_body: None,
+                http_response_headers: None,
+                provenance: crate::payload_policy::IngestProvenance::Observation,
             };
             let mut promoted = Vec::new();
             for column in columns {

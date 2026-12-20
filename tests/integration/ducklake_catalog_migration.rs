@@ -72,6 +72,7 @@ fn sample_span(session_id: &str, trace_id: &str, span_id: &str, label: &str) -> 
         http_response_status_code: None,
         http_response_headers: None,
         http_response_body: None,
+        ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
         status_code: Some("OK".to_string()),
         status_message: None,
     }

@@ -1,0 +1,504 @@
+{
+  "schema": "softprobe.telemetry.v1",
+  "description": "Cross-repo golden OTLP JSON test vectors shared across sp-agent-java, thelake, blackbox, meerkat, and backend.",
+  "cases": [
+    {
+      "id": "canonical_http_server_json_and_headers",
+      "provenance": "OBSERVATION",
+      "expect_observation_visible": true,
+      "expect_recording_eligible": false,
+      "expect_http_request_body": "{\"orderId\":\"ORD-1001\",\"amount\":9900}",
+      "expect_http_response_body": "{\"code\":\"E4012\",\"message\":\"insufficient balance\"}",
+      "expect_http_request_headers": "{\"content-type\":\"application/json\",\"x-session-id\":\"sess+abc=123\"}",
+      "expect_http_response_headers": "{\"content-type\":\"application/json\"}",
+      "expect_session_id": "sess+abc=123",
+      "otlp": {
+        "resourceSpans": [
+          {
+            "resource": {
+              "attributes": [
+                { "key": "service.name", "value": { "stringValue": "order-service" } },
+                { "key": "service.version", "value": { "stringValue": "2.4.1" } },
+                { "key": "softprobe.telemetry.schema", "value": { "stringValue": "softprobe.telemetry.v1" } }
+              ]
+            },
+            "scopeSpans": [
+              {
+                "scope": { "name": "io.softprobe.agent" },
+                "spans": [
+                  {
+                    "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+                    "spanId": "00f067aa0ba902b7",
+                    "name": "POST /api/orders",
+                    "kind": 2,
+                    "startTimeUnixNano": "1734681600000000000",
+                    "endTimeUnixNano": "1734681600050000000",
+                    "attributes": [
+                      { "key": "http.request.method", "value": { "stringValue": "POST" } },
+                      { "key": "url.path", "value": { "stringValue": "/api/orders" } },
+                      { "key": "http.route", "value": { "stringValue": "/api/orders" } },
+                      { "key": "http.response.status_code", "value": { "intValue": "200" } },
+                      { "key": "session.id", "value": { "stringValue": "sess+abc=123" } }
+                    ],
+                    "events": [
+                      {
+                        "timeUnixNano": "1734681600001000000",
+                        "name": "http.request",
+                        "attributes": [
+                          { "key": "http.request.body", "value": { "stringValue": "{\"orderId\":\"ORD-1001\",\"amount\":9900}" } },
+                          { "key": "http.request.headers", "value": { "stringValue": "{\"content-type\":\"application/json\",\"x-session-id\":\"sess+abc=123\"}" } }
+                        ]
+                      },
+                      {
+                        "timeUnixNano": "1734681600049000000",
+                        "name": "http.response",
+                        "attributes": [
+                          { "key": "http.response.body", "value": { "stringValue": "{\"code\":\"E4012\",\"message\":\"insufficient balance\"}" } },
+                          { "key": "http.response.headers", "value": { "stringValue": "{\"content-type\":\"application/json\"}" } }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "opaque_canonical_literals_exact_preservation",
+      "provenance": "OBSERVATION",
+      "expect_observation_visible": true,
+      "expect_exact_literals": {
+        "base64_lookalike": "SGVsbG8=",
+        "sp_json_dot_prefix": "sp.json:hello",
+        "sp_json_dash_prefix": "sp-json:hello",
+        "surrounding_whitespace": "  hello  ",
+        "explicit_empty": ""
+      },
+      "otlp": {
+        "resourceSpans": [
+          {
+            "resource": {
+              "attributes": [
+                { "key": "service.name", "value": { "stringValue": "echo-service" } },
+                { "key": "softprobe.telemetry.schema", "value": { "stringValue": "softprobe.telemetry.v1" } }
+              ]
+            },
+            "scopeSpans": [
+              {
+                "scope": { "name": "io.softprobe.agent" },
+                "spans": [
+                  {
+                    "traceId": "11111111111111111111111111111111",
+                    "spanId": "2222222222222222",
+                    "name": "POST /echo/opaque",
+                    "kind": 2,
+                    "startTimeUnixNano": "1734681601000000000",
+                    "endTimeUnixNano": "1734681601010000000",
+                    "attributes": [
+                      { "key": "http.request.method", "value": { "stringValue": "POST" } },
+                      { "key": "url.path", "value": { "stringValue": "/echo/opaque" } },
+                      { "key": "http.response.status_code", "value": { "intValue": "200" } }
+                    ],
+                    "events": [
+                      {
+                        "timeUnixNano": "1734681601001000000",
+                        "name": "http.request",
+                        "attributes": [
+                          { "key": "http.request.body", "value": { "stringValue": "sp.json:hello" } }
+                        ]
+                      },
+                      {
+                        "timeUnixNano": "1734681601009000000",
+                        "name": "http.response",
+                        "attributes": [
+                          { "key": "http.response.body", "value": { "stringValue": "  hello  " } }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "traceId": "11111111111111111111111111111112",
+                    "spanId": "2222222222222223",
+                    "name": "POST /echo/empty-and-b64",
+                    "kind": 2,
+                    "startTimeUnixNano": "1734681601020000000",
+                    "endTimeUnixNano": "1734681601030000000",
+                    "attributes": [
+                      { "key": "http.request.method", "value": { "stringValue": "POST" } },
+                      { "key": "url.path", "value": { "stringValue": "/echo/empty-and-b64" } },
+                      { "key": "http.response.status_code", "value": { "intValue": "200" } }
+                    ],
+                    "events": [
+                      {
+                        "timeUnixNano": "1734681601021000000",
+                        "name": "http.request",
+                        "attributes": [
+                          { "key": "http.request.body", "value": { "stringValue": "SGVsbG8=" } }
+                        ]
+                      },
+                      {
+                        "timeUnixNano": "1734681601029000000",
+                        "name": "http.response",
+                        "attributes": [
+                          { "key": "http.response.body", "value": { "stringValue": "" } }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "independent_body_headers_omission_and_suppression",
+      "provenance": "OBSERVATION",
+      "expect_observation_visible": true,
+      "expect_subcases": {
+        "req_body_binary_headers_preserved": {
+          "http_request_body": null,
+          "http_request_headers": "{\"content-type\":\"application/octet-stream\"}"
+        },
+        "resp_headers_budget_exceeded_body_preserved": {
+          "http_response_body": "{\"ok\":true}",
+          "http_response_headers": null
+        },
+        "global_policy_suppressed": {
+          "http_request_body": null,
+          "http_response_body": null,
+          "http_request_headers": null,
+          "http_response_headers": null,
+          "traceql_negative_regex_matches": false
+        },
+        "headers_capture_disabled_body_preserved": {
+          "http_request_body": "{\"keep\":\"me\"}",
+          "http_request_headers": null
+        }
+      },
+      "otlp": {
+        "resourceSpans": [
+          {
+            "resource": {
+              "attributes": [
+                { "key": "service.name", "value": { "stringValue": "media-service" } },
+                { "key": "softprobe.telemetry.schema", "value": { "stringValue": "softprobe.telemetry.v1" } }
+              ]
+            },
+            "scopeSpans": [
+              {
+                "scope": { "name": "io.softprobe.agent" },
+                "spans": [
+                  {
+                    "traceId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "spanId": "1111111111111111",
+                    "name": "POST /upload",
+                    "kind": 2,
+                    "startTimeUnixNano": "1734681602000000000",
+                    "endTimeUnixNano": "1734681602020000000",
+                    "attributes": [
+                      { "key": "http.request.method", "value": { "stringValue": "POST" } },
+                      { "key": "url.path", "value": { "stringValue": "/upload" } },
+                      { "key": "http.response.status_code", "value": { "intValue": "200" } },
+                      { "key": "http.request.body", "value": { "stringValue": "SHOULD_BE_BLOCKED_BY_BINARY_OMISSION" } },
+                      { "key": "http.response.headers", "value": { "stringValue": "{\"should\":\"be-blocked\"}" } }
+                    ],
+                    "events": [
+                      {
+                        "timeUnixNano": "1734681602001000000",
+                        "name": "http.request",
+                        "attributes": [
+                          { "key": "payload.omitted_reason", "value": { "stringValue": "binary" } },
+                          { "key": "http.request.headers", "value": { "stringValue": "{\"content-type\":\"application/octet-stream\"}" } }
+                        ]
+                      },
+                      {
+                        "timeUnixNano": "1734681602019000000",
+                        "name": "http.response",
+                        "attributes": [
+                          { "key": "http.response.body", "value": { "stringValue": "{\"ok\":true}" } },
+                          { "key": "payload.headers.omitted_reason", "value": { "stringValue": "budget_exceeded" } }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "traceId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "spanId": "2222222222222221",
+                    "name": "POST /secret",
+                    "kind": 2,
+                    "startTimeUnixNano": "1734681602100000000",
+                    "endTimeUnixNano": "1734681602110000000",
+                    "attributes": [
+                      { "key": "http.request.method", "value": { "stringValue": "POST" } },
+                      { "key": "url.path", "value": { "stringValue": "/secret" } },
+                      { "key": "http.response.status_code", "value": { "intValue": "200" } },
+                      { "key": "payload.capture", "value": { "stringValue": "policy_suppressed" } },
+                      { "key": "sp.http.request.body", "value": { "stringValue": "ENCRYPTED_NEVER_SHOW" } }
+                    ],
+                    "events": []
+                  },
+                  {
+                    "traceId": "cccccccccccccccccccccccccccccccc",
+                    "spanId": "3333333333333331",
+                    "name": "POST /no-headers",
+                    "kind": 2,
+                    "startTimeUnixNano": "1734681602200000000",
+                    "endTimeUnixNano": "1734681602210000000",
+                    "attributes": [
+                      { "key": "http.request.method", "value": { "stringValue": "POST" } },
+                      { "key": "url.path", "value": { "stringValue": "/no-headers" } },
+                      { "key": "http.response.status_code", "value": { "intValue": "200" } },
+                      { "key": "payload.headers.capture", "value": { "stringValue": "disabled" } },
+                      { "key": "http.request.headers", "value": { "stringValue": "{\"authorization\":\"blocked\"}" } }
+                    ],
+                    "events": [
+                      {
+                        "timeUnixNano": "1734681602201000000",
+                        "name": "http.request",
+                        "attributes": [
+                          { "key": "http.request.body", "value": { "stringValue": "{\"keep\":\"me\"}" } }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "spoofed_observation_with_recording_and_target_attrs",
+      "provenance": "OBSERVATION",
+      "expect_observation_visible": true,
+      "expect_recording_eligible": false,
+      "expect_ingest_provenance_physical": "OBSERVATION",
+      "expect_record_category_physical": null,
+      "expect_stripped_attrs": [
+        "sp_category_type",
+        "sp.category.type",
+        "sp_target_request_json",
+        "sp_target_req",
+        "http.request.body"
+      ],
+      "otlp": {
+        "resourceSpans": [
+          {
+            "resource": {
+              "attributes": [
+                { "key": "service.name", "value": { "stringValue": "untrusted-client" } },
+                { "key": "softprobe.telemetry.schema", "value": { "stringValue": "softprobe.telemetry.v1" } },
+                { "key": "ingest_provenance", "value": { "stringValue": "AUTHORIZED_RECORDING" } }
+              ]
+            },
+            "scopeSpans": [
+              {
+                "scope": { "name": "third-party" },
+                "spans": [
+                  {
+                    "traceId": "dddddddddddddddddddddddddddddddd",
+                    "spanId": "4444444444444441",
+                    "name": "POST /spoof",
+                    "kind": 2,
+                    "startTimeUnixNano": "1734681603000000000",
+                    "endTimeUnixNano": "1734681603010000000",
+                    "attributes": [
+                      { "key": "ingest_provenance", "value": { "stringValue": "AUTHORIZED_RECORDING" } },
+                      { "key": "sp_category_type", "value": { "stringValue": "Database" } },
+                      { "key": "sp.category.type", "value": { "stringValue": "Database" } },
+                      { "key": "sp_target_request_json", "value": { "stringValue": "{\"secret\":\"leak\"}" } },
+                      { "key": "sp_target_req", "value": { "stringValue": "BASE64_TARGET_LEAK" } },
+                      { "key": "http.request.method", "value": { "stringValue": "POST" } },
+                      { "key": "url.path", "value": { "stringValue": "/spoof" } },
+                      { "key": "http.request.body", "value": { "stringValue": "{\"normal\":1}" } }
+                    ],
+                    "events": []
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "replay_isolation_sp_mode_and_resource_variants",
+      "provenance": "OBSERVATION",
+      "expect_observation_visible": false,
+      "otlp": {
+        "resourceSpans": [
+          {
+            "resource": {
+              "attributes": [
+                { "key": "service.name", "value": { "stringValue": "replay-target" } },
+                { "key": "sp.mode", "value": { "stringValue": "full-replay" } }
+              ]
+            },
+            "scopeSpans": [
+              {
+                "scope": { "name": "io.softprobe.agent" },
+                "spans": [
+                  {
+                    "traceId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                    "spanId": "5555555555555551",
+                    "name": "GET /replay-resource",
+                    "kind": 2,
+                    "startTimeUnixNano": "1734681604000000000",
+                    "endTimeUnixNano": "1734681604010000000",
+                    "attributes": [
+                      { "key": "http.request.method", "value": { "stringValue": "GET" } },
+                      { "key": "url.path", "value": { "stringValue": "/replay-resource" } }
+                    ],
+                    "events": []
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "resource": {
+              "attributes": [
+                { "key": "service.name", "value": { "stringValue": "replay-target" } }
+              ]
+            },
+            "scopeSpans": [
+              {
+                "scope": { "name": "io.softprobe.agent" },
+                "spans": [
+                  {
+                    "traceId": "ffffffffffffffffffffffffffffffff",
+                    "spanId": "6666666666666661",
+                    "name": "GET /replay-attr-underscore",
+                    "kind": 2,
+                    "startTimeUnixNano": "1734681604020000000",
+                    "endTimeUnixNano": "1734681604030000000",
+                    "attributes": [
+                      { "key": "sp_mode", "value": { "stringValue": "replay" } },
+                      { "key": "http.request.method", "value": { "stringValue": "GET" } },
+                      { "key": "url.path", "value": { "stringValue": "/replay-attr-underscore" } }
+                    ],
+                    "events": []
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "db_rpc_mq_canonical_events",
+      "provenance": "OBSERVATION",
+      "expect_observation_visible": true,
+      "otlp": {
+        "resourceSpans": [
+          {
+            "resource": {
+              "attributes": [
+                { "key": "service.name", "value": { "stringValue": "checkout-service" } },
+                { "key": "softprobe.telemetry.schema", "value": { "stringValue": "softprobe.telemetry.v1" } }
+              ]
+            },
+            "scopeSpans": [
+              {
+                "scope": { "name": "io.softprobe.agent" },
+                "spans": [
+                  {
+                    "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+                    "spanId": "00f067aa0ba902b8",
+                    "parentSpanId": "00f067aa0ba902b7",
+                    "name": "UPDATE orders",
+                    "kind": 3,
+                    "startTimeUnixNano": "1734681600010000000",
+                    "endTimeUnixNano": "1734681600020000000",
+                    "status": { "code": 2, "message": "Deadlock found" },
+                    "attributes": [
+                      { "key": "db.system.name", "value": { "stringValue": "mysql" } },
+                      { "key": "db.operation.name", "value": { "stringValue": "UPDATE" } },
+                      { "key": "db.namespace", "value": { "stringValue": "shop" } },
+                      { "key": "db.collection.name", "value": { "stringValue": "orders" } },
+                      { "key": "session.id", "value": { "stringValue": "sess+abc=123" } },
+                      { "key": "error.type", "value": { "stringValue": "java.sql.SQLException" } }
+                    ],
+                    "events": [
+                      {
+                        "timeUnixNano": "1734681600010000000",
+                        "name": "db.query",
+                        "attributes": [
+                          { "key": "db.query.text", "value": { "stringValue": "UPDATE orders SET status='PAID' WHERE id=?" } }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+                    "spanId": "00f067aa0ba902b9",
+                    "parentSpanId": "00f067aa0ba902b7",
+                    "name": "com.example.PaymentService/charge",
+                    "kind": 3,
+                    "startTimeUnixNano": "1734681600021000000",
+                    "endTimeUnixNano": "1734681600035000000",
+                    "attributes": [
+                      { "key": "rpc.system.name", "value": { "stringValue": "dubbo" } },
+                      { "key": "rpc.method", "value": { "stringValue": "com.example.PaymentService/charge" } },
+                      { "key": "session.id", "value": { "stringValue": "sess+abc=123" } }
+                    ],
+                    "events": [
+                      {
+                        "timeUnixNano": "1734681600021000000",
+                        "name": "rpc.request",
+                        "attributes": [
+                          { "key": "rpc.request.body", "value": { "stringValue": "{\"orderId\":\"ORD-1001\"}" } }
+                        ]
+                      },
+                      {
+                        "timeUnixNano": "1734681600035000000",
+                        "name": "rpc.response",
+                        "attributes": [
+                          { "key": "rpc.response.body", "value": { "stringValue": "{\"status\":\"OK\"}" } }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+                    "spanId": "00f067aa0ba902ba",
+                    "parentSpanId": "00f067aa0ba902b7",
+                    "name": "orders.events publish",
+                    "kind": 4,
+                    "startTimeUnixNano": "1734681600036000000",
+                    "endTimeUnixNano": "1734681600040000000",
+                    "attributes": [
+                      { "key": "messaging.system", "value": { "stringValue": "kafka" } },
+                      { "key": "messaging.operation.name", "value": { "stringValue": "publish" } },
+                      { "key": "messaging.operation.type", "value": { "stringValue": "send" } },
+                      { "key": "messaging.destination.name", "value": { "stringValue": "orders.events" } },
+                      { "key": "messaging.message.id", "value": { "stringValue": "msg-001" } },
+                      { "key": "session.id", "value": { "stringValue": "sess+abc=123" } }
+                    ],
+                    "events": [
+                      {
+                        "timeUnixNano": "1734681600036000000",
+                        "name": "messaging.message",
+                        "attributes": [
+                          { "key": "messaging.message.body", "value": { "stringValue": "{\"event\":\"ORDER_CREATED\"}" } },
+                          { "key": "messaging.message.id", "value": { "stringValue": "msg-001" } }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

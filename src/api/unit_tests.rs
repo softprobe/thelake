@@ -1029,6 +1029,7 @@ mod query_score_and_promotion_tests {
                     http_response_status_code: None,
                     http_response_headers: None,
                     http_response_body: None,
+                    ingest_provenance: crate::payload_policy::IngestProvenance::Observation,
                 }],
                 0,
             )

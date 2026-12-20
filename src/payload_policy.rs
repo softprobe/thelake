@@ -1,0 +1,413 @@
+//! Centralized `softprobe.telemetry.v1` payload policy, ingest provenance, and protocol constants.
+//!
+//! Enforces three gates across the runtime:
+//! 1. **Write gate**: `tag_index` / `tag_value_index` admission across Span, Resource, Event, and Link sources.
+//! 2. **Promotion gate**: blocks unauthorized legacy Target source keys and enforces recording-only column isolation.
+//! 3. **Read gate**: defense-in-depth filtering on tag discovery and observation payload suppression.
+
+use std::fmt;
+
+/// Protocol schema version wire hint (`resource_attributes['softprobe.telemetry.schema']`).
+/// Wire-format hint only; NEVER trusted for provenance or recording eligibility.
+pub const PROTOCOL_SCHEMA_VERSION: &str = "softprobe.telemetry.v1";
+
+/// Physical catalog/schema clean-cutover control marker key & value (§1.4.1).
+pub const CATALOG_SCHEMA_MARKER_KEY: &str = "softprobe_schema_version";
+pub const CATALOG_SCHEMA_MARKER_VALUE: &str = "telemetry.v1";
+
+/// Infrastructure-owned physical base column on `traces`.
+pub const INGEST_PROVENANCE_COLUMN: &str = "ingest_provenance";
+
+/// Canonical `session.id` byte bounds (printable non-whitespace ASCII `0x21..=0x7E`, `1..=128` B).
+pub const SESSION_ID_ASCII_MIN: u8 = 0x21;
+pub const SESSION_ID_ASCII_MAX: u8 = 0x7E;
+pub const SESSION_ID_MIN_BYTES: usize = 1;
+pub const SESSION_ID_MAX_BYTES: usize = 128;
+
+/// Trusted two-state physical ingest provenance stored in `traces.ingest_provenance VARCHAR NOT NULL`.
+///
+/// Assigned strictly by the authenticated ingest gateway/route — caller OTLP attributes and
+/// custom promotions are never allowed to supply or override this value.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, Default,
+)]
+pub enum IngestProvenance {
+    /// Granted solely by the dedicated authenticated recording route/credentials.
+    AuthorizedRecording,
+    /// Assigned to all ordinary observation OTLP traffic and generic forwarders.
+    #[default]
+    Observation,
+}
+
+impl IngestProvenance {
+    pub const AUTHORIZED_RECORDING_STR: &'static str = "AUTHORIZED_RECORDING";
+    pub const OBSERVATION_STR: &'static str = "OBSERVATION";
+
+    pub const ALL_VALUES: &'static [&'static str] =
+        &[Self::AUTHORIZED_RECORDING_STR, Self::OBSERVATION_STR];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AuthorizedRecording => Self::AUTHORIZED_RECORDING_STR,
+            Self::Observation => Self::OBSERVATION_STR,
+        }
+    }
+
+    pub fn from_exact_str(raw: &str) -> Option<Self> {
+        match raw {
+            Self::AUTHORIZED_RECORDING_STR => Some(Self::AuthorizedRecording),
+            Self::OBSERVATION_STR => Some(Self::Observation),
+            _ => None,
+        }
+    }
+
+    pub const fn is_authorized_recording(self) -> bool {
+        matches!(self, Self::AuthorizedRecording)
+    }
+
+    pub const fn is_observation(self) -> bool {
+        matches!(self, Self::Observation)
+    }
+}
+
+impl fmt::Display for IngestProvenance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Tag attribute source evaluated by Gate 1 (`PayloadPolicy::allow_tag_key`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TagSource {
+    Span,
+    Resource,
+    Event,
+    Link,
+}
+
+/// Receiver-side decode & post-normalization observation budgets (§4.1.A).
+pub mod budgets {
+    // Raw OTLP decode anti-OOM limits (Step 1)
+    pub const RAW_DECODE_MAX_ATTRIBUTES: usize = 512;
+    pub const RAW_DECODE_MAX_EVENTS: usize = 256;
+    pub const RAW_DECODE_MAX_VALUE_BYTES: usize = 1_048_576; // 1 MiB
+
+    // Normalized observation limits (Step 3)
+    pub const NORMALIZED_MAX_ATTRIBUTES: usize = 256;
+    pub const NORMALIZED_MAX_EVENTS: usize = 128;
+    pub const NORMALIZED_MAX_MQ_EVENTS: usize = 64;
+    pub const NORMALIZED_DEFAULT_VALUE_MAX_BYTES: usize = 524_288; // 512 KiB
+    pub const NORMALIZED_HTTP_EVENT_MAX_BYTES: usize = 557_056; // 544 KiB = 512 KiB Body + 16 KiB Headers + 16 KiB metadata headroom
+    pub const NORMALIZED_SPAN_AGGREGATE_MAX_BYTES: usize = 1_114_112; // 2 * 544 KiB
+    pub const HEADERS_MAX_BYTES: usize = 16_384; // 16 KiB per side
+}
+
+/// Authoritative observation visibility & replay exclusion keys (§1.2).
+pub mod visibility {
+    pub const OBS_MODE_KEY: &str = "sp.obs.mode";
+    pub const OBS_MODE_ALLOWED_VISIBLE: &str = "legacy";
+
+    pub const REPLAY_ID_KEYS: &[&str] = &[
+        "record_replay_id",
+        "sp_replay_id",
+        "sp.replay.id",
+        "sp.replay_id",
+        "sp.record.replay_id",
+        "sp.rec.replay_id",
+    ];
+
+    pub const REPLAY_ENVIRONMENT_KEYS: &[&str] = &[
+        "record_environment",
+        "sp_record_environment",
+        "sp.record.environment",
+        "sp.rec.env",
+    ];
+
+    pub const REPLAY_MODE_KEYS: &[&str] = &["sp.mode", "sp_mode"];
+
+    pub const REPLAY_MODE_VALUES: &[&str] = &["replay", "full-replay"];
+}
+
+/// Payload status & suppression attribute keys (§3.2).
+pub mod status_keys {
+    pub const PAYLOAD_CAPTURE: &str = "payload.capture";
+    pub const PAYLOAD_HEADERS_CAPTURE: &str = "payload.headers.capture";
+    pub const PAYLOAD_OMITTED_REASON: &str = "payload.omitted_reason";
+    pub const PAYLOAD_HEADERS_OMITTED_REASON: &str = "payload.headers.omitted_reason";
+    pub const PAYLOAD_TRUNCATED: &str = "payload.truncated";
+    pub const PAYLOAD_REDACTED: &str = "payload.redacted";
+
+    pub const CAPTURE_DISABLED: &str = "disabled";
+    pub const CAPTURE_POLICY_SUPPRESSED: &str = "policy_suppressed";
+    pub const OMITTED_BUDGET_EXCEEDED: &str = "budget_exceeded";
+}
+
+/// Canonical v1 Span Event names and attribute keys (§3.1).
+pub mod canonical_events {
+    pub const HTTP_REQUEST: &str = "http.request";
+    pub const HTTP_REQUEST_BODY: &str = "http.request.body";
+    pub const HTTP_REQUEST_HEADERS: &str = "http.request.headers";
+
+    pub const HTTP_RESPONSE: &str = "http.response";
+    pub const HTTP_RESPONSE_BODY: &str = "http.response.body";
+    pub const HTTP_RESPONSE_HEADERS: &str = "http.response.headers";
+
+    pub const DB_QUERY: &str = "db.query";
+    pub const DB_QUERY_TEXT: &str = "db.query.text";
+
+    pub const RPC_REQUEST: &str = "rpc.request";
+    pub const RPC_REQUEST_BODY: &str = "rpc.request.body";
+
+    pub const RPC_RESPONSE: &str = "rpc.response";
+    pub const RPC_RESPONSE_BODY: &str = "rpc.response.body";
+
+    pub const MESSAGING_MESSAGE: &str = "messaging.message";
+    pub const MESSAGING_MESSAGE_BODY: &str = "messaging.message.body";
+    pub const MESSAGING_MESSAGE_INDEX: &str = "messaging.message.index";
+    pub const MESSAGING_MESSAGE_ID: &str = "messaging.message.id";
+    pub const MESSAGING_BATCH_MESSAGE_COUNT: &str = "messaging.batch.message_count";
+    pub const MESSAGING_BATCH_OMITTED_BODY_COUNT: &str = "messaging.batch.omitted_body_count";
+
+    pub const ALL_NAMES: &[&str] = &[
+        HTTP_REQUEST,
+        HTTP_RESPONSE,
+        DB_QUERY,
+        RPC_REQUEST,
+        RPC_RESPONSE,
+        MESSAGING_MESSAGE,
+    ];
+}
+
+/// Centralized 3-gate `PayloadPolicy` (write, promotion, read).
+pub struct PayloadPolicy;
+
+impl PayloadPolicy {
+    /// Shared 4-key HTTP request body aliases in precedence order (short key first).
+    pub const HTTP_REQUEST_BODY_ALIASES: &'static [&'static str] = &[
+        "http.request.body",
+        "http.request.body.content",
+        "http.request_body",
+        "sp.http.request.body",
+    ];
+
+    /// Shared 4-key HTTP response body aliases in precedence order (short key first).
+    pub const HTTP_RESPONSE_BODY_ALIASES: &'static [&'static str] = &[
+        "http.response.body",
+        "http.response.body.content",
+        "http.response_body",
+        "sp.http.response.body",
+    ];
+
+    /// Frozen 8-key shared HTTP body alias table used by normalization, TraceQL 3-stage routing,
+    /// promotion canonical lookup, and read-side normalization (§4.1.C).
+    pub const HTTP_BODY_ALIASES: &'static [&'static str] = &[
+        "http.request.body",
+        "http.request.body.content",
+        "http.request_body",
+        "sp.http.request.body",
+        "http.response.body",
+        "http.response.body.content",
+        "http.response_body",
+        "sp.http.response.body",
+    ];
+
+    /// All 15 legacy payload attribute keys migrated into canonical Span Events and stripped from
+    /// normalized observation `span.attributes` (§4.1.A Step 3 & Step 6).
+    pub const LEGACY_PAYLOAD_ATTRIBUTES: &'static [&'static str] = &[
+        "http.request.body",
+        "http.request.body.content",
+        "http.request_body",
+        "sp.http.request.body",
+        "http.request.headers",
+        "http.response.body",
+        "http.response.body.content",
+        "http.response_body",
+        "sp.http.response.body",
+        "http.response.headers",
+        "db.query.text",
+        "db.statement",
+        "rpc.request.body",
+        "rpc.response.body",
+        "messaging.message.body",
+    ];
+
+    /// All 6 unauthorized legacy Target attribute keys stripped from `Observation` spans before
+    /// Step 5 promotion and blocked by the promotion gate (§4.1.A Step 3 & Step 5).
+    pub const UNAUTHORIZED_TARGET_ATTRIBUTES: &'static [&'static str] = &[
+        "sp_target_request_json",
+        "sp_target_response_json",
+        "sp.target.request.json",
+        "sp.target.response.json",
+        "sp_target_req",
+        "sp_target_resp",
+    ];
+
+    /// Recording category discriminator attribute keys stripped from `Observation` spans before
+    /// Step 5 promotion (§1.2, §4.1.A Step 3).
+    pub const RECORDING_CATEGORY_ATTRIBUTE_KEYS: &'static [&'static str] =
+        &["sp_category_type", "sp.category.type"];
+
+    /// All 12 `mocker-v1` recording-owned promoted columns forced physical `NULL` on `Observation`
+    /// rows (§1.2, §4.1.A Step 5).
+    pub const MOCKER_RECORDING_PROMOTED_COLUMNS: &'static [&'static str] = &[
+        "record_category",
+        "record_operation",
+        "record_id",
+        "record_environment",
+        "record_version",
+        "record_creation_time",
+        "mocker_id",
+        "record_replay_id",
+        "record_transaction_id",
+        "record_expiration_time",
+        "update_time",
+        "record_ghost",
+    ];
+
+    /// All 6 payload status / suppression / omission keys that must NEVER enter `tag_index` (§3.2, §4.2).
+    pub const PAYLOAD_STATUS_KEYS: &'static [&'static str] = &[
+        status_keys::PAYLOAD_CAPTURE,
+        status_keys::PAYLOAD_HEADERS_CAPTURE,
+        status_keys::PAYLOAD_OMITTED_REASON,
+        status_keys::PAYLOAD_HEADERS_OMITTED_REASON,
+        status_keys::PAYLOAD_TRUNCATED,
+        status_keys::PAYLOAD_REDACTED,
+    ];
+
+    /// Additional non-payload-table oversized / blob keys blocked from tag indexing.
+    pub const EXTRA_BLOCKED_TAG_KEYS: &'static [&'static str] = &[
+        INGEST_PROVENANCE_COLUMN,
+        "gen_ai.input.messages",
+        "gen_ai.output.messages",
+        "gen_ai.prompt",
+        "gen_ai.completion",
+        "sp.rrweb.events",
+        "sp.recording.events",
+        "sp_tags_json",
+    ];
+
+    /// Explicit low-cardinality metadata whitelist for Span Event tag indexing (§4.2).
+    /// Any Event attribute key outside this whitelist is rejected by Gate 1.
+    pub const ALLOWED_EVENT_TAG_KEYS: &'static [&'static str] = &[
+        "exception.type",
+        "exception.message",
+        "exception.escaped",
+        "event.name",
+        "event.domain",
+        "otel.status_code",
+        "error.type",
+        "messaging.message.index",
+    ];
+
+    /// Map any of the 8 shared HTTP body aliases to its physical column on `traces`.
+    pub fn http_body_physical_column(key: &str) -> Option<&'static str> {
+        if Self::HTTP_REQUEST_BODY_ALIASES.contains(&key) {
+            Some("http_request_body")
+        } else if Self::HTTP_RESPONSE_BODY_ALIASES.contains(&key) {
+            Some("http_response_body")
+        } else {
+            None
+        }
+    }
+
+    pub fn is_http_body_alias(key: &str) -> bool {
+        Self::http_body_physical_column(key).is_some()
+    }
+
+    pub fn is_legacy_payload_attribute(key: &str) -> bool {
+        Self::LEGACY_PAYLOAD_ATTRIBUTES.contains(&key)
+    }
+
+    pub fn is_unauthorized_target_attribute(key: &str) -> bool {
+        Self::UNAUTHORIZED_TARGET_ATTRIBUTES.contains(&key)
+    }
+
+    pub fn is_recording_category_attribute(key: &str) -> bool {
+        Self::RECORDING_CATEGORY_ATTRIBUTE_KEYS.contains(&key)
+    }
+
+    pub fn is_recording_only_promoted_column(column_name: &str) -> bool {
+        Self::MOCKER_RECORDING_PROMOTED_COLUMNS
+            .iter()
+            .any(|col| col.eq_ignore_ascii_case(column_name))
+    }
+
+    pub fn is_payload_status_key(key: &str) -> bool {
+        Self::PAYLOAD_STATUS_KEYS.contains(&key)
+    }
+
+    pub fn is_canonical_event_name(name: &str) -> bool {
+        canonical_events::ALL_NAMES.contains(&name)
+    }
+
+    pub fn is_global_payload_suppressed_value(value: &str) -> bool {
+        matches!(
+            value,
+            status_keys::CAPTURE_DISABLED | status_keys::CAPTURE_POLICY_SUPPRESSED
+        )
+    }
+
+    pub fn is_headers_capture_disabled_value(value: &str) -> bool {
+        value == status_keys::CAPTURE_DISABLED
+    }
+
+    /// True if `key` is never permitted in tag discovery / tag_index across any source.
+    fn is_globally_blocked_tag_key(key: &str) -> bool {
+        if key.is_empty()
+            || key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX)
+            || Self::is_legacy_payload_attribute(key)
+            || Self::is_unauthorized_target_attribute(key)
+            || Self::is_payload_status_key(key)
+            || Self::EXTRA_BLOCKED_TAG_KEYS.contains(&key)
+        {
+            return true;
+        }
+        // Strip leading `link.` / `event.` qualifier to block aliased payload/target/status keys too.
+        if let Some(rest) = key
+            .strip_prefix("event.")
+            .or_else(|| key.strip_prefix("link."))
+        {
+            if Self::is_legacy_payload_attribute(rest)
+                || Self::is_unauthorized_target_attribute(rest)
+                || Self::is_payload_status_key(rest)
+                || Self::EXTRA_BLOCKED_TAG_KEYS.contains(&rest)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Gate 1 (Write): decide whether a tag key from `source` may enter `tag_index` / `tag_value_index`.
+    pub fn allow_tag_key(source: TagSource, key: &str) -> bool {
+        if Self::is_globally_blocked_tag_key(key) {
+            return false;
+        }
+        match source {
+            TagSource::Event => Self::ALLOWED_EVENT_TAG_KEYS.contains(&key),
+            TagSource::Span | TagSource::Resource | TagSource::Link => true,
+        }
+    }
+
+    /// Gate 1 (Write): decide whether a `(key, value)` pair from `source` may enter `tag_value_index`.
+    pub fn allow_tag_value(source: TagSource, key: &str, value: &str, max_bytes: usize) -> bool {
+        Self::allow_tag_key(source, key) && !value.trim().is_empty() && value.len() <= max_bytes
+    }
+
+    /// Gate 2 (Promotion): block unauthorized Target source keys on `Observation` spans.
+    pub fn is_blocked_observation_promotion_source(key: &str) -> bool {
+        Self::is_unauthorized_target_attribute(key)
+            || Self::is_recording_category_attribute(key)
+            || key.eq_ignore_ascii_case(INGEST_PROVENANCE_COLUMN)
+    }
+
+    /// Gate 3 (Read): defense-in-depth filter before returning tag names to callers.
+    pub fn allow_read_tag_key(key: &str) -> bool {
+        !Self::is_globally_blocked_tag_key(key)
+    }
+
+    /// Gate 3 (Read): defense-in-depth filter before returning tag values to callers.
+    pub fn allow_read_tag_value(key: &str, value: &str) -> bool {
+        Self::allow_read_tag_key(key) && !value.is_empty()
+    }
+}

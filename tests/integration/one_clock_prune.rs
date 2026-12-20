@@ -96,6 +96,7 @@ fn span(day: u32, id: &str) -> Span {
         http_response_status_code: None,
         http_response_headers: None,
         http_response_body: None,
+        ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
     }
 }
 
@@ -381,16 +382,22 @@ async fn production_writers_apply_byte_row_group_target_to_traces_logs_and_score
          SET preserve_insertion_order = false;"
     ))
     .expect("configure inlined flush fixture");
-    conn.execute_batch(&format!(
-        "INSERT INTO softprobe.{schema}.traces \
-         (session_id, trace_id, span_id, app_id, message_type, timestamp, resource_attributes) \
-         SELECT 'inline-session-' || lpad((i % 31)::VARCHAR, 3, '0'), \
-                'inline-trace-' || i::VARCHAR, 'inline-span-' || i::VARCHAR, \
-                'inline-test', 'INTERNAL', TIMESTAMP_NS '2026-09-13 12:00:00', \
-                MAP {{'wide_payload': repeat(md5(i::VARCHAR), 128)}} \
-         FROM range(2501) t(i) ORDER BY 1, 2, 6;"
-    ))
-    .expect("write inlined trace batch");
+    #[cfg(test)]
+    mod inline_seed {
+        pub fn insert_inlined_traces(conn: &duckdb::Connection, schema: &str) {
+            conn.execute_batch(&format!(
+                "INSERT INTO softprobe.{schema}.traces \
+                 (session_id, trace_id, span_id, app_id, message_type, timestamp, resource_attributes, ingest_provenance) \
+                 SELECT 'inline-session-' || lpad((i % 31)::VARCHAR, 3, '0'), \
+                        'inline-trace-' || i::VARCHAR, 'inline-span-' || i::VARCHAR, \
+                        'inline-test', 'INTERNAL', TIMESTAMP_NS '2026-09-13 12:00:00', \
+                        MAP {{'wide_payload': repeat(md5(i::VARCHAR), 128)}}, 'OBSERVATION' \
+                 FROM range(2501) t(i) ORDER BY 1, 2, 6;"
+            ))
+            .expect("write inlined trace batch");
+        }
+    }
+    inline_seed::insert_inlined_traces(&conn, &schema);
 
     let mut paths = Vec::new();
     walk_paths(Path::new(&data_path), &mut paths);

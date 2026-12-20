@@ -5,6 +5,7 @@
 
 mod coalesce;
 pub mod correlation;
+pub mod normalize;
 pub mod post_commit;
 
 pub use post_commit::{CommitWrite, PostCommitHooks, SpanCommitHook};

@@ -1,0 +1,209 @@
+{
+  "protocol_schema_version": "softprobe.telemetry.v1",
+  "catalog_schema_marker": "telemetry.v1",
+  "catalog_schema_marker_key": "softprobe_schema_version",
+  "meerkat_schema_marker_key": "meerkat_protocol_version",
+  "ingest_provenance_column": "ingest_provenance",
+  "ingest_provenance_values": [
+    "AUTHORIZED_RECORDING",
+    "OBSERVATION"
+  ],
+  "session_id_ascii_min": 33,
+  "session_id_ascii_max": 126,
+  "session_id_min_bytes": 1,
+  "session_id_max_bytes": 128,
+  "session_id_regex": "^[\\x21-\\x7E]{1,128}$",
+  "reserved_agent_control_tags": [
+    "record_replay_id",
+    "sp_replay_id",
+    "sp.replay.id",
+    "sp.replay_id",
+    "sp.record.replay_id",
+    "sp.rec.replay_id",
+    "record_environment",
+    "sp_record_environment",
+    "sp.record.environment",
+    "sp.rec.env",
+    "sp.mode",
+    "sp_mode",
+    "sp.obs.mode"
+  ],
+  "replay_id_keys": [
+    "record_replay_id",
+    "sp_replay_id",
+    "sp.replay.id",
+    "sp.replay_id",
+    "sp.record.replay_id",
+    "sp.rec.replay_id"
+  ],
+  "replay_environment_keys": [
+    "record_environment",
+    "sp_record_environment",
+    "sp.record.environment",
+    "sp.rec.env"
+  ],
+  "replay_mode_keys": [
+    "sp.mode",
+    "sp_mode"
+  ],
+  "replay_mode_values": [
+    "replay",
+    "full-replay"
+  ],
+  "obs_mode_key": "sp.obs.mode",
+  "obs_mode_allowed_visible": [
+    "legacy"
+  ],
+  "obs_mode_rec_v1_values": [
+    "direct_obs",
+    "obs_disabled"
+  ],
+  "http_body_aliases": {
+    "request": [
+      "http.request.body",
+      "http.request.body.content",
+      "http.request_body",
+      "sp.http.request.body"
+    ],
+    "response": [
+      "http.response.body",
+      "http.response.body.content",
+      "http.response_body",
+      "sp.http.response.body"
+    ]
+  },
+  "legacy_payload_attributes": [
+    "http.request.body",
+    "http.request.body.content",
+    "http.request_body",
+    "sp.http.request.body",
+    "http.request.headers",
+    "http.response.body",
+    "http.response.body.content",
+    "http.response_body",
+    "sp.http.response.body",
+    "http.response.headers",
+    "db.query.text",
+    "db.statement",
+    "rpc.request.body",
+    "rpc.response.body",
+    "messaging.message.body"
+  ],
+  "unauthorized_target_attributes": [
+    "sp_target_request_json",
+    "sp_target_response_json",
+    "sp.target.request.json",
+    "sp.target.response.json",
+    "sp_target_req",
+    "sp_target_resp"
+  ],
+  "recording_category_attribute_keys": [
+    "sp_category_type",
+    "sp.category.type"
+  ],
+  "mocker_recording_promoted_columns": [
+    "record_category",
+    "record_operation",
+    "record_id",
+    "record_environment",
+    "record_version",
+    "record_creation_time",
+    "mocker_id",
+    "record_replay_id",
+    "record_transaction_id",
+    "record_expiration_time",
+    "update_time",
+    "record_ghost"
+  ],
+  "canonical_events": {
+    "http_request": {
+      "name": "http.request",
+      "body_key": "http.request.body",
+      "headers_key": "http.request.headers"
+    },
+    "http_response": {
+      "name": "http.response",
+      "body_key": "http.response.body",
+      "headers_key": "http.response.headers"
+    },
+    "db_query": {
+      "name": "db.query",
+      "body_key": "db.query.text"
+    },
+    "rpc_request": {
+      "name": "rpc.request",
+      "body_key": "rpc.request.body"
+    },
+    "rpc_response": {
+      "name": "rpc.response",
+      "body_key": "rpc.response.body"
+    },
+    "messaging_message": {
+      "name": "messaging.message",
+      "body_key": "messaging.message.body",
+      "index_key": "messaging.message.index",
+      "id_key": "messaging.message.id"
+    }
+  },
+  "payload_status_keys": {
+    "capture": "payload.capture",
+    "headers_capture": "payload.headers.capture",
+    "omitted_reason": "payload.omitted_reason",
+    "headers_omitted_reason": "payload.headers.omitted_reason",
+    "truncated": "payload.truncated",
+    "redacted": "payload.redacted"
+  },
+  "payload_capture_values": [
+    "disabled",
+    "policy_suppressed"
+  ],
+  "payload_headers_capture_values": [
+    "disabled"
+  ],
+  "payload_omitted_reason_values": [
+    "binary",
+    "decode_error",
+    "redaction_error",
+    "budget_exceeded",
+    "policy_suppressed"
+  ],
+  "payload_headers_omitted_reason_values": [
+    "budget_exceeded",
+    "redaction_error",
+    "policy_suppressed"
+  ],
+  "target_decoding_states": [
+    "ABSENT",
+    "DEDICATED_ATTR",
+    "DIRECT_EVENT_COLUMN",
+    "UNKNOWN_OR_AMBIGUOUS"
+  ],
+  "budgets": {
+    "non_payload": {
+      "span_name_max_bytes": 256,
+      "status_description_max_bytes": 1024,
+      "metadata_attr_value_max_bytes": 1024,
+      "metadata_attr_max_count": 64
+    },
+    "producer": {
+      "per_body_default_bytes": 65536,
+      "per_body_max_bytes": 524288,
+      "headers_max_bytes": 16384,
+      "mq_max_events": 64,
+      "log_body_max_bytes": 32768
+    },
+    "receiver_raw_decode": {
+      "max_attributes": 512,
+      "max_events": 256,
+      "max_value_bytes": 1048576
+    },
+    "receiver_normalized": {
+      "max_attributes": 256,
+      "max_events": 128,
+      "max_mq_events": 64,
+      "default_value_max_bytes": 524288,
+      "http_event_max_bytes": 557056,
+      "span_aggregate_max_bytes": 1114112
+    }
+  }
+}

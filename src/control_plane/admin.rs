@@ -30,18 +30,18 @@ impl AdminEngine {
 
     pub async fn apply_and_record_telemetry_promotion(
         &self,
-        manifest_yaml: &str,
+        _manifest_yaml: &str,
         spec: &TelemetryColumnsManifest,
         target_tables: &[String],
     ) -> Result<String> {
         self.resolver
             .apply_telemetry_promotion_guarded(
                 self.writer.metadata_schema(),
-                manifest_yaml,
+                spec,
                 target_tables,
-                || async {
+                |merged_spec| async move {
                     self.writer
-                        .apply_telemetry_column_promotion(spec)
+                        .apply_telemetry_column_promotion(&merged_spec)
                         .await
                         .map(|_| ())
                 },

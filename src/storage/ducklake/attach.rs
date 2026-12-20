@@ -24,7 +24,7 @@ fn attach_lock(scope: &PhysicalScope) -> Arc<Mutex<()>> {
         .clone()
 }
 
-const POSTGRES_ATTACH_LOCK_ALIAS: &str = "__thelake_attach_lock";
+pub(super) const POSTGRES_ATTACH_LOCK_ALIAS: &str = "__thelake_attach_lock";
 
 struct PostgresAttachLock<'a> {
     conn: &'a Connection,

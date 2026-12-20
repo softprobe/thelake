@@ -12,7 +12,7 @@ WHERE (
       FROM traces
       WHERE trace_id = {{trace_id}}
         AND {{timestamp_filter}}
-        AND COALESCE(CAST(attributes['sp.obs.mode'] AS VARCHAR), 'legacy') = 'legacy'
+        AND {{obs_isolation_filter}}
     )
   )
 )

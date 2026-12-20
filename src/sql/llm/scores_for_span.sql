@@ -8,6 +8,6 @@ WHERE span_id = {{span_id}}
     WHERE traces.span_id = scores.span_id
       AND (scores.trace_id IS NULL OR scores.trace_id = '' OR scores.trace_id = traces.trace_id)
       AND {{traces_timestamp_filter}}
-      AND COALESCE(CAST(traces.attributes['sp.obs.mode'] AS VARCHAR), 'legacy') = 'legacy'
+      AND {{obs_isolation_filter}}
   )
 ORDER BY timestamp DESC, score_id DESC

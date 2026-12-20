@@ -77,9 +77,6 @@ impl Log {
         log_record: opentelemetry_proto::tonic::logs::v1::LogRecord,
         resource_attributes: &HashMap<String, String>,
     ) -> Result<Self> {
-        // Extract session_id from log record or resource attributes
-        let session_id = Self::extract_session_id(&log_record, resource_attributes);
-
         // Reject timestamps outside the signed-nanosecond range so they can
         // never silently persist as epoch/null downstream.
         for label in [
@@ -123,7 +120,25 @@ impl Log {
         // Extract body
         let body = Self::extract_log_body(&log_record).unwrap_or_default();
 
-        let attributes = crate::models::key_values_to_map(&log_record.attributes);
+        let mut attributes = crate::models::key_values_to_map(&log_record.attributes);
+        let mut clean_resource_attributes = resource_attributes.clone();
+        // Unified session.id precedence and syntax validation (`0x21..=0x7E`, `1..=128` B) (§2, §4.1.A Step 2).
+        let session_id =
+            Self::extract_session_id_from_maps(&attributes, &clean_resource_attributes);
+        for key in crate::models::attr_keys::SESSION_ID_PRECEDENCE {
+            if attributes
+                .get(*key)
+                .is_some_and(|v| !crate::models::span::is_valid_session_id(v))
+            {
+                attributes.remove(*key);
+            }
+            if clean_resource_attributes
+                .get(*key)
+                .is_some_and(|v| !crate::models::span::is_valid_session_id(v))
+            {
+                clean_resource_attributes.remove(*key);
+            }
+        }
         let agent_name = crate::models::attr_keys::AGENT_NAME_PRECEDENCE
             .iter()
             .find_map(|key| {
@@ -136,7 +151,7 @@ impl Log {
                 crate::models::attr_keys::AGENT_NAME_PRECEDENCE
                     .iter()
                     .find_map(|key| {
-                        resource_attributes
+                        clean_resource_attributes
                             .get(*key)
                             .map(|v| v.trim())
                             .filter(|v| !v.is_empty())
@@ -165,7 +180,7 @@ impl Log {
             severity_text,
             body,
             attributes,
-            resource_attributes: resource_attributes.clone(),
+            resource_attributes: clean_resource_attributes,
             trace_id,
             span_id,
             workspace_id: None,
@@ -198,38 +213,26 @@ impl Log {
         }
     }
 
-    /// Extract session_id from log record or resource attributes
-    fn extract_session_id(
-        log_record: &opentelemetry_proto::tonic::logs::v1::LogRecord,
+    /// Extract and validate `session_id` using the unified `SESSION_ID_PRECEDENCE` and
+    /// `is_valid_session_id` (`0x21..=0x7E`, `1..=128` B) shared with `span.rs` (§2, §5.2.6).
+    pub(crate) fn extract_session_id_from_maps(
+        attributes: &HashMap<String, String>,
         resource_attributes: &HashMap<String, String>,
     ) -> Option<String> {
-        // Check log record attributes first
-        for attr in &log_record.attributes {
-            if attr.key == "session.id"
-                || attr.key == "session_id"
-                || attr.key == "sp.session.id"
-                || attr.key == "gen_ai.conversation.id"
-                || attr.key == "conversation.id"
-            {
-                if let Some(value) = &attr.value {
-                    if let Some(
-                        opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue(s),
-                    ) = &value.value
-                    {
-                        return Some(s.clone());
-                    }
-                }
-            }
-        }
+        use crate::models::attr_keys::SESSION_ID_PRECEDENCE;
+        use crate::models::span::is_valid_session_id;
 
-        // Fallback to resource attributes
-        resource_attributes
-            .get("session.id")
-            .or_else(|| resource_attributes.get("session_id"))
-            .or_else(|| resource_attributes.get("sp.session.id"))
-            .or_else(|| resource_attributes.get("gen_ai.conversation.id"))
-            .or_else(|| resource_attributes.get("conversation.id"))
-            .cloned()
+        SESSION_ID_PRECEDENCE
+            .iter()
+            .find_map(|key| attributes.get(*key).filter(|val| is_valid_session_id(val)))
+            .or_else(|| {
+                SESSION_ID_PRECEDENCE.iter().find_map(|key| {
+                    resource_attributes
+                        .get(*key)
+                        .filter(|val| is_valid_session_id(val))
+                })
+            })
+            .map(|val| val.trim().to_owned())
     }
 
     /// Extract log body as string (preserves non-scalar AnyValues as JSON text).

@@ -83,6 +83,20 @@ impl DuckLakeTraceBackend {
         request: &TraceSearchRequest,
         trace_id: Option<&str>,
     ) -> Result<Vec<TraceSpan>, CompatError> {
+        Ok(self
+            .scan_with_match_flags(ctx, request, trace_id)
+            .await?
+            .into_iter()
+            .map(|(span, _)| span)
+            .collect())
+    }
+
+    async fn scan_with_match_flags(
+        &self,
+        ctx: &CompatWorkspaceContext,
+        request: &TraceSearchRequest,
+        trace_id: Option<&str>,
+    ) -> Result<Vec<(TraceSpan, Option<bool>)>, CompatError> {
         if let (Some(start), Some(end)) = (request.start_ns, request.end_ns) {
             if start == end {
                 return Ok(Vec::new());
@@ -101,7 +115,7 @@ impl DuckLakeTraceBackend {
                 ),
             ));
         }
-        parse_rows(&result)
+        parse_rows_with_match_flags(&result)
     }
 
     fn tags_for(&self, span: &TraceSpan, max_tags: usize) -> BTreeMap<String, String> {
@@ -171,6 +185,15 @@ impl DuckLakeTraceBackend {
             TracePredicate::Less(field, value) => (field, "lt", value),
             TracePredicate::LessOrEqual(field, value) => (field, "lte", value),
         };
+        // Defense-in-depth §4.1.C suppression guard for HTTP body predicates.
+        if matches!(
+            field,
+            TraceField::Span(key) | TraceField::Unscoped(key)
+                if crate::payload_policy::PayloadPolicy::is_http_body_alias(key)
+        ) && span_is_payload_suppressed(span)
+        {
+            return false;
+        }
         let actual = field_value(field, span);
         if is_status_field(field) {
             let actual_val = actual.as_deref().unwrap_or_default();
@@ -293,6 +316,7 @@ impl DuckLakeTraceBackend {
         ctx: &CompatWorkspaceContext,
         bounds: TraceLookupBounds,
     ) -> Result<Vec<(String, String)>, CompatError> {
+        // §4.2 & G7: Ordinary tag discovery MUST NOT scan `events` VARIANT column; only `links` is scanned.
         let trusted =
             tag_event_link_rows_sql(bounds.start_ns, bounds.end_ns, ctx.limits.max_series)
                 .map_err(|msg| CompatError::new(CompatErrorCode::BadRequest, msg))?;
@@ -300,23 +324,13 @@ impl DuckLakeTraceBackend {
         if result.rows.is_empty() {
             return Ok(Vec::new());
         }
-        let events_col = result.columns.iter().position(|c| c == "events");
         let links_col = result.columns.iter().position(|c| c == "links");
         let mut pairs = Vec::new();
         for (row_index, row) in result.rows.iter().enumerate() {
-            if let Some(value) = optional_cell(row, events_col, row_index, "events")? {
-                for event in parse_events(value, 0, row_index)? {
-                    for attr in event.attributes {
-                        if !attr.key.is_empty() {
-                            pairs.push((attr.key, attr.value));
-                        }
-                    }
-                }
-            }
             if let Some(value) = optional_cell(row, links_col, row_index, "links")? {
                 let links = parse_links(value, row_index)?;
                 for (key, val) in project_tempo_link_attributes(&links) {
-                    if !key.is_empty() {
+                    if crate::payload_policy::PayloadPolicy::allow_read_tag_value(&key, &val) {
                         pairs.push((key, val));
                     }
                 }
@@ -409,9 +423,12 @@ impl TraceQueryBackend for DuckLakeTraceBackend {
             end_ns: bounds.end_ns,
             limit: ctx.limits.max_series,
         };
-        let spans = self.scan(ctx, &request, Some(trace_id)).await?;
+        let mut spans = self.scan(ctx, &request, Some(trace_id)).await?;
         if spans.is_empty() {
             return Ok(None);
+        }
+        for span in &mut spans {
+            apply_observation_suppression_to_trace_span(span);
         }
         Ok(Some(TraceData { spans }))
     }
@@ -421,26 +438,42 @@ impl TraceQueryBackend for DuckLakeTraceBackend {
         ctx: &CompatWorkspaceContext,
         request: TraceSearchRequest,
     ) -> Result<Vec<TraceSearchHit>, CompatError> {
-        let spans = self.scan(ctx, &request, None).await?;
-        let mut by_trace: BTreeMap<String, Vec<TraceSpan>> = BTreeMap::new();
-        for span in spans {
+        let spans_with_flags = self.scan_with_match_flags(ctx, &request, None).await?;
+        let uses_http_body = request_uses_http_body_alias(&request);
+        let mut by_trace: BTreeMap<String, Vec<(TraceSpan, Option<bool>)>> = BTreeMap::new();
+        for pair in spans_with_flags {
             by_trace
-                .entry(span.trace_id.clone())
+                .entry(pair.0.trace_id.clone())
                 .or_default()
-                .push(span);
+                .push(pair);
         }
 
         let mut hits = Vec::new();
-        for (trace_id, spans) in by_trace {
-            let matched_spans = spans
+        for (trace_id, span_pairs) in by_trace {
+            let spans: Vec<&TraceSpan> = span_pairs.iter().map(|(s, _)| s).collect();
+            let matched_spans = span_pairs
                 .iter()
-                .filter(|span| {
-                    self.matches_tags(span, &request)
-                        && request
-                            .selector
-                            .as_ref()
-                            .map(|selector| Self::matches_selector(selector, span))
-                            .unwrap_or(true)
+                .filter_map(|(span, sql_matched)| {
+                    let matched = if uses_http_body {
+                        if let Some(flag) = sql_matched {
+                            *flag
+                        } else {
+                            self.matches_tags(span, &request)
+                                && request
+                                    .selector
+                                    .as_ref()
+                                    .map(|selector| Self::matches_selector(selector, span))
+                                    .unwrap_or(true)
+                        }
+                    } else {
+                        self.matches_tags(span, &request)
+                            && request
+                                .selector
+                                .as_ref()
+                                .map(|selector| Self::matches_selector(selector, span))
+                                .unwrap_or(true)
+                    };
+                    matched.then_some(span)
                 })
                 .collect::<Vec<_>>();
             if matched_spans.is_empty() {
@@ -468,21 +501,23 @@ impl TraceQueryBackend for DuckLakeTraceBackend {
                 .collect::<BTreeSet<_>>();
             let root = spans
                 .iter()
+                .copied()
                 .find(|span| span.parent_span_id.is_none())
                 .or_else(|| {
-                    spans.iter().find(|span| {
+                    spans.iter().copied().find(|span| {
                         span.parent_span_id
                             .as_deref()
                             .is_some_and(|pid| !span_ids.contains(pid))
                     })
                 })
-                .or_else(|| spans.first());
+                .or_else(|| spans.first().copied());
             let orphan_parent = root.and_then(|span| {
                 span.parent_span_id
                     .as_deref()
                     .filter(|pid| !span_ids.contains(*pid))
             });
-            let service_stats = summarize_service_stats(&spans);
+            let owned_spans: Vec<TraceSpan> = spans.iter().map(|s| (*s).clone()).collect();
+            let service_stats = summarize_service_stats(&owned_spans);
             let span_set = build_span_set(&matched_spans, root, orphan_parent);
             hits.push(TraceSearchHit {
                 trace_id,
@@ -530,7 +565,13 @@ impl TraceQueryBackend for DuckLakeTraceBackend {
         if let Some(tags) =
             try_read_tag_index(self.tag_index.as_ref(), bounds, ctx.limits.max_series).await
         {
-            return Ok(tags);
+            // Gate 3 defense-in-depth read filtering (§4.2).
+            let filtered = tags
+                .into_iter()
+                .filter(|k| crate::payload_policy::PayloadPolicy::allow_read_tag_key(k))
+                .take(ctx.limits.max_series)
+                .collect();
+            return Ok(filtered);
         }
         let trusted = tag_names_map_keys_sql(bounds.start_ns, bounds.end_ns, ctx.limits.max_series)
             .map_err(|msg| CompatError::new(CompatErrorCode::BadRequest, msg))?;
@@ -538,16 +579,18 @@ impl TraceQueryBackend for DuckLakeTraceBackend {
         let mut names = BTreeSet::new();
         for row in &result.rows {
             if let Some(key) = row.first().and_then(cell_string) {
-                if !key.is_empty()
-                    && key != crate::models::span::INSTRUMENTATION_SCOPE_ATTRIBUTE
+                if key != crate::models::span::INSTRUMENTATION_SCOPE_ATTRIBUTE
                     && key != crate::models::span::LINKS_ATTRIBUTE
+                    && crate::payload_policy::PayloadPolicy::allow_read_tag_key(&key)
                 {
                     names.insert(key);
                 }
             }
         }
         for (key, _) in self.event_link_tags(ctx, bounds).await? {
-            names.insert(key);
+            if crate::payload_policy::PayloadPolicy::allow_read_tag_key(&key) {
+                names.insert(key);
+            }
         }
         Ok(names.into_iter().take(ctx.limits.max_series).collect())
     }
@@ -569,10 +612,19 @@ impl TraceQueryBackend for DuckLakeTraceBackend {
                 ));
             }
         }
+        // Gate 3 defense-in-depth read filtering (§4.2): blocked payload/target/status keys return empty.
+        if !crate::payload_policy::PayloadPolicy::allow_read_tag_key(tag) {
+            return Ok(Vec::new());
+        }
         if let Some(values) =
             try_read_tag_values(self.tag_index.as_ref(), tag, bounds, ctx.limits.max_series).await
         {
-            return Ok(values);
+            let filtered = values
+                .into_iter()
+                .filter(|v| crate::payload_policy::PayloadPolicy::allow_read_tag_value(tag, v))
+                .take(ctx.limits.max_series)
+                .collect();
+            return Ok(filtered);
         }
         let trusted = tag_values_sql(tag, bounds.start_ns, bounds.end_ns, ctx.limits.max_series)
             .map_err(|msg| CompatError::new(CompatErrorCode::BadRequest, msg))?;
@@ -580,12 +632,16 @@ impl TraceQueryBackend for DuckLakeTraceBackend {
         let mut values = BTreeSet::new();
         for row in &result.rows {
             if let Some(value) = row.first().and_then(cell_string) {
-                values.insert(value);
+                if crate::payload_policy::PayloadPolicy::allow_read_tag_value(tag, &value) {
+                    values.insert(value);
+                }
             }
         }
         if should_scan_event_link_tags(self.tag_index.as_ref(), tag).await {
             for (key, value) in self.event_link_tags(ctx, bounds).await? {
-                if key == tag {
+                if key == tag
+                    && crate::payload_policy::PayloadPolicy::allow_read_tag_value(&key, &value)
+                {
                     values.insert(value);
                 }
             }
@@ -594,7 +650,97 @@ impl TraceQueryBackend for DuckLakeTraceBackend {
     }
 }
 
+fn selector_uses_http_body_alias(selector: &TraceSelector) -> bool {
+    match selector {
+        TraceSelector::All => false,
+        TraceSelector::And(left, right) | TraceSelector::Or(left, right) => {
+            selector_uses_http_body_alias(left) || selector_uses_http_body_alias(right)
+        }
+        TraceSelector::Predicate(predicate) => {
+            let field = match predicate {
+                TracePredicate::Eq(f, _)
+                | TracePredicate::NotEq(f, _)
+                | TracePredicate::Regex(f, _)
+                | TracePredicate::NotRegex(f, _)
+                | TracePredicate::Greater(f, _)
+                | TracePredicate::GreaterOrEqual(f, _)
+                | TracePredicate::Less(f, _)
+                | TracePredicate::LessOrEqual(f, _) => f,
+            };
+            matches!(
+                field,
+                TraceField::Span(key) | TraceField::Unscoped(key)
+                    if crate::payload_policy::PayloadPolicy::is_http_body_alias(key)
+            )
+        }
+    }
+}
+
+fn request_uses_http_body_alias(request: &TraceSearchRequest) -> bool {
+    request
+        .tags
+        .keys()
+        .any(|key| crate::payload_policy::PayloadPolicy::is_http_body_alias(key))
+        || request
+            .selector
+            .as_ref()
+            .is_some_and(selector_uses_http_body_alias)
+}
+
+fn span_is_payload_suppressed(span: &TraceSpan) -> bool {
+    span.attributes.iter().any(|attr| {
+        attr.key == crate::payload_policy::status_keys::PAYLOAD_CAPTURE
+            && crate::payload_policy::PayloadPolicy::is_global_payload_suppressed_value(&attr.value)
+    })
+}
+
+fn apply_observation_suppression_to_trace_span(span: &mut TraceSpan) {
+    use crate::payload_policy::{canonical_events, status_keys, PayloadPolicy};
+    let global_suppressed = span_is_payload_suppressed(span);
+    let headers_disabled = span.attributes.iter().any(|attr| {
+        attr.key == status_keys::PAYLOAD_HEADERS_CAPTURE
+            && PayloadPolicy::is_headers_capture_disabled_value(&attr.value)
+    });
+    if !global_suppressed && !headers_disabled {
+        return;
+    }
+    for ev in &mut span.events {
+        if global_suppressed {
+            ev.attributes
+                .retain(|attr| !PayloadPolicy::is_legacy_payload_attribute(&attr.key));
+        } else if headers_disabled {
+            ev.attributes.retain(|attr| {
+                attr.key != canonical_events::HTTP_REQUEST_HEADERS
+                    && attr.key != canonical_events::HTTP_RESPONSE_HEADERS
+            });
+        }
+    }
+}
+
+fn cell_bool(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => n.as_i64().map(|v| v != 0),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "t" => Some(true),
+            "false" | "0" | "f" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[cfg(test)]
 fn parse_rows(result: &QueryResult) -> Result<Vec<TraceSpan>, CompatError> {
+    Ok(parse_rows_with_match_flags(result)?
+        .into_iter()
+        .map(|(span, _)| span)
+        .collect())
+}
+
+fn parse_rows_with_match_flags(
+    result: &QueryResult,
+) -> Result<Vec<(TraceSpan, Option<bool>)>, CompatError> {
     if result.rows.is_empty() {
         return Ok(Vec::new());
     }
@@ -642,6 +788,7 @@ fn parse_rows(result: &QueryResult) -> Result<Vec<TraceSpan>, CompatError> {
     let agent_name_col = index("agent_name");
     let session_id_col = index("session_id");
     let session_attr_col = index("session_attr_id");
+    let sql_matched_col = index("sql_matched_filter");
 
     result
         .rows
@@ -710,43 +857,49 @@ fn parse_rows(result: &QueryResult) -> Result<Vec<TraceSpan>, CompatError> {
             if let Some(sid) = stored_session {
                 upsert_attribute(&mut attributes, "sp.session.id", sid);
             }
-            Ok(TraceSpan {
-                trace_id,
-                span_id,
-                parent_span_id: parent_span_id
-                    .and_then(|idx| row.get(idx))
-                    .and_then(cell_string)
-                    .filter(|v| !v.is_empty()),
-                name,
-                kind: kind.and_then(|idx| row.get(idx)).and_then(cell_string),
-                start_time_unix_nano,
-                end_time_unix_nano,
-                attributes,
-                resource_attributes,
-                instrumentation_scope: optional_cell(
-                    row,
-                    instrumentation_scope,
-                    row_index,
-                    "instrumentation_scope",
-                )?
-                .map(|value| parse_json_object(value, row_index, "instrumentation_scope"))
-                .transpose()?,
-                status_code: status_code
-                    .and_then(|idx| row.get(idx))
-                    .and_then(cell_string),
-                status_message: status_message
-                    .and_then(|idx| row.get(idx))
-                    .and_then(cell_string),
-                links: optional_cell(row, links, row_index, "links")?
-                    .map(|value| parse_links(value, row_index))
-                    .transpose()?
-                    .unwrap_or_default(),
-                events: optional_cell(row, events, row_index, "events")?
-                    .map(|value| parse_events(value, start_time_unix_nano, row_index))
-                    .transpose()?
-                    .unwrap_or_default(),
-                service_name: row.get(app_id).and_then(cell_string),
-            })
+            let sql_matched = sql_matched_col
+                .and_then(|idx| row.get(idx))
+                .and_then(cell_bool);
+            Ok((
+                TraceSpan {
+                    trace_id,
+                    span_id,
+                    parent_span_id: parent_span_id
+                        .and_then(|idx| row.get(idx))
+                        .and_then(cell_string)
+                        .filter(|v| !v.is_empty()),
+                    name,
+                    kind: kind.and_then(|idx| row.get(idx)).and_then(cell_string),
+                    start_time_unix_nano,
+                    end_time_unix_nano,
+                    attributes,
+                    resource_attributes,
+                    instrumentation_scope: optional_cell(
+                        row,
+                        instrumentation_scope,
+                        row_index,
+                        "instrumentation_scope",
+                    )?
+                    .map(|value| parse_json_object(value, row_index, "instrumentation_scope"))
+                    .transpose()?,
+                    status_code: status_code
+                        .and_then(|idx| row.get(idx))
+                        .and_then(cell_string),
+                    status_message: status_message
+                        .and_then(|idx| row.get(idx))
+                        .and_then(cell_string),
+                    links: optional_cell(row, links, row_index, "links")?
+                        .map(|value| parse_links(value, row_index))
+                        .transpose()?
+                        .unwrap_or_default(),
+                    events: optional_cell(row, events, row_index, "events")?
+                        .map(|value| parse_events(value, start_time_unix_nano, row_index))
+                        .transpose()?
+                        .unwrap_or_default(),
+                    service_name: row.get(app_id).and_then(cell_string),
+                },
+                sql_matched,
+            ))
         })
         .collect()
 }
@@ -1036,17 +1189,7 @@ fn build_span_set(
 }
 
 fn is_summary_safe_attribute(key: &str, value: &str) -> bool {
-    value.len() <= 256
-        && !matches!(
-            key,
-            "http.request.body.content"
-                | "http.response.body.content"
-                | "http.request_body"
-                | "http.response_body"
-                | "gen_ai.input.messages"
-                | "gen_ai.output.messages"
-                | "sp.rrweb.events"
-        )
+    value.len() <= 256 && crate::payload_policy::PayloadPolicy::allow_read_tag_key(key)
 }
 
 fn span_or_session_attr(span: &TraceSpan, key: &str) -> Option<String> {

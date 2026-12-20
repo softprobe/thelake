@@ -308,6 +308,7 @@ const TRACES_BASE_FIELDS: &[&str] = &[
     "http_response_status_code",
     "http_response_headers",
     "http_response_body",
+    "ingest_provenance",
 ];
 
 const LOGS_BASE_FIELDS: &[&str] = &[
@@ -399,7 +400,6 @@ fn build_promoted_columns_for_spans(
                     .map(|span| {
                         span.attributes
                             .get(&reserved_key)
-                            .or_else(|| span.attributes.get("service_name"))
                             .map(|s| s.trim())
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned)
@@ -412,6 +412,8 @@ fn build_promoted_columns_for_spans(
                     .collect()
             }
             _ => {
+                // Disable same-name user attribute fallback (§4.1.A Step 5): promoted columns
+                // come strictly from canonical Step 5 promotion extraction (`__softprobe.promoted.*`).
                 let reserved_key = format!(
                     "{}{}",
                     crate::models::span::RESERVED_PROMOTED_ATTRIBUTE_PREFIX,
@@ -419,12 +421,7 @@ fn build_promoted_columns_for_spans(
                 );
                 spans
                     .iter()
-                    .map(|span| {
-                        span.attributes
-                            .get(&reserved_key)
-                            .or_else(|| span.attributes.get(field_name.as_str()))
-                            .cloned()
-                    })
+                    .map(|span| span.attributes.get(&reserved_key).cloned())
                     .collect()
             }
         };
@@ -459,12 +456,7 @@ fn build_promoted_columns_from_attribute_maps_with_overrides(
                 field_name
             );
             maps.iter()
-                .map(|attrs| {
-                    attrs
-                        .get(&reserved_key)
-                        .or_else(|| attrs.get(field_name.as_str()))
-                        .cloned()
-                })
+                .map(|attrs| attrs.get(&reserved_key).cloned())
                 .collect::<Vec<_>>()
         };
         promoted_arrays.push(promoted_array_from_values(field, values));
@@ -752,6 +744,14 @@ fn spans_to_record_batch_inner(
             .collect::<Vec<_>>(),
     ));
 
+    // Infrastructure-owned physical provenance column — never sourced from caller attributes.
+    let ingest_provenances: ArrayRef = Arc::new(StringArray::from(
+        spans
+            .iter()
+            .map(|s| s.ingest_provenance.as_str())
+            .collect::<Vec<_>>(),
+    ));
+
     let status_codes: ArrayRef = Arc::new(StringArray::from(
         spans
             .iter()
@@ -813,6 +813,7 @@ fn spans_to_record_batch_inner(
         http_response_status_codes,
         http_response_headers,
         http_response_bodies,
+        ingest_provenances,
     ];
     all_arrays.extend(promoted_arrays);
 
@@ -1202,6 +1203,7 @@ mod tests {
             http_response_status_code: None,
             http_response_headers: None,
             http_response_body: None,
+            ingest_provenance: crate::payload_policy::IngestProvenance::Observation,
         }
     }
 
@@ -1419,8 +1421,15 @@ mod tests {
             .insert("__softprobe.links".into(), r#"[{"traceId":"abc"}]"#.into());
         span.attributes.insert(
             "gen_ai.usage".into(),
-            r#"sp.json:{"input_tokens":42,"ok":true,"tags":["a",1]}"#.into(),
+            format!(
+                r#"{}{{"input_tokens":42,"ok":true,"tags":["a",1]}}"#,
+                crate::models::NESTED_JSON_PREFIX
+            ),
         );
+        span.attributes
+            .insert("opaque.dot".into(), "sp.json:hello".into());
+        span.attributes
+            .insert("opaque.dash".into(), "sp-json:hello".into());
 
         let schema = crate::storage::schema::tables::TraceTable::schema();
         let json_batch = spans_to_record_batch(&[span.clone()], &schema).unwrap();

@@ -48,25 +48,38 @@ pub use schema::{
 
 const USAGE_LEAF_CTE_SQL: &str = include_str!("usage_leaf_cte.sql");
 
-/// Spec B §5.4 3-state mixed-fleet observation isolation predicate (`SB-P0-01`).
+/// Unified §1.2 `isObservationVisible` SQL predicate (fail-closed across all observation readers
+/// and materializers).
 ///
-/// Works on both base `traces` (without promoted `record_category`) and
-/// `mocker-v1`-promoted `traces`: pure observation spans (`sp.obs.mode` absent)
-/// and legacy recording spans (`sp.obs.mode` absent or exact `'legacy'`) pass,
-/// while Phase 2 `direct_obs`, `obs_disabled`, empty, case-variant, or unknown
-/// non-legacy recording rows are strictly excluded fail-closed.
-pub const MIXED_FLEET_OBS_ISOLATION_SQL: &str =
-    "COALESCE(CAST(attributes['sp.obs.mode'] AS VARCHAR), 'legacy') = 'legacy'";
+/// Works on both base `traces` and `mocker-v1`-promoted `traces`:
+/// - `sp.obs.mode` absent or exact `'legacy'` (Span & Resource)
+/// - No non-empty replay ID across all 6 replay ID keys (Span & Resource)
+/// - No replay environment == `'2'` across all 4 replay env keys (Span & Resource)
+/// - No replay mode (`sp.mode` OR `sp_mode`, trimmed case-insensitive) IN `('replay', 'full-replay')` (Span & Resource)
+pub const MIXED_FLEET_OBS_ISOLATION_SQL: &str = include_str!("observation_visible.sql");
 
-/// Schema-aware variant of [`MIXED_FLEET_OBS_ISOLATION_SQL`] when the caller
-/// knows whether the promoted `record_category` column is present on `traces`.
-/// Matches Spec B §5.4 verbatim (`SB-P0-01`).
-pub fn mixed_fleet_obs_isolation_sql(has_record_category_column: bool) -> &'static str {
-    if has_record_category_column {
-        "(record_category IS NULL OR COALESCE(CAST(attributes['sp.obs.mode'] AS VARCHAR), 'legacy') = 'legacy')"
-    } else {
-        MIXED_FLEET_OBS_ISOLATION_SQL
+/// Table-qualified variant of [`MIXED_FLEET_OBS_ISOLATION_SQL`] (e.g. `prefix = "traces."`).
+pub fn observation_visible_sql_qualified(table_prefix: &str) -> String {
+    if table_prefix.is_empty() {
+        return MIXED_FLEET_OBS_ISOLATION_SQL.to_string();
     }
+    MIXED_FLEET_OBS_ISOLATION_SQL
+        .replace(
+            "CAST(resource_attributes[",
+            &format!("CAST({table_prefix}resource_attributes["),
+        )
+        .replace(
+            "CAST(attributes[",
+            &format!("CAST({table_prefix}attributes["),
+        )
+}
+
+/// Schema-aware variant of [`MIXED_FLEET_OBS_ISOLATION_SQL`].
+///
+/// Under `softprobe.telemetry.v1` §1.2, replay exclusion and `sp.obs.mode` isolation apply
+/// uniformly to all rows regardless of whether `record_category` is populated.
+pub fn mixed_fleet_obs_isolation_sql(_has_record_category_column: bool) -> &'static str {
+    MIXED_FLEET_OBS_ISOLATION_SQL
 }
 
 pub(crate) fn render_usage_leaf_ctes(scope_col: &str, dedup_order_col: &str) -> String {

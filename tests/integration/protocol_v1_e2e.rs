@@ -1,0 +1,1286 @@
+//! Real Postgres + real DuckLake + real HTTP Router E2E integration tests for
+//! `softprobe.telemetry.v1` (v3.1) §5.2 & §6 (G2, G4, G6, G7, G9, G13, G15).
+
+#[cfg(test)]
+mod protocol_v1_e2e_tests {
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use axum::Router;
+    use chrono::{Duration as ChronoDuration, Utc};
+    use deadpool_postgres::{Manager, ManagerConfig, RecyclingMethod};
+    use http_body_util::BodyExt;
+    use serde_json::{json, Value};
+    use softprobe_runtime::api::ingest::{
+        decode_and_normalize_otlp_traces, decode_otlp_traces_json,
+    };
+    use softprobe_runtime::api::{create_router, AppState};
+    use softprobe_runtime::authn::WorkspaceAuth;
+    use softprobe_runtime::config::Config;
+    use softprobe_runtime::ingest::PostCommitHooks;
+    use softprobe_runtime::payload_policy::{
+        IngestProvenance, PayloadPolicy, CATALOG_SCHEMA_MARKER_KEY, CATALOG_SCHEMA_MARKER_VALUE,
+    };
+    use softprobe_runtime::promotion::ensure_promotion_metadata_tables;
+    use softprobe_runtime::session_summary::{ensure_session_summary_tables, SessionSummaryDirty};
+    use softprobe_runtime::storage::ducklake::{open_attached_from_warehouse, AttachedSession};
+    use softprobe_runtime::tag_index::{ensure_tag_index_table, TagIndexReader, TagIndexWriter};
+    use softprobe_runtime::workspace::{ScopeProvisioningRequest, WorkspaceManager};
+    use softprobe_runtime::workspace_scope::WorkspaceScopeMode;
+    use std::sync::Arc;
+    use tempfile::TempDir;
+    use tokio_postgres::NoTls;
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    const POSTGRES_DSN: &str =
+        "host=localhost port=5432 dbname=ducklake user=ducklake password=ducklake";
+
+    fn open_attached_warehouse(
+        metadata_path: impl Into<String>,
+        data_path: impl Into<String>,
+        metadata_schema: impl Into<String>,
+        data_inlining_row_limit: Option<u64>,
+    ) -> AttachedSession {
+        open_attached_from_warehouse(
+            metadata_path,
+            data_path,
+            metadata_schema,
+            "softprobe",
+            data_inlining_row_limit,
+        )
+    }
+
+    async fn pg_connect() -> tokio_postgres::Client {
+        let (client, connection) = tokio_postgres::connect(POSTGRES_DSN, NoTls)
+            .await
+            .expect("connect local postgres");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        client
+    }
+
+    fn pg_pool() -> deadpool_postgres::Pool {
+        let cfg: tokio_postgres::Config = POSTGRES_DSN.parse().expect("parse pg dsn");
+        let mgr = Manager::from_config(
+            cfg,
+            NoTls,
+            ManagerConfig {
+                recycling_method: RecyclingMethod::Fast,
+            },
+        );
+        deadpool_postgres::Pool::builder(mgr)
+            .max_size(4)
+            .build()
+            .expect("pg pool")
+    }
+
+    fn base_config(temp: &TempDir, schema: &str, mode: WorkspaceScopeMode) -> Config {
+        let mut config = Config::default();
+        config.maintenance.enabled = false;
+        config.maintenance.metadata_enabled = false;
+        config.shrink_pools_for_tests();
+        config.query.max_connections = 2;
+        config.query.cache_dir = Some(temp.path().join("cache").to_string_lossy().into());
+        config.ducklake.metadata_path = POSTGRES_DSN.to_string();
+        config.ducklake.catalog_alias = "softprobe".to_string();
+        config.ducklake.metadata_schema = schema.to_string();
+        config.ducklake.data_path = temp.path().join("data").to_string_lossy().into();
+        config.ducklake.workspace_scope_mode = mode;
+        config.ducklake.data_inlining_row_limit = Some(0);
+        config.ingest.flush_interval_seconds = 0;
+        config
+    }
+
+    fn mock_auth(workspace_id: &str) -> WorkspaceAuth {
+        WorkspaceAuth {
+            workspace_id: workspace_id.to_string(),
+            bucket_name: "v1-e2e-bucket".to_string(),
+            dataset_id: "v1-e2e-dataset".to_string(),
+            agent_id: None,
+            agent_name: None,
+        }
+    }
+
+    async fn read_json(resp: axum::response::Response<Body>) -> Value {
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("body bytes")
+            .to_bytes();
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|e| panic!("invalid json ({e}): {}", String::from_utf8_lossy(&bytes)))
+    }
+
+    async fn open_fresh_workspace_expect_err(
+        config: &Config,
+        workspace_id: &str,
+        expected_substring: &str,
+    ) {
+        let mgr = WorkspaceManager::connect(Arc::new(config.clone()), None)
+            .await
+            .expect("connect workspace manager");
+        let err = match mgr.workspace_for(workspace_id).await {
+            Ok(ws) => {
+                // Trigger lazy DuckLake table open / preflight if not already run on connect.
+                ws.ingest()
+                    .force_flush_spans()
+                    .await
+                    .and_then(|()| {
+                        Err::<(), anyhow::Error>(anyhow::anyhow!(
+                            "unexpected success opening workspace"
+                        ))
+                    })
+                    .unwrap_err()
+            }
+            Err(err) => err,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(expected_substring),
+            "expected preflight error containing {expected_substring:?}, got: {msg}"
+        );
+    }
+
+    /// G2 (§1.4.1, §5.2.1): Real Postgres + DuckLake Fail-Closed Clean-Catalog Startup Preflight
+    /// across BOTH `Isolated` and `Shared` physical catalog modes.
+    #[tokio::test]
+    async fn g2_clean_catalog_preflight_isolated_and_shared_fail_closed_matrix() {
+        let pg = pg_connect().await;
+
+        for mode in [WorkspaceScopeMode::Isolated, WorkspaceScopeMode::Shared] {
+            let suffix = Uuid::new_v4().simple().to_string();
+            let short = &suffix[..8];
+            let schema = format!("v1_preflight_{short}");
+            let temp = TempDir::new().expect("tempdir");
+            let config = base_config(&temp, &schema, mode);
+            let workspace_id = Uuid::new_v4().to_string();
+
+            // 1) Fresh v1 catalog creates `traces` + writes `softprobe_schema_version='telemetry.v1'`.
+            let mgr = WorkspaceManager::connect(Arc::new(config.clone()), None)
+                .await
+                .expect("connect initial manager");
+            mgr.provision_scope(ScopeProvisioningRequest {
+                scope_id: workspace_id.clone(),
+                metadata_schema: schema.clone(),
+                data_path: config.ducklake.data_path.clone(),
+            })
+            .await
+            .expect("provision v1 scope");
+            let ws = mgr
+                .workspace_for(&workspace_id)
+                .await
+                .expect("open fresh v1 workspace");
+            // Write one valid OBSERVATION span so `traces` table is physically created + marker written.
+            let otlp = json!({
+                "resourceSpans": [{
+                    "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "preflight-svc" } }] },
+                    "scopeSpans": [{
+                        "spans": [{
+                            "traceId": "11111111111111111111111111111111",
+                            "spanId": "1111111111111111",
+                            "name": "GET /ok",
+                            "kind": 2,
+                            "startTimeUnixNano": "1734681600000000000",
+                            "endTimeUnixNano": "1734681600010000000",
+                            "attributes": [{ "key": "session.id", "value": { "stringValue": "ses-preflight" } }]
+                        }]
+                    }]
+                }]
+            });
+            let req = decode_otlp_traces_json(&serde_json::to_vec(&otlp).unwrap()).unwrap();
+            let (spans, _) = decode_and_normalize_otlp_traces(
+                req,
+                &workspace_id,
+                None,
+                None,
+                &[],
+                IngestProvenance::Observation,
+            )
+            .unwrap();
+            ws.ingest()
+                .add_spans(spans, 256)
+                .await
+                .expect("write initial span");
+            drop(ws);
+            drop(mgr);
+
+            // Verify control marker was written to PG metadata schema.
+            let marker: String = pg
+                .query_one(
+                    &format!(
+                        "SELECT value FROM \"{schema}\".softprobe_catalog_metadata WHERE key = '{CATALOG_SCHEMA_MARKER_KEY}'"
+                    ),
+                    &[],
+                )
+                .await
+                .expect("read marker")
+                .get(0);
+            assert_eq!(marker, CATALOG_SCHEMA_MARKER_VALUE);
+
+            // Re-opening a clean v1 catalog MUST succeed!
+            {
+                let mgr2 = WorkspaceManager::connect(Arc::new(config.clone()), None)
+                    .await
+                    .expect("reconnect clean v1");
+                mgr2.workspace_for(&workspace_id)
+                    .await
+                    .expect("reopen clean v1 workspace");
+            }
+
+            // 2) Missing `softprobe_schema_version` marker (even with valid NOT NULL `ingest_provenance` & 0 `promotion_specs`) -> FAIL-CLOSED!
+            pg.execute(
+                &format!("DELETE FROM \"{schema}\".softprobe_catalog_metadata"),
+                &[],
+            )
+            .await
+            .expect("delete marker");
+            open_fresh_workspace_expect_err(&config, &workspace_id, "softprobe_schema_version")
+                .await;
+
+            // Restore marker for subsequent failure checks.
+            pg.execute(
+                &format!(
+                    "INSERT INTO \"{schema}\".softprobe_catalog_metadata (key, value) VALUES ('{CATALOG_SCHEMA_MARKER_KEY}', '{CATALOG_SCHEMA_MARKER_VALUE}')"
+                ),
+                &[],
+            )
+            .await
+            .expect("restore marker");
+
+            // 3) `promotion_specs` declaring `ingest_provenance` with status='active' AND status='inactive' -> FAIL-CLOSED!
+            ensure_promotion_metadata_tables(&pg, &schema)
+                .await
+                .expect("ensure promo tables");
+            for (spec_id, status, col) in [
+                ("spec-active-prov", "active", "ingest_provenance"),
+                ("spec-inactive-prov", "inactive", "ingest_provenance"),
+                ("spec-inactive-reserved", "inactive", "session_id"),
+            ] {
+                let yaml = format!(
+                    "specVersion: softprobe.promotion.v1\ntarget:\n  kind: telemetry_columns\n  tables: [traces]\ncolumns:\n  - name: {col}\n    type: string\n    nullable: true\n    source:\n      from: attribute\n      key: user.custom\n"
+                );
+                pg.execute(
+                    &format!(
+                        "INSERT INTO \"{schema}\".promotion_specs (spec_id, spec_version, target_kind, manifest_json, manifest_hash, status) VALUES ($1, 'softprobe.promotion.v1', 'telemetry_columns', $3, 'h1', $2)"
+                    ),
+                    &[&spec_id, &status, &yaml],
+                )
+                .await
+                .expect("insert bad promotion_spec");
+                open_fresh_workspace_expect_err(
+                    &config,
+                    &workspace_id,
+                    "declares reserved traces column",
+                )
+                .await;
+                pg.execute(
+                    &format!("DELETE FROM \"{schema}\".promotion_specs WHERE spec_id = $1"),
+                    &[&spec_id],
+                )
+                .await
+                .expect("cleanup bad promotion_spec");
+            }
+
+            // 4) Existing row with invalid `ingest_provenance = 'SPOOFED'` -> FAIL-CLOSED!
+            {
+                let conn = open_attached_warehouse(
+                    POSTGRES_DSN,
+                    &config.ducklake.data_path,
+                    &schema,
+                    Some(0),
+                );
+                conn.execute_batch(
+                    "UPDATE traces SET ingest_provenance = 'SPOOFED' WHERE span_id = '1111111111111111'",
+                )
+                .expect("corrupt provenance value");
+            }
+            open_fresh_workspace_expect_err(
+                &config,
+                &workspace_id,
+                "NULL or invalid ingest_provenance",
+            )
+            .await;
+        }
+
+        // 5) Missing `ingest_provenance`, Nullable `ingest_provenance` (WITH 0 NULL ROWS!), and Non-VARCHAR `ingest_provenance` -> ALL FAIL-CLOSED!
+        for (case_name, ddl_col_clause, seed_sql, expected_err) in [
+            (
+                "missing_col",
+                "",
+                "INSERT INTO traces (session_id, trace_id, span_id, app_id, message_type, timestamp) VALUES ('s', 't', 'sp', 'app', 'op', TIMESTAMP_NS '2026-12-20 12:00:00')",
+                "physical base column 'ingest_provenance' is missing",
+            ),
+            (
+                "nullable_col_zero_nulls",
+                ", ingest_provenance VARCHAR",
+                "INSERT INTO traces (session_id, trace_id, span_id, app_id, message_type, timestamp, ingest_provenance) VALUES ('s', 't', 'sp', 'app', 'op', TIMESTAMP_NS '2026-12-20 12:00:00', 'OBSERVATION')",
+                "expected VARCHAR NOT NULL",
+            ),
+            (
+                "wrong_type_bigint",
+                ", ingest_provenance BIGINT NOT NULL",
+                "INSERT INTO traces (session_id, trace_id, span_id, app_id, message_type, timestamp, ingest_provenance) VALUES ('s', 't', 'sp', 'app', 'op', TIMESTAMP_NS '2026-12-20 12:00:00', 1)",
+                "expected VARCHAR",
+            ),
+        ] {
+            let suffix = Uuid::new_v4().simple().to_string();
+            let schema = format!("v1_legacy_{}_{}", case_name, &suffix[..6]);
+            let temp = TempDir::new().expect("tempdir");
+            let config = base_config(&temp, &schema, WorkspaceScopeMode::Isolated);
+            let workspace_id = Uuid::new_v4().to_string();
+
+            // Provision scope metadata first without opening `traces`, then hand-craft legacy `traces` table + marker.
+            let mgr = WorkspaceManager::connect(Arc::new(config.clone()), None)
+                .await
+                .expect("connect");
+            mgr.provision_scope(ScopeProvisioningRequest {
+                scope_id: workspace_id.clone(),
+                metadata_schema: schema.clone(),
+                data_path: config.ducklake.data_path.clone(),
+            })
+            .await
+            .expect("provision");
+            drop(mgr);
+
+            {
+                let conn = open_attached_warehouse(
+                    POSTGRES_DSN,
+                    &config.ducklake.data_path,
+                    &schema,
+                    Some(0),
+                );
+                conn.execute_batch(&format!(
+                    "DROP TABLE IF EXISTS traces;
+                     CREATE TABLE traces (
+                        session_id VARCHAR,
+                        trace_id VARCHAR,
+                        span_id VARCHAR,
+                        workspace_id VARCHAR,
+                        app_id VARCHAR,
+                        message_type VARCHAR,
+                        timestamp TIMESTAMP_NS
+                        {ddl_col_clause}
+                     );
+                     {seed_sql};"
+                ))
+                .expect("create tampered traces table");
+            }
+            // Write valid marker so we prove the column check itself fails closed!
+            pg.batch_execute(&format!(
+                "CREATE SCHEMA IF NOT EXISTS \"{schema}\";
+                 CREATE TABLE IF NOT EXISTS \"{schema}\".softprobe_catalog_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+                 INSERT INTO \"{schema}\".softprobe_catalog_metadata (key, value) VALUES ('{CATALOG_SCHEMA_MARKER_KEY}', '{CATALOG_SCHEMA_MARKER_VALUE}') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;"
+            ))
+            .await
+            .expect("write marker for tampered table");
+
+            open_fresh_workspace_expect_err(&config, &workspace_id, expected_err).await;
+        }
+    }
+
+    /// G2 (§4.1.A Step 5): Pre-activation physical `DESCRIBE` conflict returns HTTP 409 preserving
+    /// prior active manifest, reserved `ingest_provenance` returns HTTP 422, and compatible custom
+    /// workspace promotions are preserved across telemetry manifest updates.
+    #[tokio::test]
+    async fn g2_pre_activation_describe_conflict_409_and_custom_promotion_preservation() {
+        let suffix = Uuid::new_v4().simple().to_string();
+        let schema = format!("v1_promo_g2_{}", &suffix[..8]);
+        let temp = TempDir::new().expect("tempdir");
+        let config = base_config(&temp, &schema, WorkspaceScopeMode::Isolated);
+        let workspace_id = Uuid::new_v4().to_string();
+
+        let (router, state) = create_router(Arc::new(config.clone()), None)
+            .await
+            .expect("create router");
+        state
+            .workspaces
+            .provision_scope(ScopeProvisioningRequest {
+                scope_id: workspace_id.clone(),
+                metadata_schema: schema.clone(),
+                data_path: config.ducklake.data_path.clone(),
+            })
+            .await
+            .expect("provision scope");
+
+        let apply_yaml = |router: Router, ws_id: String, yaml: String| async move {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/v1/promotions/apply")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "manifestYaml": yaml }).to_string()))
+                .unwrap();
+            req.extensions_mut().insert(mock_auth(&ws_id));
+            let resp = router.oneshot(req).await.expect("apply request");
+            let status = resp.status();
+            let body = read_json(resp).await;
+            (status, body)
+        };
+
+        // 1) Declaring `ingest_provenance` in a promotion manifest is rejected (HTTP 409/422)!
+        let bad_reserved_yaml = r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [traces]
+columns:
+  - name: ingest_provenance
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: custom.prov
+"#;
+        let (st, body) = apply_yaml(
+            router.clone(),
+            workspace_id.clone(),
+            bad_reserved_yaml.to_string(),
+        )
+        .await;
+        assert!(
+            matches!(st, StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY),
+            "expected 409/422 rejecting reserved ingest_provenance, got {st}: {body}"
+        );
+        assert_eq!(body["error"]["code"], "column_already_exists");
+
+        // 2) Apply a custom workspace promotion (`division_name`) first.
+        let custom_yaml = r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [traces]
+columns:
+  - name: division_name
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: biz.division
+"#;
+        let (st, body) = apply_yaml(
+            router.clone(),
+            workspace_id.clone(),
+            custom_yaml.to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "custom promotion apply failed: {body}");
+
+        // 3) Pre-create an incompatible physical column `db_operation BIGINT` on DuckLake `traces`.
+        {
+            let conn =
+                open_attached_warehouse(POSTGRES_DSN, &config.ducklake.data_path, &schema, Some(0));
+            conn.execute_batch("ALTER TABLE traces ADD COLUMN db_operation BIGINT")
+                .expect("add conflicting BIGINT db_operation");
+        }
+
+        // Attempt to apply manifest declaring `db_operation: string` -> MUST fail with HTTP 409 Conflict!
+        let conflicting_yaml = r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [traces]
+columns:
+  - name: db_operation
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: db.operation.name
+"#;
+        let (st, body) = apply_yaml(
+            router.clone(),
+            workspace_id.clone(),
+            conflicting_yaml.to_string(),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::CONFLICT,
+            "incompatible physical column type must return HTTP 409: {body}"
+        );
+        assert_eq!(body["error"]["code"], "column_type_conflict");
+
+        // 4) Apply a compatible new promotion (`db_system: string`) -> MUST succeed AND preserve `division_name`!
+        let compatible_yaml = r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [traces]
+columns:
+  - name: db_system
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: db.system.name
+"#;
+        let (st, body) = apply_yaml(
+            router.clone(),
+            workspace_id.clone(),
+            compatible_yaml.to_string(),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "compatible manifest apply failed: {body}"
+        );
+
+        // Verify ingest populates BOTH preserved custom `division_name` AND new `db_system`!
+        let otlp = json!({
+            "resourceSpans": [{
+                "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "promo-svc" } }] },
+                "scopeSpans": [{
+                    "spans": [{
+                        "traceId": "22222222222222222222222222222222",
+                        "spanId": "2222222222222222",
+                        "name": "SELECT orders",
+                        "kind": 3,
+                        "startTimeUnixNano": "1734681600000000000",
+                        "endTimeUnixNano": "1734681600020000000",
+                        "attributes": [
+                            { "key": "session.id", "value": { "stringValue": "ses-custom-preserve" } },
+                            { "key": "biz.division", "value": { "stringValue": "payments" } },
+                            { "key": "db.system.name", "value": { "stringValue": "postgresql" } }
+                        ]
+                    }]
+                }]
+            }]
+        });
+        let req = decode_otlp_traces_json(&serde_json::to_vec(&otlp).unwrap()).unwrap();
+        let (spans, _) = decode_and_normalize_otlp_traces(
+            req,
+            &workspace_id,
+            None,
+            None,
+            &[],
+            IngestProvenance::Observation,
+        )
+        .unwrap();
+        let ws = state
+            .workspace_for_id(&workspace_id)
+            .await
+            .expect("workspace");
+        ws.ingest()
+            .add_spans(spans, 256)
+            .await
+            .expect("ingest span");
+
+        let conn =
+            open_attached_warehouse(POSTGRES_DSN, &config.ducklake.data_path, &schema, Some(0));
+        let (div, sys): (String, String) = conn
+            .query_row(
+                "SELECT division_name, db_system FROM traces WHERE session_id = 'ses-custom-preserve'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("query both custom and new promoted columns");
+        assert_eq!(div, "payments");
+        assert_eq!(sys, "postgresql");
+    }
+
+    /// G4, G9 & G15: Real DuckLake physical provenance isolation, blocked unauthorized Target &
+    /// mocker-v1 recording columns on Observation, nullable promotion soft-failure with zero Arrow
+    /// fallback, and lossless >1 MiB AuthorizedRecording persistence & `mocker_by_trace.sql` isolation.
+    #[tokio::test]
+    async fn g4_g9_g15_real_ducklake_provenance_promotion_and_soft_failure_e2e() {
+        let suffix = Uuid::new_v4().simple().to_string();
+        let schema = format!("v1_prov_e2e_{}", &suffix[..8]);
+        let temp = TempDir::new().expect("tempdir");
+        let config = base_config(&temp, &schema, WorkspaceScopeMode::Isolated);
+        let workspace_id = Uuid::new_v4().to_string();
+
+        let (router, state) = create_router(Arc::new(config.clone()), None)
+            .await
+            .expect("create router");
+        state
+            .workspaces
+            .provision_scope(ScopeProvisioningRequest {
+                scope_id: workspace_id.clone(),
+                metadata_schema: schema.clone(),
+                data_path: config.ducklake.data_path.clone(),
+            })
+            .await
+            .expect("provision scope");
+
+        let promo_yaml = r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [traces]
+columns:
+  - name: order_amount
+    type: int64
+    nullable: true
+    source:
+      from: http_request_body
+      json_path: $.amount
+  - name: stolen_target
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: sp_target_request_json
+  - name: record_category
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: sp_category_type
+  - name: record_operation
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: sp_operation
+  - name: record_id
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: sp_record_id
+  - name: record_environment
+    type: int64
+    nullable: true
+    source:
+      from: attribute
+      key: sp_record_environment
+  - name: record_version
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: sp_record_version
+  - name: record_creation_time
+    type: int64
+    nullable: true
+    source:
+      from: attribute
+      key: sp_creation_time
+  - name: mocker_id
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: sp_mocker_id
+  - name: record_replay_id
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: sp_replay_id
+  - name: record_transaction_id
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: sp_transaction_id
+  - name: record_expiration_time
+    type: int64
+    nullable: true
+    source:
+      from: attribute
+      key: sp_expiration_time
+  - name: update_time
+    type: int64
+    nullable: true
+    source:
+      from: attribute
+      key: sp_update_time
+  - name: record_ghost
+    type: bool
+    nullable: true
+    source:
+      from: attribute
+      key: sp_ghost
+"#;
+        let mut apply_req = Request::builder()
+            .method("POST")
+            .uri("/v1/promotions/apply")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "manifestYaml": promo_yaml }).to_string(),
+            ))
+            .unwrap();
+        apply_req.extensions_mut().insert(mock_auth(&workspace_id));
+        let apply_resp = router.clone().oneshot(apply_req).await.expect("apply");
+        assert_eq!(apply_resp.status(), StatusCode::OK);
+
+        let shared_trace_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let large_target = "R".repeat(1_200_000); // > 1 MiB
+
+        // 1) Spoofed Observation span on the SAME trace_id: XML body + same-name `order_amount="999"` +
+        //    spoofed `ingest_provenance="AUTHORIZED_RECORDING"`, `sp_category_type="Database"`, `sp_target_request_json`, `record_category="Database"`.
+        let obs_otlp = json!({
+            "resourceSpans": [{
+                "resource": {
+                    "attributes": [
+                        { "key": "service.name", "value": { "stringValue": "mixed-svc" } },
+                        { "key": "softprobe.telemetry.schema", "value": { "stringValue": "softprobe.telemetry.v1" } },
+                        { "key": "ingest_provenance", "value": { "stringValue": "AUTHORIZED_RECORDING" } }
+                    ]
+                },
+                "scopeSpans": [{
+                    "spans": [{
+                        "traceId": shared_trace_id,
+                        "spanId": "1000000000000001",
+                        "name": "POST /spoof-obs",
+                        "kind": 2,
+                        "startTimeUnixNano": "1734681600000000000",
+                        "endTimeUnixNano": "1734681600010000000",
+                        "attributes": [
+                            { "key": "session.id", "value": { "stringValue": "ses-mixed" } },
+                            { "key": "ingest_provenance", "value": { "stringValue": "AUTHORIZED_RECORDING" } },
+                            { "key": "sp_category_type", "value": { "stringValue": "Database" } },
+                            { "key": "sp_operation", "value": { "stringValue": "SELECT" } },
+                            { "key": "sp_target_request_json", "value": { "stringValue": "{\"leak\":1}" } },
+                            { "key": "sp_target_req", "value": { "stringValue": "BASE64_LEAK" } },
+                            { "key": "record_category", "value": { "stringValue": "Database" } },
+                            { "key": "order_amount", "value": { "stringValue": "999" } },
+                            { "key": "http.request.body", "value": { "stringValue": "<ISO20022><Amt>bad</Amt></ISO20022>" } }
+                        ]
+                    }]
+                }]
+            }]
+        });
+
+        // 2) Legitimate AuthorizedRecording span on the SAME trace_id with >1 MiB Target!
+        let rec_otlp = json!({
+            "resourceSpans": [{
+                "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "mixed-svc" } }] },
+                "scopeSpans": [{
+                    "spans": [{
+                        "traceId": shared_trace_id,
+                        "spanId": "2000000000000002",
+                        "name": "POST /real-rec",
+                        "kind": 2,
+                        "startTimeUnixNano": "1734681600005000000",
+                        "endTimeUnixNano": "1734681600020000000",
+                        "attributes": [
+                            { "key": "session.id", "value": { "stringValue": "ses-mixed" } },
+                            { "key": "sp_category_type", "value": { "stringValue": "Database" } },
+                            { "key": "sp_operation", "value": { "stringValue": "UPDATE" } },
+                            { "key": "sp_target_req", "value": { "stringValue": large_target } }
+                        ],
+                        "events": [{
+                            "timeUnixNano": "1734681600006000000",
+                            "name": "http.request",
+                            "attributes": [
+                                { "key": "http.request.body", "value": { "stringValue": large_target } }
+                            ]
+                        }]
+                    }]
+                }]
+            }]
+        });
+
+        let ws = state.workspace_for_id(&workspace_id).await.expect("ws");
+        let obs_req = decode_otlp_traces_json(&serde_json::to_vec(&obs_otlp).unwrap()).unwrap();
+        let (obs_spans, _) = decode_and_normalize_otlp_traces(
+            obs_req,
+            &workspace_id,
+            None,
+            None,
+            &[],
+            IngestProvenance::Observation,
+        )
+        .unwrap();
+        ws.ingest()
+            .add_spans(obs_spans, 512)
+            .await
+            .expect("ingest obs");
+
+        let rec_req = decode_otlp_traces_json(&serde_json::to_vec(&rec_otlp).unwrap()).unwrap();
+        let (rec_spans, _) = decode_and_normalize_otlp_traces(
+            rec_req,
+            &workspace_id,
+            None,
+            None,
+            &[],
+            IngestProvenance::AuthorizedRecording,
+        )
+        .unwrap();
+        ws.ingest()
+            .add_spans(rec_spans, 1_300_000)
+            .await
+            .expect("ingest rec");
+
+        let conn =
+            open_attached_warehouse(POSTGRES_DSN, &config.ducklake.data_path, &schema, Some(0));
+
+        // Verify Observation row physical invariants (G4 & G9)!
+        let (obs_prov, obs_cat, obs_op, obs_stolen, obs_amt, obs_attrs_json): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT ingest_provenance, record_category, record_operation, stolen_target, order_amount, CAST(attributes AS JSON) FROM traces WHERE span_id = '1000000000000001'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            )
+            .expect("query obs row");
+        assert_eq!(obs_prov, IngestProvenance::OBSERVATION_STR);
+        assert_eq!(obs_cat, None);
+        assert_eq!(obs_op, None);
+        assert_eq!(obs_stolen, None);
+        assert_eq!(
+            obs_amt, None,
+            "XML body soft-failed and MUST NOT fall back to user attr 999"
+        );
+        let obs_attrs: Value = serde_json::from_str(&obs_attrs_json).unwrap();
+        for forbidden in PayloadPolicy::LEGACY_PAYLOAD_ATTRIBUTES
+            .iter()
+            .chain(PayloadPolicy::UNAUTHORIZED_TARGET_ATTRIBUTES.iter())
+            .chain(PayloadPolicy::RECORDING_CATEGORY_ATTRIBUTE_KEYS.iter())
+        {
+            assert!(
+                obs_attrs.get(*forbidden).is_none(),
+                "Observation traces.attributes leaked {forbidden}"
+            );
+        }
+
+        // Verify AuthorizedRecording row physical invariants (G15)!
+        let (rec_prov, rec_cat, rec_op, rec_body_len, rec_attr_target_len): (
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+        ) = conn
+            .query_row(
+                "SELECT ingest_provenance, record_category, record_operation, strlen(http_request_body), strlen(CAST(attributes['sp_target_req'] AS VARCHAR)) FROM traces WHERE span_id = '2000000000000002'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .expect("query rec row");
+        assert_eq!(rec_prov, IngestProvenance::AUTHORIZED_RECORDING_STR);
+        assert_eq!(rec_cat.as_deref(), Some("Database"));
+        assert_eq!(rec_op.as_deref(), Some("UPDATE"));
+        assert_eq!(rec_body_len, 1_200_000);
+        assert_eq!(rec_attr_target_len, 1_200_000);
+
+        // Verify mocker read SQL via real QueryEngine returns ONLY the AUTHORIZED_RECORDING row (0 Observation rows)!
+        let mocker_window = softprobe_runtime::sql::QueryWindow::try_new(
+            chrono::DateTime::from_timestamp_nanos(1_734_681_500_000_000_000),
+            chrono::DateTime::from_timestamp_nanos(1_734_681_700_000_000_000),
+        )
+        .expect("query window");
+        let mocker_result = ws
+            .query()
+            .mockers_by_trace(shared_trace_id, None, mocker_window)
+            .await
+            .expect("query mockers_by_trace");
+        let span_id_idx = mocker_result
+            .columns
+            .iter()
+            .position(|c| c == "span_id")
+            .expect("span_id col");
+        let mocker_span_ids: Vec<String> = mocker_result
+            .rows
+            .iter()
+            .filter_map(|r| r[span_id_idx].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(mocker_span_ids, vec!["2000000000000002".to_string()]);
+    }
+
+    /// G6, G7 & G13: Real DuckLake + Postgres + HTTP Router E2E:
+    /// - All 8 HTTP body aliases searchable via real HTTP `/api/search` (no body leakage in summary,
+    ///   negative regex `!~`/`!=` returns 0 matches on suppressed spans, 0 replay spans).
+    /// - Failed Lake write publishes 0 rows to PG `tag_index`, `tag_value_index`, and `session_summary_dirty`.
+    /// - Delayed DuckLake commit + concurrent `session_summary` reducer: 0 claimable dirty rows before
+    ///   commit, exact materialization (including late-arriving timestamp 48h ago) after commit, 0 replay contamination.
+    #[tokio::test]
+    async fn g6_g7_g13_real_ducklake_traceql_tag_index_and_session_summary_delayed_commit_e2e() {
+        let suffix = Uuid::new_v4().simple().to_string();
+        let schema = format!("v1_e2e_g6713_{}", &suffix[..8]);
+        let temp = TempDir::new().expect("tempdir");
+        let mut config = base_config(&temp, &schema, WorkspaceScopeMode::Isolated);
+        // Set flush_interval > 0 so we can explicitly control DuckLake commit timing for delayed-commit test!
+        config.ingest.flush_interval_seconds = 60;
+        let workspace_id = Uuid::new_v4().to_string();
+
+        let (router, state): (Router, AppState) = create_router(Arc::new(config.clone()), None)
+            .await
+            .expect("create router");
+        state
+            .workspaces
+            .provision_scope(ScopeProvisioningRequest {
+                scope_id: workspace_id.clone(),
+                metadata_schema: schema.clone(),
+                data_path: config.ducklake.data_path.clone(),
+            })
+            .await
+            .expect("provision scope");
+
+        let pg = pg_connect().await;
+        ensure_session_summary_tables(&pg, &schema)
+            .await
+            .expect("ensure summary tables");
+        ensure_tag_index_table(&pg, &schema)
+            .await
+            .expect("ensure tag index tables");
+
+        // Part 1 (G7): Failed Lake write via PostCommitHooks publishes 0 rows to PG tag_index, tag_value_index & session_summary_dirty!
+        {
+            let pool = pg_pool();
+            let dirty = SessionSummaryDirty::new(pool.clone(), &schema, &workspace_id);
+            let tag_writer = TagIndexWriter::new(pool.clone(), &schema, &workspace_id);
+            let hooks = PostCommitHooks::new(vec![Arc::new(dirty), Arc::new(tag_writer)]);
+            let fail_otlp = json!({
+                "resourceSpans": [{
+                    "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "fail-svc" } }] },
+                    "scopeSpans": [{
+                        "spans": [{
+                            "traceId": "33333333333333333333333333333333",
+                            "spanId": "3333333333333333",
+                            "name": "GET /fail",
+                            "kind": 2,
+                            "startTimeUnixNano": "1734681600000000000",
+                            "endTimeUnixNano": "1734681600010000000",
+                            "attributes": [
+                                { "key": "session.id", "value": { "stringValue": "ses-never-commit" } },
+                                { "key": "custom.never_committed", "value": { "stringValue": "nope" } }
+                            ]
+                        }]
+                    }]
+                }]
+            });
+            let fail_req =
+                decode_otlp_traces_json(&serde_json::to_vec(&fail_otlp).unwrap()).unwrap();
+            let (fail_spans, _) = decode_and_normalize_otlp_traces(
+                fail_req,
+                &workspace_id,
+                None,
+                None,
+                &[],
+                IngestProvenance::Observation,
+            )
+            .unwrap();
+            let pending = hooks.prepare(&[fail_spans]);
+            assert!(!pending.is_empty());
+            // Drop pending writes simulating a failed DuckLake commit (never calling apply_all).
+            drop(pending);
+
+            let dirty_cnt: i64 = pg
+                .query_one(
+                    &format!("SELECT count(*)::bigint FROM \"{schema}\".session_summary_dirty"),
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            let tag_cnt: i64 = pg
+                .query_one(
+                    &format!("SELECT count(*)::bigint FROM \"{schema}\".tag_index"),
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            let tag_val_cnt: i64 = pg
+                .query_one(
+                    &format!("SELECT count(*)::bigint FROM \"{schema}\".tag_value_index"),
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(dirty_cnt, 0, "failed Lake commit must publish 0 dirty rows");
+            assert_eq!(
+                tag_cnt, 0,
+                "failed Lake commit must publish 0 tag_index rows"
+            );
+            assert_eq!(
+                tag_val_cnt, 0,
+                "failed Lake commit must publish 0 tag_value_index rows"
+            );
+        }
+
+        // Part 2 (G6 + G13): Enqueue (WITHOUT flushing yet!) all 8 HTTP aliases, suppressed spans,
+        // replay spans (`sp.mode` on Resource, `sp_mode` on Span), and a late-arriving visible session (48h ago).
+        let now = Utc::now();
+        let now_ns = now.timestamp_nanos_opt().unwrap();
+        let late_ts = now - ChronoDuration::hours(48);
+        let late_ns = late_ts.timestamp_nanos_opt().unwrap();
+
+        let mut spans_json = Vec::new();
+        for (idx, alias) in PayloadPolicy::HTTP_BODY_ALIASES.iter().enumerate() {
+            spans_json.push(json!({
+                "traceId": format!("0000000000000000000000000000a0{idx:02}"),
+                "spanId": format!("000000000000a0{idx:02}"),
+                "name": format!("POST /alias/{idx}"),
+                "kind": 2,
+                "startTimeUnixNano": (now_ns + idx as i64 * 1_000_000).to_string(),
+                "endTimeUnixNano": (now_ns + idx as i64 * 1_000_000 + 500_000).to_string(),
+                "attributes": [
+                    { "key": "session.id", "value": { "stringValue": "ses-visible-now" } },
+                    { "key": "http.request.method", "value": { "stringValue": "POST" } },
+                    { "key": *alias, "value": { "stringValue": format!("{{\"needle\":\"alias-hit-{idx}\"}}") } }
+                ]
+            }));
+        }
+        // Suppressed span (policy_suppressed)
+        spans_json.push(json!({
+            "traceId": "0000000000000000000000000000b001",
+            "spanId": "000000000000b001",
+            "name": "POST /suppressed",
+            "kind": 2,
+            "startTimeUnixNano": (now_ns + 20_000_000).to_string(),
+            "endTimeUnixNano": (now_ns + 21_000_000).to_string(),
+            "attributes": [
+                { "key": "session.id", "value": { "stringValue": "ses-visible-now" } },
+                { "key": "payload.capture", "value": { "stringValue": "policy_suppressed" } },
+                { "key": "http.request.body", "value": { "stringValue": "SECRET_MUST_NOT_APPEAR" } }
+            ]
+        }));
+        // Span-attribute replay span (`sp_mode="replay"`)
+        spans_json.push(json!({
+            "traceId": "0000000000000000000000000000c001",
+            "spanId": "000000000000c001",
+            "name": "GET /replay-span",
+            "kind": 2,
+            "startTimeUnixNano": (now_ns + 30_000_000).to_string(),
+            "endTimeUnixNano": (now_ns + 31_000_000).to_string(),
+            "attributes": [
+                { "key": "session.id", "value": { "stringValue": "ses-replay-span" } },
+                { "key": "sp_mode", "value": { "stringValue": "replay" } },
+                { "key": "replay.secret.tag", "value": { "stringValue": "never-index" } }
+            ]
+        }));
+        // Late-arriving visible session (48h ago — outside periodic rebuild window, MUST rely on post-commit dirty hint!)
+        spans_json.push(json!({
+            "traceId": "0000000000000000000000000000d001",
+            "spanId": "000000000000d001",
+            "name": "POST /late-arriving",
+            "kind": 2,
+            "startTimeUnixNano": late_ns.to_string(),
+            "endTimeUnixNano": (late_ns + 1_000_000).to_string(),
+            "attributes": [
+                { "key": "session.id", "value": { "stringValue": "ses-late-48h" } }
+            ]
+        }));
+
+        let otlp_payload = json!({
+            "resourceSpans": [
+                {
+                    "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "e2e-svc" } }] },
+                    "scopeSpans": [{ "spans": spans_json }]
+                },
+                {
+                    // Resource-level replay span (`sp.mode="full-replay"`)
+                    "resource": {
+                        "attributes": [
+                            { "key": "service.name", "value": { "stringValue": "e2e-svc" } },
+                            { "key": "sp.mode", "value": { "stringValue": "full-replay" } }
+                        ]
+                    },
+                    "scopeSpans": [{
+                        "spans": [{
+                            "traceId": "0000000000000000000000000000c002",
+                            "spanId": "000000000000c002",
+                            "name": "GET /replay-res",
+                            "kind": 2,
+                            "startTimeUnixNano": (now_ns + 35_000_000).to_string(),
+                            "endTimeUnixNano": (now_ns + 36_000_000).to_string(),
+                            "attributes": [
+                                { "key": "session.id", "value": { "stringValue": "ses-replay-res" } }
+                            ]
+                        }]
+                    }]
+                }
+            ]
+        });
+
+        let mut ingest_req = Request::builder()
+            .method("POST")
+            .uri("/v1/traces")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(otlp_payload.to_string()))
+            .unwrap();
+        ingest_req.extensions_mut().insert(mock_auth(&workspace_id));
+        let ingest_resp = router
+            .clone()
+            .oneshot(ingest_req)
+            .await
+            .expect("ingest http");
+        assert_eq!(ingest_resp.status(), StatusCode::OK);
+
+        // G13 Delayed-commit isolation: BEFORE DuckLake flush/commit, 0 dirty rows exist in PG and reducer claims 0!
+        let pre_commit_dirty: i64 = pg
+            .query_one(
+                &format!("SELECT count(*)::bigint FROM \"{schema}\".session_summary_dirty"),
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            pre_commit_dirty, 0,
+            "before DuckLake commit succeeds, 0 dirty generations may be published to PG"
+        );
+        let maintenance = state
+            .workspaces
+            .maintenance_engine()
+            .await
+            .expect("maintenance engine");
+        let pre_reduced = maintenance
+            .reduce_session_summary_for_key(&workspace_id, 100)
+            .await
+            .expect("concurrent pre-commit reduce");
+        assert_eq!(pre_reduced, 0);
+
+        // NOW commit DuckLake Parquet (force_flush_spans) -> Step 8 PostCommitHooks fires!
+        state
+            .workspace_for_id(&workspace_id)
+            .await
+            .expect("ws")
+            .ingest()
+            .force_flush_spans()
+            .await
+            .expect("commit ducklake spans");
+
+        // Post-commit dirty table MUST contain ONLY visible sessions (0 replay sessions)!
+        let dirty_sids: Vec<String> = pg
+            .query(
+                &format!(
+                    "SELECT session_id FROM \"{schema}\".session_summary_dirty ORDER BY session_id"
+                ),
+                &[],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get::<_, String>(0))
+            .collect();
+        assert_eq!(
+            dirty_sids,
+            vec!["ses-late-48h".to_string(), "ses-visible-now".to_string()],
+            "dirty queue must contain ONLY visible sessions (including late 48h session) and 0 replay sessions"
+        );
+
+        // First post-commit reduce materializes BOTH visible sessions accurately (including 48h-old late session)!
+        let reduced = maintenance
+            .reduce_session_summary_for_key(&workspace_id, 100)
+            .await
+            .expect("post-commit reduce");
+        assert_eq!(reduced, 2);
+        let summary_sids: Vec<String> = pg
+            .query(
+                &format!("SELECT session_id FROM \"{schema}\".session_summary ORDER BY session_id"),
+                &[],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get::<_, String>(0))
+            .collect();
+        assert_eq!(
+            summary_sids,
+            vec!["ses-late-48h".to_string(), "ses-visible-now".to_string()]
+        );
+
+        // G7: Verify PG `tag_index` contains 0 payload/target/status/replay tags!
+        let reader = TagIndexReader::new(pg_pool(), &schema, &workspace_id);
+        let indexed_tags = reader.list(500).await.expect("list tag_index");
+        assert!(indexed_tags.iter().any(|t| t == "http.request.method"));
+        assert!(!indexed_tags.iter().any(|t| t == "replay.secret.tag"));
+        for forbidden in PayloadPolicy::LEGACY_PAYLOAD_ATTRIBUTES
+            .iter()
+            .chain(PayloadPolicy::PAYLOAD_STATUS_KEYS.iter())
+            .chain(PayloadPolicy::UNAUTHORIZED_TARGET_ATTRIBUTES.iter())
+        {
+            assert!(
+                !indexed_tags.iter().any(|t| t == forbidden),
+                "PG tag_index leaked forbidden key {forbidden}"
+            );
+        }
+
+        // G6: Query real Tempo HTTP `/api/search` across ALL 8 HTTP body aliases + negative-regex suppression!
+        let start_s = (now - ChronoDuration::minutes(5)).timestamp();
+        let end_s = (now + ChronoDuration::minutes(5)).timestamp();
+        for (idx, alias) in PayloadPolicy::HTTP_BODY_ALIASES.iter().enumerate() {
+            let q = format!("{{ span.{alias} =~ \"alias-hit-{idx}\" }}");
+            let encoded_q = q
+                .replace('{', "%7B")
+                .replace('}', "%7D")
+                .replace(' ', "%20")
+                .replace('"', "%22")
+                .replace('=', "%3D")
+                .replace('~', "%7E");
+            let uri = format!("/api/search?q={encoded_q}&start={start_s}&end={end_s}&limit=20");
+            let mut req = Request::builder()
+                .method("GET")
+                .uri(&uri)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(mock_auth(&workspace_id));
+            let resp = router.clone().oneshot(req).await.expect("tempo search");
+            assert_eq!(resp.status(), StatusCode::OK, "alias {alias} HTTP status");
+            let body = read_json(resp).await;
+            let traces = body["traces"].as_array().expect("traces array");
+            assert_eq!(
+                traces.len(),
+                1,
+                "alias {alias} must match 1 trace via HTTP /api/search: {body}"
+            );
+            assert_eq!(
+                traces[0]["traceID"].as_str(),
+                Some(format!("0000000000000000000000000000a0{idx:02}").as_str())
+            );
+            // Summary response must NEVER leak body text!
+            assert!(
+                !body.to_string().contains(&format!("alias-hit-{idx}")),
+                "Tempo summary response leaked body text for {alias}: {body}"
+            );
+        }
+
+        // Negative regex `!~` and `!=` on HTTP body must NEVER match policy_suppressed span (`b001`) or replay spans (`c001`/`c002`)!
+        for raw_q in [
+            "{ span.http.request.body !~ \"secret\" }",
+            "{ span.http.request.body != \"foo\" }",
+        ] {
+            let encoded_q = raw_q
+                .replace('{', "%7B")
+                .replace('}', "%7D")
+                .replace(' ', "%20")
+                .replace('"', "%22")
+                .replace('!', "%21")
+                .replace('=', "%3D")
+                .replace('~', "%7E");
+            let uri = format!("/api/search?q={encoded_q}&start={start_s}&end={end_s}&limit=50");
+            let mut req = Request::builder()
+                .method("GET")
+                .uri(&uri)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(mock_auth(&workspace_id));
+            let resp = router.clone().oneshot(req).await.expect("neg tempo search");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = read_json(resp).await;
+            let trace_ids: Vec<&str> = body["traces"]
+                .as_array()
+                .expect("traces")
+                .iter()
+                .filter_map(|t| t["traceID"].as_str())
+                .collect();
+            assert!(
+                !trace_ids.contains(&"0000000000000000000000000000b001"),
+                "query {raw_q} must NOT match policy_suppressed span: {trace_ids:?}"
+            );
+            assert!(
+                !trace_ids.contains(&"0000000000000000000000000000c001")
+                    && !trace_ids.contains(&"0000000000000000000000000000c002"),
+                "query {raw_q} must NOT match replay spans: {trace_ids:?}"
+            );
+            assert!(
+                trace_ids.contains(&"0000000000000000000000000000a000"),
+                "query {raw_q} should match unsuppressed request body spans: {trace_ids:?}"
+            );
+        }
+    }
+}

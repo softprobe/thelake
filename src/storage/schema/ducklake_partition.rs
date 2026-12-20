@@ -20,11 +20,18 @@ pub fn total_schema_probe_count() -> usize {
     describe_probe_count() + partition_sort_probe_count()
 }
 
-/// Consolidated DESCRIBE table helper tracking probes. Returns lowercase column names.
-pub(crate) fn describe_table_columns(
+/// Column metadata returned by `DESCRIBE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ColumnDescribe {
+    pub data_type: String,
+    pub nullable: bool,
+}
+
+/// Consolidated DESCRIBE table helper returning `(data_type, nullable)` keyed by lowercase column name.
+pub(crate) fn describe_table_column_details(
     conn: &Connection,
     qualified_table: &str,
-) -> Result<HashMap<String, String>> {
+) -> Result<HashMap<String, ColumnDescribe>> {
     DESCRIBE_PROBE_COUNT.fetch_add(1, Ordering::Relaxed);
     let sql = format!("DESCRIBE {qualified_table};");
     let mut stmt = conn
@@ -34,16 +41,34 @@ pub(crate) fn describe_table_columns(
         .query_map([], |row| {
             let name: String = row.get(0)?;
             let dtype: String = row.get(1)?;
-            Ok((name, dtype))
+            let null_flag: String = row.get(2)?;
+            Ok((name, dtype, !null_flag.eq_ignore_ascii_case("NO")))
         })
         .map_err(|e| anyhow!("DESCRIBE {qualified_table} query failed: {e}"))?;
 
     let mut found = HashMap::new();
     for row in rows {
-        let (name, dtype) = row.map_err(|e| anyhow!("DESCRIBE row failed: {e}"))?;
-        found.insert(name.to_ascii_lowercase(), dtype);
+        let (name, dtype, nullable) = row.map_err(|e| anyhow!("DESCRIBE row failed: {e}"))?;
+        found.insert(
+            name.to_ascii_lowercase(),
+            ColumnDescribe {
+                data_type: dtype,
+                nullable,
+            },
+        );
     }
     Ok(found)
+}
+
+/// Consolidated DESCRIBE table helper tracking probes. Returns lowercase column names.
+pub(crate) fn describe_table_columns(
+    conn: &Connection,
+    qualified_table: &str,
+) -> Result<HashMap<String, String>> {
+    Ok(describe_table_column_details(conn, qualified_table)?
+        .into_iter()
+        .map(|(name, col)| (name, col.data_type))
+        .collect())
 }
 
 /// Whether the table's active partition and sort definitions match the shared

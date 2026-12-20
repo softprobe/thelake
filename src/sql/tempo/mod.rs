@@ -52,6 +52,8 @@ const FILTER_BASE_CANDIDATE_COLUMNS: &[&str] = &[
     "session_id",
     "status_code",
     "status_message",
+    "http_request_body",
+    "http_response_body",
     "observation_type",
     "model_name",
     "model_provider",
@@ -62,6 +64,9 @@ const FILTER_BASE_CANDIDATE_COLUMNS: &[&str] = &[
     "resource_attributes",
     "instrumentation_scope",
 ];
+
+const HTTP_BODY_NOT_SUPPRESSED_SQL: &str =
+    "COALESCE(CAST(attributes['payload.capture'] AS VARCHAR), '') NOT IN ('disabled', 'policy_suppressed')";
 
 const TRACE_START_NS_EXPR: &str = "CAST(epoch_ns(timestamp) AS BIGINT)";
 const TRACE_END_NS_EXPR: &str =
@@ -448,6 +453,9 @@ pub fn scan_reached_cap(row_count: usize, cap: usize) -> bool {
 }
 
 fn span_only_attribute_value(key: &str) -> String {
+    if let Some(col) = crate::payload_policy::PayloadPolicy::http_body_physical_column(key) {
+        return col.to_string();
+    }
     if let Some(expr) = span_promoted_attr_expr(key) {
         return expr;
     }
@@ -455,6 +463,9 @@ fn span_only_attribute_value(key: &str) -> String {
 }
 
 fn span_attribute_value(key: &str) -> String {
+    if let Some(col) = crate::payload_policy::PayloadPolicy::http_body_physical_column(key) {
+        return col.to_string();
+    }
     if let Some(expr) = promoted_attr_expr(key) {
         return expr;
     }
@@ -648,6 +659,12 @@ fn tag_value_sql(key: &str) -> String {
 
 fn tag_predicate_sql(key: &str, expected: &str) -> String {
     let actual = tag_value_sql(key);
+    if crate::payload_policy::PayloadPolicy::is_http_body_alias(key) {
+        return format!(
+            "({HTTP_BODY_NOT_SUPPRESSED_SQL} AND {actual} IS NOT NULL AND strpos(lower(CAST(({actual}) AS VARCHAR)), lower({})) > 0)",
+            sql_string_literal(expected)
+        );
+    }
     format!(
         "strpos(lower(COALESCE(CAST(({actual}) AS VARCHAR), '')), lower({})) > 0",
         sql_string_literal(expected)
@@ -704,6 +721,11 @@ fn predicate_sql(predicate: &crate::compat::tempo::traceql::TracePredicate) -> S
             _ => "NULL".into(),
         },
     };
+    let is_http_body_field = matches!(
+        field,
+        TraceField::Span(key) | TraceField::Unscoped(key)
+            if crate::payload_policy::PayloadPolicy::is_http_body_alias(key)
+    );
     let is_status = is_persisted_status_code_field(field);
     let numeric = is_numeric_field(field);
     let actual_numeric = if is_status {
@@ -714,7 +736,7 @@ fn predicate_sql(predicate: &crate::compat::tempo::traceql::TracePredicate) -> S
         actual.clone()
     };
     let missing_guard = format!("{actual} IS NOT NULL");
-    match operator {
+    let raw_predicate = match operator {
         "regex" => {
             if is_status {
                 format!(
@@ -734,6 +756,11 @@ fn predicate_sql(predicate: &crate::compat::tempo::traceql::TracePredicate) -> S
                 format!(
                     "NOT ({missing_guard} AND (regexp_matches(CAST({actual} AS VARCHAR), {}) OR regexp_matches(CASE {actual_numeric} WHEN 0 THEN 'unset' WHEN 1 THEN 'ok' WHEN 2 THEN 'error' ELSE '' END, {})))",
                     sql_string_literal(expected.as_str()),
+                    sql_string_literal(expected.as_str())
+                )
+            } else if is_http_body_field {
+                format!(
+                    "{missing_guard} AND NOT regexp_matches(CAST({actual} AS VARCHAR), {})",
                     sql_string_literal(expected.as_str())
                 )
             } else {
@@ -774,6 +801,13 @@ fn predicate_sql(predicate: &crate::compat::tempo::traceql::TracePredicate) -> S
                 format!("{missing_guard} AND CAST({actual} AS VARCHAR) {comparison} {right}")
             }
         }
+    };
+    // §4.1.C Stage 1 suppression guard: both positive and negative (`!=` / `!~`) predicates on
+    // any of the 8 HTTP body aliases MUST evaluate FALSE when `payload.capture IN ('disabled','policy_suppressed')`.
+    if is_http_body_field {
+        format!("({HTTP_BODY_NOT_SUPPRESSED_SQL} AND ({raw_predicate}))")
+    } else {
+        raw_predicate
     }
 }
 
@@ -1063,13 +1097,15 @@ mod tests {
                 .expect("outer SELECT boundary after WITH block");
             let qualification_sql = &sql[..outer_pos];
             let outer_select = &sql[outer_pos..];
-            let stripped_obs_mode = qualification_sql.replace(
-                "COALESCE(CAST(attributes['sp.obs.mode'] AS VARCHAR), 'legacy') = 'legacy'",
-                "",
-            );
+            let stripped_obs_mode = qualification_sql.replace(OBS_ISOLATION_FILTER_SQL, "");
             assert!(
                 !stripped_obs_mode.contains("attributes"),
                 "qualification CTE must not project or read non-obs-mode attributes/resource_attributes for scalar query {query}: {qualification_sql}"
+            );
+            assert!(
+                !qualification_sql.contains("http_request_body")
+                    && !qualification_sql.contains("http_response_body"),
+                "qualification CTE must not project http_*_body for scalar query {query}: {qualification_sql}"
             );
             assert!(
                 qualification_sql.contains("attributes['sp.obs.mode']"),
@@ -1105,9 +1141,10 @@ mod tests {
             trace_scan_sql(windowed(&empty, Some(&span_sel), None, None, 10), None).expect("sql");
         let span_qual =
             &span_sql.as_str()[..span_sql.as_str().find("qualified_traces AS").unwrap()];
-        assert!(span_qual.contains("attributes"));
-        assert!(!span_qual.contains("resource_attributes"));
-        assert!(!span_qual.contains("instrumentation_scope"));
+        let span_qual_stripped = span_qual.replace(OBS_ISOLATION_FILTER_SQL, "");
+        assert!(span_qual_stripped.contains("attributes"));
+        assert!(!span_qual_stripped.contains("resource_attributes"));
+        assert!(!span_qual_stripped.contains("instrumentation_scope"));
 
         let res_sel = crate::compat::tempo::traceql::parse_traceql(
             r#"{ resource.deployment.environment = "staging" }"#,
@@ -1203,11 +1240,12 @@ mod tests {
             .expect("quoted sql");
         let filter_head = quoted_sql
             .as_str()
-            .split("matching_traces AS")
+            .split("matching_spans AS")
             .next()
             .expect("filter_base section");
-        assert!(!filter_head.contains("resource_attributes"));
-        assert!(!filter_head.contains("events"));
+        let filter_head_stripped = filter_head.replace(OBS_ISOLATION_FILTER_SQL, "");
+        assert!(!filter_head_stripped.contains("resource_attributes"));
+        assert!(!filter_head_stripped.contains("events"));
 
         let promo_sel = crate::compat::tempo::traceql::parse_traceql(
             r#"{ span.sp.observation.type = "llm" && span.gen_ai.request.model = "gpt-4o" && span.gen_ai.provider.name = "openai" && span.sp.user.id = "u1" && span.sp.session.id = "s1" && .gen_ai.request.model = "gpt-4o" && .gen_ai.provider.name = "openai" && .sp.user.id = "u1" && .sp.agent.id = "a1" && .sp.agent.name = "bot" && .agent.name = "bot" && resource.sp.agent.id = "a1" && resource.sp.agent.name = "bot" && resource.agent.name = "bot" }"#,

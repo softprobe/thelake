@@ -306,6 +306,11 @@ impl CatalogPool {
                 WriterPool::empty()
             }
         } else {
+            // Even read-only/maintenance pools must fail closed on unupgraded existing catalogs.
+            let preflight_conn = DuckLakeSessionFactory::new(config)
+                .open(&access, DuckLakeSessionKind::Maintenance)?;
+            DuckLakeSessionFactory::new(config).attach(&preflight_conn, &access)?;
+            DuckLakeWriter::verify_existing_traces_preflight(&preflight_conn, &scope)?;
             WriterPool::empty()
         };
         let maintenance = if lanes.maintenance_lane {

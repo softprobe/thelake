@@ -412,6 +412,26 @@ async fn apply_telemetry_promotion(
         .apply_and_record_telemetry_promotion(&manifest_yaml, &spec, &tables)
         .await
         .map_err(|err| {
+            if let Some(val_err) = err.downcast_ref::<crate::promotion::PromotionValidationError>()
+            {
+                let status = match val_err.code() {
+                    "column_type_conflict"
+                    | "column_nullability_conflict"
+                    | "column_already_exists"
+                    | "merge_conflicting_duplicate_column" => StatusCode::CONFLICT,
+                    _ => StatusCode::UNPROCESSABLE_ENTITY,
+                };
+                return (
+                    status,
+                    Json(json!({
+                        "error": {
+                            "code": val_err.code(),
+                            "message": val_err.to_string(),
+                            "path": val_err.path()
+                        }
+                    })),
+                );
+            }
             promotion_apply_error_preserving_shared_scope("promotion_schema_apply_failed", err)
         })?;
     Ok(Json(json!({

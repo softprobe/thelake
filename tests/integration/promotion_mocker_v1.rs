@@ -12,6 +12,9 @@ use opentelemetry_proto::tonic::common::v1::InstrumentationScope;
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::tonic::trace::v1::{span, ResourceSpans, ScopeSpans, Span, Status};
 use prost::Message;
+use softprobe_runtime::api::ingest::process_traces_with_baggage;
+use softprobe_runtime::authn::WorkspaceAuth;
+use softprobe_runtime::payload_policy::IngestProvenance;
 use softprobe_runtime::promotion::{
     merge_telemetry_columns_manifests, parse_promotion_manifest,
     telemetry_columns_manifest_to_yaml, PromotionManifest,
@@ -20,10 +23,10 @@ use uuid::Uuid;
 
 use crate::util::otlp::{int_kv, string_kv};
 use crate::util::promotion_file_backed::{
-    apply_promotion_yaml, assert_traces_columns_exist, ingest_otlp_protobuf,
-    setup_file_backed_promotion_env,
+    apply_promotion_yaml, assert_traces_columns_exist, setup_file_backed_promotion_env,
 };
 use crate::util::promotion_fixtures::{LLM_GENERATION_V1_YAML, MOCKER_ROLLING_V1_YAML};
+use crate::util::workspace::LOCAL_WORKSPACE_ID;
 
 fn merged_mocker_manifest_yaml() -> String {
     let mocker = parse_promotion_manifest(MOCKER_ROLLING_V1_YAML).expect("mocker fixture parses");
@@ -159,11 +162,25 @@ async fn simulated_mocker_rolling_manifest_promotes_record_fields_and_http_bodie
 
     let trace_id = Uuid::new_v4();
     let trace_bytes: [u8; 16] = *trace_id.as_bytes();
-    let mut body = Vec::new();
-    servlet_and_httpclient_request(trace_bytes)
-        .encode(&mut body)
-        .expect("encode");
-    ingest_otlp_protobuf(env.router.clone(), body).await;
+    let request = servlet_and_httpclient_request(trace_bytes);
+    let body_size = request.encoded_len();
+    let auth = WorkspaceAuth {
+        workspace_id: LOCAL_WORKSPACE_ID.to_string(),
+        bucket_name: "local-test-bucket".to_string(),
+        dataset_id: "local-test-dataset".to_string(),
+        agent_id: None,
+        agent_name: None,
+    };
+    process_traces_with_baggage(
+        env.state.clone(),
+        request,
+        body_size,
+        Some(auth),
+        &[],
+        IngestProvenance::AuthorizedRecording,
+    )
+    .await
+    .expect("ingest authorized recording spans");
 
     let connection = env.open_attached();
     assert_traces_columns_exist(

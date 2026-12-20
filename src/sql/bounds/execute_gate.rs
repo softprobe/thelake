@@ -1285,6 +1285,7 @@ mod tests {
             "ALTER TABLE traces ADD COLUMN trace_id VARCHAR;\
              ALTER TABLE traces ADD COLUMN span_id VARCHAR;\
              ALTER TABLE traces ADD COLUMN attributes VARIANT;\
+             ALTER TABLE traces ADD COLUMN resource_attributes VARIANT;\
              ALTER TABLE scores ADD COLUMN score_id VARCHAR;\
              ALTER TABLE scores ADD COLUMN trace_id VARCHAR;\
              ALTER TABLE scores ADD COLUMN span_id VARCHAR;\

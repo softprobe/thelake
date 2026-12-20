@@ -17,7 +17,7 @@ WITH raw_spans AS MATERIALIZED (
     FROM traces
     WHERE {{identity_sql}}
       AND {{timestamp_filter}}
-      AND COALESCE(CAST(attributes['sp.obs.mode'] AS VARCHAR), 'legacy') = 'legacy'
+      AND {{obs_isolation_filter}}
 ),
 {{usage_leaf_ctes}}
 SELECT

@@ -94,6 +94,7 @@ async fn map_bags_hot_paths_and_nested_filters() {
             http_response_status_code: None,
             http_response_headers: None,
             http_response_body: None,
+            ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
             status_code: Some("OK".to_string()),
             status_message: None,
         });
@@ -249,6 +250,7 @@ async fn map_key_queries_cover_llm_telemetry_and_capture_paths() {
         http_response_status_code: None,
         http_response_headers: None,
         http_response_body: None,
+        ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
         status_code: Some("OK".into()),
         status_message: None,
     };
@@ -281,6 +283,7 @@ async fn map_key_queries_cover_llm_telemetry_and_capture_paths() {
         http_response_status_code: None,
         http_response_headers: None,
         http_response_body: None,
+        ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
         status_code: Some("OK".into()),
         status_message: None,
     };
@@ -508,6 +511,33 @@ async fn map_write_fails_fast_on_legacy_variant_table() {
             "precondition: leftover table should be MAP, got {dtype}"
         );
     }
+
+    // Write the v1 catalog marker so preflight validates the marker and reaches the MAP check.
+    #[cfg(test)]
+    mod marker_seed {
+        pub async fn seed(metadata_path: &str, schema: &str) {
+            let (client, connection) =
+                tokio_postgres::connect(metadata_path, tokio_postgres::NoTls)
+                    .await
+                    .expect("connect postgres");
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            client
+                .batch_execute(&format!(
+                    "CREATE SCHEMA IF NOT EXISTS \"{schema}\"; \
+                     CREATE TABLE IF NOT EXISTS \"{schema}\".softprobe_catalog_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()); \
+                     INSERT INTO \"{schema}\".softprobe_catalog_metadata (key, value) VALUES ('softprobe_schema_version', 'telemetry.v1') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;"
+                ))
+                .await
+                .expect("seed v1 marker");
+        }
+    }
+    marker_seed::seed(
+        &config.ducklake.metadata_path,
+        &config.ducklake.metadata_schema,
+    )
+    .await;
 
     let init_result = IngestEngine::bound_default(&config).await;
     match previous_reset {

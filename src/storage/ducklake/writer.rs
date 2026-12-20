@@ -123,6 +123,9 @@ impl DuckLakeWriter {
             .lock()
             .map_err(|_| anyhow!("DuckLake reset lock poisoned"))?;
         Self::drop_lake_tables(conn, scope)?;
+        super::attach::with_scope_ddl_lock(conn, scope, || {
+            Self::delete_catalog_schema_marker_locked(conn, scope)
+        })?;
         for table_name in ["traces", "logs"] {
             Self::ensure_table_with_conn(conn, scope, table_name, None)?;
         }
@@ -193,6 +196,255 @@ impl DuckLakeWriter {
         })
     }
 
+    pub(super) fn verify_existing_traces_preflight(
+        conn: &Connection,
+        scope: &PhysicalScope,
+    ) -> Result<()> {
+        super::attach::with_scope_ddl_lock(conn, scope, || {
+            let qualified_table = ducklake_qualified_table_name(scope, "traces");
+            match crate::storage::schema::describe_table_column_details(conn, &qualified_table) {
+                Ok(existing_cols) => Self::verify_traces_clean_catalog_preflight_locked(
+                    conn,
+                    scope,
+                    &qualified_table,
+                    &existing_cols,
+                ),
+                Err(err) if err.to_string().contains("does not exist") => {
+                    Self::verify_no_reserved_traces_promotion_specs_locked(conn, scope)
+                }
+                Err(err) => Err(err),
+            }
+        })
+    }
+
+    fn pg_table_exists_locked(
+        conn: &Connection,
+        pg_schema: &str,
+        table_name: &str,
+    ) -> Result<bool> {
+        let sql = crate::sql::ducklake::pg_table_exists_sql(
+            super::attach::POSTGRES_ATTACH_LOCK_ALIAS,
+            pg_schema,
+            table_name,
+        );
+        conn.query_row(&sql, [], |row| row.get::<_, bool>(0))
+            .map_err(|err| {
+                anyhow!(
+                    "preflight failed checking Postgres metadata table {pg_schema}.{table_name}: {err}"
+                )
+            })
+    }
+
+    fn write_catalog_schema_marker_locked(conn: &Connection, scope: &PhysicalScope) -> Result<()> {
+        let sql = crate::sql::ducklake::catalog_metadata_upsert_sql(
+            super::attach::POSTGRES_ATTACH_LOCK_ALIAS,
+            scope.pg_namespace(),
+            crate::payload_policy::CATALOG_SCHEMA_MARKER_KEY,
+            crate::payload_policy::CATALOG_SCHEMA_MARKER_VALUE,
+        );
+        conn.execute_batch(&sql).map_err(|err| {
+            anyhow!(
+                "failed to persist clean-catalog control marker {}={} in schema '{}': {err}",
+                crate::payload_policy::CATALOG_SCHEMA_MARKER_KEY,
+                crate::payload_policy::CATALOG_SCHEMA_MARKER_VALUE,
+                scope.pg_namespace()
+            )
+        })
+    }
+
+    fn delete_catalog_schema_marker_locked(conn: &Connection, scope: &PhysicalScope) -> Result<()> {
+        if !Self::pg_table_exists_locked(conn, scope.pg_namespace(), "softprobe_catalog_metadata")?
+        {
+            return Ok(());
+        }
+        let sql = crate::sql::ducklake::catalog_metadata_delete_sql(
+            super::attach::POSTGRES_ATTACH_LOCK_ALIAS,
+            scope.pg_namespace(),
+            crate::payload_policy::CATALOG_SCHEMA_MARKER_KEY,
+        );
+        conn.execute_batch(&sql).map_err(|err| {
+            anyhow!(
+                "failed to clear catalog schema marker in schema '{}': {err}",
+                scope.pg_namespace()
+            )
+        })
+    }
+
+    fn verify_no_reserved_traces_promotion_specs_locked(
+        conn: &Connection,
+        scope: &PhysicalScope,
+    ) -> Result<()> {
+        let pg_schema = scope.pg_namespace();
+        if !Self::pg_table_exists_locked(conn, pg_schema, "promotion_specs")? {
+            return Ok(());
+        }
+        let reserved = crate::promotion::reserved_telemetry_column_names(&TelemetryTable::Traces);
+        let sql = crate::sql::ducklake::promotion_specs_all_telemetry_sql(
+            super::attach::POSTGRES_ATTACH_LOCK_ALIAS,
+            pg_schema,
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|err| {
+            anyhow!("clean-catalog preflight failed preparing promotion_specs check: {err}")
+        })?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|err| {
+                anyhow!("clean-catalog preflight failed querying promotion_specs: {err}")
+            })?;
+        for row in rows {
+            let (spec_id, status, target_tables, manifest_json) = row.map_err(|err| {
+                anyhow!("clean-catalog preflight failed reading promotion_specs row: {err}")
+            })?;
+            let targets_traces = target_tables.trim().is_empty()
+                || target_tables
+                    .split(',')
+                    .any(|t| t.trim().eq_ignore_ascii_case("traces"))
+                || manifest_json.to_ascii_lowercase().contains("traces");
+            if !targets_traces {
+                continue;
+            }
+            for col_name in crate::promotion::extract_manifest_column_names_raw(&manifest_json) {
+                if reserved
+                    .iter()
+                    .any(|res| res.eq_ignore_ascii_case(&col_name))
+                {
+                    return Err(anyhow!(
+                        "clean-catalog startup preflight failed for schema '{}': promotion_specs row '{}' \
+                         (status='{}') declares reserved traces column '{}'; initialize a fresh v1 catalog \
+                         or purge legacy promotion_specs before starting",
+                        pg_schema,
+                        spec_id,
+                        status,
+                        col_name
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_traces_clean_catalog_preflight_locked(
+        conn: &Connection,
+        scope: &PhysicalScope,
+        qualified_table: &str,
+        existing_cols: &HashMap<String, crate::storage::schema::ColumnDescribe>,
+    ) -> Result<()> {
+        let pg_schema = scope.pg_namespace();
+
+        // 1) Control marker softprobe_schema_version = 'telemetry.v1' in physical metadata schema.
+        if !Self::pg_table_exists_locked(conn, pg_schema, "softprobe_catalog_metadata")? {
+            return Err(anyhow!(
+                "clean-catalog startup preflight failed for {qualified_table}: missing control marker \
+                 {}='{}' (metadata table '{pg_schema}.softprobe_catalog_metadata' does not exist); \
+                 refusing to open legacy catalog — initialize a fresh v1 catalog",
+                crate::payload_policy::CATALOG_SCHEMA_MARKER_KEY,
+                crate::payload_policy::CATALOG_SCHEMA_MARKER_VALUE,
+            ));
+        }
+        let read_marker_sql = crate::sql::ducklake::catalog_metadata_read_sql(
+            super::attach::POSTGRES_ATTACH_LOCK_ALIAS,
+            pg_schema,
+            crate::payload_policy::CATALOG_SCHEMA_MARKER_KEY,
+        );
+        let marker: Option<String> = match conn.query_row(&read_marker_sql, [], |row| row.get(0)) {
+            Ok(v) => Some(v),
+            Err(duckdb::Error::QueryReturnedNoRows) => None,
+            Err(err) => {
+                return Err(anyhow!(
+                    "clean-catalog startup preflight failed reading control marker in '{pg_schema}': {err}"
+                ));
+            }
+        };
+        if marker.as_deref() != Some(crate::payload_policy::CATALOG_SCHEMA_MARKER_VALUE) {
+            return Err(anyhow!(
+                "clean-catalog startup preflight failed for {qualified_table}: control marker {}={:?}, \
+                 expected '{}'; refusing to open unupgraded catalog — initialize a fresh v1 catalog",
+                crate::payload_policy::CATALOG_SCHEMA_MARKER_KEY,
+                marker,
+                crate::payload_policy::CATALOG_SCHEMA_MARKER_VALUE,
+            ));
+        }
+
+        // 2) Physical column `ingest_provenance` exists, is VARCHAR, and is NOT NULL (even with 0 NULL rows).
+        let prov_col = existing_cols
+            .get(crate::payload_policy::INGEST_PROVENANCE_COLUMN)
+            .ok_or_else(|| {
+                anyhow!(
+                    "clean-catalog startup preflight failed for {qualified_table}: physical base column \
+                     'ingest_provenance' is missing; initialize a fresh v1 catalog"
+                )
+            })?;
+        if normalize_duck_type(&prov_col.data_type) != "VARCHAR" {
+            return Err(anyhow!(
+                "clean-catalog startup preflight failed for {qualified_table}: column 'ingest_provenance' \
+                 has type '{}', expected VARCHAR; initialize a fresh v1 catalog",
+                prov_col.data_type
+            ));
+        }
+        if prov_col.nullable {
+            return Err(anyhow!(
+                "clean-catalog startup preflight failed for {qualified_table}: column 'ingest_provenance' \
+                 is nullable (expected VARCHAR NOT NULL); initialize a fresh v1 catalog"
+            ));
+        }
+        // Double-check DuckLake catalog metadata `ducklake_column.nulls_allowed` so nullable columns
+        // are caught even when DuckDB DESCRIBE omits nullability or there are 0 NULL rows.
+        let meta_catalog = format!("__ducklake_metadata_{}", scope.attach_alias());
+        let nullability_sql = crate::sql::ducklake::column_nullability_sql(
+            &meta_catalog,
+            pg_schema,
+            "traces",
+            crate::payload_policy::INGEST_PROVENANCE_COLUMN,
+        );
+        let (meta_type, nulls_allowed): (String, bool) = conn
+            .query_row(&nullability_sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|err| {
+                anyhow!(
+                    "clean-catalog startup preflight failed inspecting ducklake_column metadata for \
+                     {qualified_table}.ingest_provenance: {err}"
+                )
+            })?;
+        if normalize_duck_type(&meta_type) != "VARCHAR" || nulls_allowed {
+            return Err(anyhow!(
+                "clean-catalog startup preflight failed for {qualified_table}: ducklake_column metadata \
+                 for 'ingest_provenance' is type='{}' nulls_allowed={} (expected VARCHAR NOT NULL); \
+                 initialize a fresh v1 catalog",
+                meta_type,
+                nulls_allowed
+            ));
+        }
+
+        // 3) No active OR inactive promotion_specs declaring `ingest_provenance` or any other reserved Traces column.
+        Self::verify_no_reserved_traces_promotion_specs_locked(conn, scope)?;
+
+        // 4) Every existing row in `traces` has valid non-NULL `ingest_provenance`.
+        let invalid_sql =
+            crate::sql::ducklake::traces_invalid_provenance_count_sql(qualified_table);
+        let invalid_rows: i64 =
+            conn.query_row(&invalid_sql, [], |row| row.get(0))
+                .map_err(|err| {
+                    anyhow!(
+                    "clean-catalog startup preflight failed validating ingest_provenance values on \
+                     {qualified_table}: {err}"
+                )
+                })?;
+        if invalid_rows > 0 {
+            return Err(anyhow!(
+                "clean-catalog startup preflight failed for {qualified_table}: found {invalid_rows} \
+                 row(s) with NULL or invalid ingest_provenance (allowed: AUTHORIZED_RECORDING, OBSERVATION); \
+                 initialize a fresh v1 catalog"
+            ));
+        }
+        Ok(())
+    }
+
     fn ensure_table_with_conn_inner(
         conn: &Connection,
         scope: &PhysicalScope,
@@ -200,6 +452,27 @@ impl DuckLakeWriter {
         custom_schema: Option<&Arc<Schema>>,
     ) -> Result<()> {
         let qualified_table = ducklake_qualified_table_name(scope, table_name);
+        let traces_existed_before = if table_name == "traces" {
+            match crate::storage::schema::describe_table_column_details(conn, &qualified_table) {
+                Ok(existing_cols) => {
+                    Self::verify_traces_clean_catalog_preflight_locked(
+                        conn,
+                        scope,
+                        &qualified_table,
+                        &existing_cols,
+                    )?;
+                    true
+                }
+                Err(err) if err.to_string().contains("does not exist") => {
+                    Self::verify_no_reserved_traces_promotion_specs_locked(conn, scope)?;
+                    false
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            false
+        };
+
         let base_ddl = base_table_ddl(table_name)
             .ok_or_else(|| anyhow!("unsupported table for DuckLake ensure: {table_name}"))?
             .replacen(
@@ -210,6 +483,10 @@ impl DuckLakeWriter {
         let ddl = super::layout::otlp_create_table_ddl(conn, &base_ddl, table_name)?;
         conn.execute_batch(&ddl)
             .map_err(|error| anyhow!("DuckLake base DDL failed for {qualified_table}: {error}"))?;
+
+        if table_name == "traces" && !traces_existed_before {
+            Self::write_catalog_schema_marker_locked(conn, scope)?;
+        }
 
         // IF NOT EXISTS preserves a live table. Verify the live base types so
         // an old physical schema cannot silently survive the clean cutover.

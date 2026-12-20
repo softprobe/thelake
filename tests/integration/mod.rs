@@ -19,6 +19,7 @@ pub mod promotion_product_hot_attrs;
 pub mod promotion_telemetry_columns;
 #[cfg(feature = "integration-e2e")]
 pub mod promotion_telemetry_ingest;
+pub mod protocol_v1_e2e;
 #[cfg(feature = "integration-e2e")]
 pub mod qualification_contract;
 pub mod session_trace_parquet_layout;

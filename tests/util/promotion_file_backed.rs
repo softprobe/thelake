@@ -25,6 +25,7 @@ use crate::util::workspace::{
 pub struct FileBackedPromotionEnv {
     pub _temp: TempDir,
     pub router: Router,
+    pub state: softprobe_runtime::api::AppState,
     ducklake: DuckLakeConfig,
 }
 
@@ -48,6 +49,7 @@ pub async fn setup_file_backed_promotion_env() -> FileBackedPromotionEnv {
     FileBackedPromotionEnv {
         _temp: temp,
         router,
+        state,
         ducklake,
     }
 }

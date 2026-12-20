@@ -1,9 +1,9 @@
 //! Shared OTLP `AnyValue` → stored-string encoding for attribute maps.
 //!
-//! Scalars use stable string forms. Arrays and kvlists become tagged compact
-//! JSON (`sp.json:…`) so MAP-backed attribute storage can rehydrate nested
-//! structure without confusing OTLP StringValues that happen to look like JSON. Bytes are
-//! stored as standard base64.
+//! Scalars use stable string forms. Arrays and kvlists become internally tagged compact
+//! JSON using a non-printable control sentinel so MAP-backed attribute storage can
+//! rehydrate nested structure without EVER colliding with or stripping native OTLP
+//! `StringValue` payloads (including literals beginning with `sp.json:` or `sp-json:`).
 //!
 //! Nested children that cannot be encoded are stored as JSON `null` (never
 //! silently omitted from arrays/objects).
@@ -14,8 +14,12 @@ use opentelemetry_proto::tonic::common::v1::{any_value, AnyValue, KeyValue};
 use serde_json::{Map as JsonMap, Number, Value as JsonValue};
 use std::collections::HashMap;
 
-/// Prefix for nested JSON stored in `HashMap<String, String>` attribute maps.
-pub const NESTED_JSON_PREFIX: &str = "sp.json:";
+/// Collision-free internal sentinel prefix for non-string OTLP `ArrayValue` / `KvlistValue`
+/// stored in `HashMap<String, String>` attribute maps.
+///
+/// Uses ASCII Record Separator (`0x1E`) so native OTLP `StringValue` literals such as
+/// `"sp.json:hello"` or `"sp-json:hello"` are strictly opaque and never stripped (§2, §5.2.5).
+pub const NESTED_JSON_PREFIX: &str = "\u{001e}sp.structured:";
 
 /// Encode an OTLP AnyValue for `HashMap<String, String>` attribute maps.
 pub fn any_value_to_stored_string(value: &AnyValue) -> Option<String> {
@@ -146,10 +150,20 @@ mod tests {
 
     #[test]
     fn string_looking_like_json_is_not_tagged() {
-        let s = any_value_to_stored_string(&av(any_value::Value::StringValue(r#"{"a":1}"#.into())))
-            .unwrap();
-        assert_eq!(s, r#"{"a":1}"#);
-        assert!(strip_nested_json_prefix(&s).is_none());
+        for literal in [
+            r#"{"a":1}"#,
+            "sp.json:hello",
+            "sp-json:hello",
+            r#"sp.json:["x"]"#,
+            "  hello  ",
+            "SGVsbG8=",
+            "",
+        ] {
+            let s = any_value_to_stored_string(&av(any_value::Value::StringValue(literal.into())))
+                .unwrap();
+            assert_eq!(s, literal);
+            assert!(strip_nested_json_prefix(&s).is_none());
+        }
     }
 
     #[test]
@@ -179,7 +193,7 @@ mod tests {
         let map = key_values_to_map(&attrs);
         assert_eq!(
             map.get("tags").map(String::as_str),
-            Some(r#"sp.json:["x"]"#)
+            Some(format!("{NESTED_JSON_PREFIX}[\"x\"]").as_str())
         );
     }
 }

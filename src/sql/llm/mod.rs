@@ -229,6 +229,10 @@ pub fn compile_session_search_sql(
                 .replace("{{model_name_expr}}", &model_name)
                 .replace("{{identity_sql}}", &identity_sql)
                 .replace("{{timestamp_filter}}", bound)
+                .replace(
+                    "{{obs_isolation_filter}}",
+                    crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL,
+                )
                 .replace("{{usage_leaf_ctes}}", &usage_leaf_ctes)
                 .replace("{{having_sql}}", &having_sql)
                 .replace("{{cursor_sql}}", &cursor_sql)
@@ -379,6 +383,10 @@ pub fn compile_span_search_sql(request: &SpanSearchRequest) -> Result<String, St
                 .replace("{{projection}}", &projection)
                 .replace("{{identity_prefix}}", &identity_prefix)
                 .replace("{{timestamp_filter}}", bound)
+                .replace(
+                    "{{obs_isolation_filter}}",
+                    crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL,
+                )
                 .replace("{{cursor_suffix}}", &cursor_suffix)
                 .replace("{{fetch}}", &fetch)
         })
@@ -399,6 +407,10 @@ pub fn compile_span_detail_sql(
                 .replace("{{projection}}", &projection)
                 .replace("{{span_id}}", &sid)
                 .replace("{{timestamp_filter}}", bound)
+                .replace(
+                    "{{obs_isolation_filter}}",
+                    crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL,
+                )
         })
         .into_sql())
 }
@@ -441,6 +453,10 @@ pub fn compile_trace_summary_sql(
                 .replace("{{user_id_expr}}", &user_id)
                 .replace("{{identity_sql}}", &identity_sql)
                 .replace("{{timestamp_filter}}", bound)
+                .replace(
+                    "{{obs_isolation_filter}}",
+                    crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL,
+                )
                 .replace("{{usage_leaf_ctes}}", &usage_leaf_ctes)
         })
         .into_sql())
@@ -476,6 +492,10 @@ pub fn compile_trace_spans_sql(
                 .replace("{{projection}}", &projection)
                 .replace("{{identity_sql}}", &identity_sql)
                 .replace("{{timestamp_filter}}", bound)
+                .replace(
+                    "{{obs_isolation_filter}}",
+                    crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL,
+                )
                 .replace("{{cursor_suffix}}", &cursor_suffix)
                 .replace("{{fetch}}", &fetch)
         })
@@ -555,6 +575,7 @@ pub fn compile_scores_for_span_sql(
     let sid = sql_string_literal(span_id);
     let cols = score_columns("CAST(metadata AS JSON)");
     let traces_bound = window.timestamp_filter_sql("traces.");
+    let traces_obs_filter = crate::sql::observation_visible_sql_qualified("traces.");
     Ok(window
         .scan_with_timestamp_filter("", |bound| {
             SCORES_FOR_SPAN_SQL
@@ -562,6 +583,7 @@ pub fn compile_scores_for_span_sql(
                 .replace("{{span_id}}", &sid)
                 .replace("{{timestamp_filter}}", bound)
                 .replace("{{traces_timestamp_filter}}", &traces_bound)
+                .replace("{{obs_isolation_filter}}", &traces_obs_filter)
         })
         .into_sql())
 }
@@ -580,6 +602,10 @@ pub fn compile_scores_for_trace_sql(
                 .replace("{{score_columns}}", &cols)
                 .replace("{{trace_id}}", &tid)
                 .replace("{{timestamp_filter}}", bound)
+                .replace(
+                    "{{obs_isolation_filter}}",
+                    crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL,
+                )
         })
         .into_sql())
 }
@@ -910,8 +936,8 @@ mod tests {
     fn session_detail_includes_later_session_labels() {
         let conn = open_duckdb_with_traces_and_scores();
         conn.execute_batch(r#"
-            INSERT INTO traces (session_id, trace_id, span_id, app_id, message_type, timestamp, end_timestamp, attributes, resource_attributes, events)
-            VALUES ('session-1', 'trace-1', 'span-1', 'app', 'request', TIMESTAMP_NS '2025-01-01 12:00:00', TIMESTAMP_NS '2025-01-01 12:00:01', JSON '{}'::VARIANT, JSON '{}'::VARIANT, JSON '[]'::VARIANT);
+            INSERT INTO traces (session_id, trace_id, span_id, app_id, message_type, timestamp, end_timestamp, attributes, resource_attributes, events, ingest_provenance)
+            VALUES ('session-1', 'trace-1', 'span-1', 'app', 'request', TIMESTAMP_NS '2025-01-01 12:00:00', TIMESTAMP_NS '2025-01-01 12:00:01', JSON '{}'::VARIANT, JSON '{}'::VARIANT, JSON '[]'::VARIANT, 'OBSERVATION');
             INSERT INTO scores (score_id, timestamp, session_id, name, data_type, boolean_value, source, metadata)
             VALUES ('later-label', TIMESTAMP_NS '2025-01-02 12:00:00', 'session-1', 'correctness', 'boolean', true, 'annotation', JSON '{}'::VARIANT);
         "#).expect("insert session and score");
@@ -947,7 +973,7 @@ mod tests {
         conn.execute_batch(
             r#"INSERT INTO traces (
                session_id, trace_id, span_id, parent_span_id, app_id, message_type, span_kind,
-               timestamp, end_timestamp, attributes, resource_attributes, events, status_code, status_message
+               timestamp, end_timestamp, attributes, resource_attributes, events, status_code, status_message, ingest_provenance
              ) VALUES
              (
                'ses_hist_1', 't_hist_1', 'sp_agent', NULL, 'fallback-app', 'concierge.run', 'Internal',
@@ -962,7 +988,7 @@ mod tests {
                  "gen_ai.usage.total_tokens": "28301"
                }'::VARIANT,
                JSON '{"service.name": "travel-agent"}'::VARIANT,
-               JSON '[]'::VARIANT, 'OK', NULL
+               JSON '[]'::VARIANT, 'OK', NULL, 'OBSERVATION'
              ),
              (
                'ses_hist_1', 't_hist_1', 'sp_gen', 'sp_agent', 'fallback-app', 'ChatVertexAI', 'Client',
@@ -977,14 +1003,14 @@ mod tests {
                  "llm.token_count.total": "28301"
                }'::VARIANT,
                JSON '{}'::VARIANT,
-               JSON '[]'::VARIANT, 'ERROR', 'upstream rate limit'
+               JSON '[]'::VARIANT, 'ERROR', 'upstream rate limit', 'OBSERVATION'
              ),
              (
                'ses_hist_1', 't_hist_1', 'sp_body', 'sp_agent', 'fallback-app', 'softprobe.http.body.capture', 'Unspecified',
                TIMESTAMP_NS '2026-07-18 12:00:02', TIMESTAMP_NS '2026-07-18 12:00:02',
                JSON '{"traceloop.association.properties.session_id": "ses_hist_1"}'::VARIANT,
                JSON '{}'::VARIANT,
-               JSON '[]'::VARIANT, 'UNSET', NULL
+               JSON '[]'::VARIANT, 'UNSET', NULL, 'OBSERVATION'
              );"#,
         )
         .expect("insert historical rows");
@@ -1145,18 +1171,18 @@ mod tests {
         conn.execute_batch(
             "INSERT INTO traces (
                session_id, trace_id, span_id, parent_span_id, app_id, message_type,
-               timestamp, observation_type, input_tokens, output_tokens, total_tokens
+               timestamp, observation_type, input_tokens, output_tokens, total_tokens, ingest_provenance
              ) VALUES
              ('ses_leaf', 'tr_1', 'outer_gen', NULL, 'app', 'ai.streamText',
-              TIMESTAMP_NS '2026-07-18 12:00:00', 'generation', 100, 25, 140),
+              TIMESTAMP_NS '2026-07-18 12:00:00', 'generation', 100, 25, 140, 'OBSERVATION'),
              ('ses_leaf', 'tr_1', 'inner_gen', 'outer_gen', 'app', 'ai.streamText.doStream',
-              TIMESTAMP_NS '2026-07-18 12:00:01', 'generation', 100, 25, 140),
+              TIMESTAMP_NS '2026-07-18 12:00:01', 'generation', 100, 25, 140, 'OBSERVATION'),
              ('ses_leaf', 'tr_2', 'gen_no_total', NULL, 'app', 'chat',
-              TIMESTAMP_NS '2026-07-18 12:01:00', 'generation', 30, 20, NULL),
+              TIMESTAMP_NS '2026-07-18 12:01:00', 'generation', 30, 20, NULL, 'OBSERVATION'),
              ('ses_cycle', 'tr_cyc', 'cyc_a', 'cyc_b', 'app', 'agent',
-              TIMESTAMP_NS '2026-07-18 12:02:00', 'agent', NULL, NULL, NULL),
+              TIMESTAMP_NS '2026-07-18 12:02:00', 'agent', NULL, NULL, NULL, 'OBSERVATION'),
              ('ses_cycle', 'tr_cyc', 'cyc_b', 'cyc_a', 'app', 'chat',
-              TIMESTAMP_NS '2026-07-18 12:02:01', 'generation', 10, 5, 18);",
+              TIMESTAMP_NS '2026-07-18 12:02:01', 'generation', 10, 5, 18, 'OBSERVATION');",
         )
         .expect("insert leaf and cycle spans");
 
@@ -1195,18 +1221,18 @@ mod tests {
             conn.execute_batch(
                 "INSERT INTO traces (
                    session_id, trace_id, span_id, parent_span_id, app_id, message_type,
-                   timestamp, status_code, observation_type, input_tokens, output_tokens, total_tokens, total_cost
+                   timestamp, status_code, observation_type, input_tokens, output_tokens, total_tokens, total_cost, ingest_provenance
                  ) VALUES
                  ('ses_retry', 'tr_retry', 'sp_root', NULL, 'app', 'agent.run',
-                  TIMESTAMP_NS '2026-07-18 12:10:00', 'OK', 'agent', 200, 50, 270, 0.10),
+                  TIMESTAMP_NS '2026-07-18 12:10:00', 'OK', 'agent', 200, 50, 270, 0.10, 'OBSERVATION'),
                  ('ses_retry', 'tr_retry', 'sp_mid', 'sp_root', 'app', 'workflow.step',
-                  TIMESTAMP_NS '2026-07-18 12:10:01', 'OK', 'chain', 200, 50, 270, 0.00),
+                  TIMESTAMP_NS '2026-07-18 12:10:01', 'OK', 'chain', 200, 50, 270, 0.00, 'OBSERVATION'),
                  ('ses_retry', 'tr_retry', 'sp_leaf', 'sp_mid', 'app', 'chat',
-                  TIMESTAMP_NS '2026-07-18 12:10:02', 'ERROR', 'generation', 200, 50, 270, 0.05),
+                  TIMESTAMP_NS '2026-07-18 12:10:02', 'ERROR', 'generation', 200, 50, 270, 0.05, 'OBSERVATION'),
                  ('ses_retry', 'tr_retry', 'sp_body', 'sp_mid', 'app', 'softprobe.http.body.capture',
-                  TIMESTAMP_NS '2026-07-18 12:10:03', 'ERROR', 'http_body', NULL, NULL, NULL, NULL),
+                  TIMESTAMP_NS '2026-07-18 12:10:03', 'ERROR', 'http_body', NULL, NULL, NULL, NULL, 'OBSERVATION'),
                  ('ses_retry', 'tr_retry', 'sp_rec', NULL, 'app', 'rrweb.batch',
-                  TIMESTAMP_NS '2026-07-18 12:10:04', 'ERROR', 'recording', 999, 999, 1998, 9.99);",
+                  TIMESTAMP_NS '2026-07-18 12:10:04', 'ERROR', 'recording', 999, 999, 1998, 9.99, 'OBSERVATION');",
             )
             .expect("insert retried batch");
         }
@@ -1306,13 +1332,13 @@ mod tests {
         conn.execute_batch(
             r#"INSERT INTO traces (
                session_id, trace_id, span_id, parent_span_id, app_id, message_type, span_kind,
-               timestamp, end_timestamp, attributes, resource_attributes, events, status_code, status_message
+               timestamp, end_timestamp, attributes, resource_attributes, events, status_code, status_message, ingest_provenance
              ) VALUES (
                'ses_res_agent', 'tr_res_agent', 'sp_1', NULL, 'demo-ota', 'HTTP POST', 'Server',
                TIMESTAMP_NS '2026-07-18 12:00:00', TIMESTAMP_NS '2026-07-18 12:00:01',
                JSON '{}'::VARIANT,
                JSON '{"service.name": "demo-ota", "agent.name": "concierge-agent"}'::VARIANT,
-               JSON '[]'::VARIANT, 'OK', NULL
+               JSON '[]'::VARIANT, 'OK', NULL, 'OBSERVATION'
              )"#,
         )
         .expect("insert");
@@ -1361,7 +1387,8 @@ mod tests {
                 trace_id VARCHAR,
                 span_id VARCHAR,
                 timestamp TIMESTAMP_NS,
-                attributes VARIANT
+                attributes VARIANT,
+                resource_attributes VARIANT DEFAULT NULL
             );
             CREATE TABLE scores (
                 score_id VARCHAR,
@@ -1380,7 +1407,7 @@ mod tests {
                 author_id VARCHAR,
                 metadata VARIANT
             );
-            INSERT INTO traces VALUES
+            INSERT INTO traces (trace_id, span_id, timestamp, attributes) VALUES
               ('tr-mix', 'sp-vis', TIMESTAMP_NS '2026-07-18 12:00:00', JSON '{}'::VARIANT),
               ('tr-mix', 'sp-hid', TIMESTAMP_NS '2026-07-18 12:00:01', JSON '{"sp.obs.mode": "obs_disabled"}'::VARIANT),
               ('tr-mix', 'sp-hid-old', TIMESTAMP_NS '2026-07-17 12:00:00', JSON '{"sp.obs.mode": "obs_disabled"}'::VARIANT);

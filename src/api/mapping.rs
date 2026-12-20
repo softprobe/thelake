@@ -280,6 +280,7 @@ pub fn rows_to_objects(columns: &[String], rows: &[Vec<Value>]) -> Vec<Value> {
                     "attributes" | "resource_attributes" => {
                         strip_projected_attribute_map_prefixes(parse_projected_json_value(raw))
                     }
+                    "events" => Value::Array(map_events(Some(&raw))),
                     "start_time" | "end_time" | "timestamp" | "end_timestamp"
                     | "observed_timestamp" => parse_timestamp_value(&raw)
                         .map(|dt| {
@@ -290,9 +291,161 @@ pub fn rows_to_objects(columns: &[String], rows: &[Vec<Value>]) -> Vec<Value> {
                 };
                 object.insert(column.clone(), value);
             }
+            apply_observation_payload_suppression_to_span_object(&mut object);
             Value::Object(object)
         })
         .collect()
+}
+
+/// Read-side observation payload suppression & compact status projection (§4.1.B, §5.2.4).
+///
+/// Guarantees observation detail endpoints never leak suppressed/omitted HTTP bodies or headers
+/// (including encrypted `AuthorizedRecording` rows carrying `payload.capture="policy_suppressed"`),
+/// while surfacing compact field-level omission/suppression status from `attributes` and `events`.
+pub(crate) fn apply_observation_payload_suppression_to_events(
+    attributes: &HashMap<String, String>,
+    events: &mut [Value],
+) {
+    use crate::payload_policy::{canonical_events, status_keys, PayloadPolicy};
+
+    let global_suppressed = attributes
+        .get(status_keys::PAYLOAD_CAPTURE)
+        .is_some_and(|v| PayloadPolicy::is_global_payload_suppressed_value(v));
+    let headers_disabled = attributes
+        .get(status_keys::PAYLOAD_HEADERS_CAPTURE)
+        .is_some_and(|v| PayloadPolicy::is_headers_capture_disabled_value(v));
+
+    if !global_suppressed && !headers_disabled {
+        return;
+    }
+
+    for ev in events.iter_mut() {
+        let Some(ev_obj) = ev.as_object_mut() else {
+            continue;
+        };
+        let Some(ev_attrs) = ev_obj.get_mut("attributes").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if global_suppressed {
+            for key in PayloadPolicy::LEGACY_PAYLOAD_ATTRIBUTES {
+                ev_attrs.remove(*key);
+            }
+        } else if headers_disabled {
+            ev_attrs.remove(canonical_events::HTTP_REQUEST_HEADERS);
+            ev_attrs.remove(canonical_events::HTTP_RESPONSE_HEADERS);
+        }
+    }
+}
+
+fn apply_observation_payload_suppression_to_span_object(object: &mut Map<String, Value>) {
+    use crate::payload_policy::{canonical_events, status_keys, PayloadPolicy};
+
+    let attrs_map = object.get("attributes").and_then(Value::as_object);
+    let capture = attrs_map
+        .and_then(|m| m.get(status_keys::PAYLOAD_CAPTURE))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let headers_capture = attrs_map
+        .and_then(|m| m.get(status_keys::PAYLOAD_HEADERS_CAPTURE))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let global_suppressed = capture
+        .as_deref()
+        .is_some_and(PayloadPolicy::is_global_payload_suppressed_value);
+    let headers_disabled = headers_capture
+        .as_deref()
+        .is_some_and(PayloadPolicy::is_headers_capture_disabled_value);
+
+    let mut req_body_omitted: Option<String> = None;
+    let mut req_headers_omitted: Option<String> = None;
+    let mut resp_body_omitted: Option<String> = None;
+    let mut resp_headers_omitted: Option<String> = None;
+
+    if let Some(Value::Array(events)) = object.get_mut("events") {
+        for ev in events.iter_mut() {
+            let Some(ev_obj) = ev.as_object_mut() else {
+                continue;
+            };
+            let ev_name = ev_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let Some(ev_attrs) = ev_obj.get_mut("attributes").and_then(Value::as_object_mut) else {
+                continue;
+            };
+
+            let body_omitted = ev_attrs
+                .get(status_keys::PAYLOAD_OMITTED_REASON)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+            let hdr_omitted = ev_attrs
+                .get(status_keys::PAYLOAD_HEADERS_OMITTED_REASON)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+
+            if ev_name == canonical_events::HTTP_REQUEST {
+                if req_body_omitted.is_none() {
+                    req_body_omitted = body_omitted.clone();
+                }
+                if req_headers_omitted.is_none() {
+                    req_headers_omitted = hdr_omitted.clone();
+                }
+            } else if ev_name == canonical_events::HTTP_RESPONSE {
+                if resp_body_omitted.is_none() {
+                    resp_body_omitted = body_omitted.clone();
+                }
+                if resp_headers_omitted.is_none() {
+                    resp_headers_omitted = hdr_omitted.clone();
+                }
+            }
+
+            if global_suppressed {
+                for key in PayloadPolicy::LEGACY_PAYLOAD_ATTRIBUTES {
+                    ev_attrs.remove(*key);
+                }
+            } else {
+                if headers_disabled || hdr_omitted.is_some() {
+                    ev_attrs.remove(canonical_events::HTTP_REQUEST_HEADERS);
+                    ev_attrs.remove(canonical_events::HTTP_RESPONSE_HEADERS);
+                }
+                if body_omitted.is_some() {
+                    for alias in PayloadPolicy::HTTP_BODY_ALIASES {
+                        ev_attrs.remove(*alias);
+                    }
+                    ev_attrs.remove(canonical_events::DB_QUERY_TEXT);
+                    ev_attrs.remove("db.statement");
+                    ev_attrs.remove(canonical_events::RPC_REQUEST_BODY);
+                    ev_attrs.remove(canonical_events::RPC_RESPONSE_BODY);
+                    ev_attrs.remove(canonical_events::MESSAGING_MESSAGE_BODY);
+                }
+            }
+        }
+    }
+
+    // Apply 4-way independent suppression to top-level HTTP columns if projected.
+    if (global_suppressed || req_body_omitted.is_some()) && object.contains_key("http_request_body")
+    {
+        object.insert("http_request_body".to_string(), Value::Null);
+    }
+    if (global_suppressed || headers_disabled || req_headers_omitted.is_some())
+        && object.contains_key("http_request_headers")
+    {
+        object.insert("http_request_headers".to_string(), Value::Null);
+    }
+    if (global_suppressed || resp_body_omitted.is_some())
+        && object.contains_key("http_response_body")
+    {
+        object.insert("http_response_body".to_string(), Value::Null);
+    }
+    if (global_suppressed || headers_disabled || resp_headers_omitted.is_some())
+        && object.contains_key("http_response_headers")
+    {
+        object.insert("http_response_headers".to_string(), Value::Null);
+    }
 }
 
 fn strip_projected_attribute_map_prefixes(value: Value) -> Value {
@@ -468,22 +621,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rows_to_objects_strips_nested_json_prefixes_on_attribute_maps() {
+    fn rows_to_objects_preserves_opaque_sp_json_strings_and_strips_only_internal_sentinel() {
+        let p = crate::models::NESTED_JSON_PREFIX;
         let columns = vec![
             "span_id".to_string(),
             "attributes".to_string(),
             "resource_attributes".to_string(),
         ];
+        let attr_obj = serde_json::json!({
+            "gen_ai.response.finish_reasons": format!(r#"{p}["stop"]"#),
+            "plain": r#"{"a":1}"#,
+            "opaque.dot": "sp.json:hello",
+            "opaque.dash": "sp-json:hello",
+            "opaque.dot.json": r#"sp.json:["stop"]"#,
+        });
+        let res_obj = serde_json::json!({
+            "service.name": "travel-agent",
+            "process.command_args": format!(r#"{p}["node"]"#),
+            "opaque.resource": "sp.json:keep-me",
+        });
         let rows = vec![vec![
             Value::String("sp_1".to_string()),
-            Value::String(
-                r#"{"gen_ai.response.finish_reasons":"sp.json:[\"stop\"]","plain":"{\"a\":1}"}"#
-                    .to_string(),
-            ),
-            Value::String(
-                r#"{"service.name":"travel-agent","process.command_args":"sp.json:[\"node\"]"}"#
-                    .to_string(),
-            ),
+            Value::String(attr_obj.to_string()),
+            Value::String(res_obj.to_string()),
         ]];
 
         let objects = rows_to_objects(&columns, &rows);
@@ -493,9 +653,19 @@ mod tests {
             "[\"stop\"]"
         );
         assert_eq!(objects[0]["attributes"]["plain"], "{\"a\":1}");
+        assert_eq!(objects[0]["attributes"]["opaque.dot"], "sp.json:hello");
+        assert_eq!(objects[0]["attributes"]["opaque.dash"], "sp-json:hello");
+        assert_eq!(
+            objects[0]["attributes"]["opaque.dot.json"],
+            r#"sp.json:["stop"]"#
+        );
         assert_eq!(
             objects[0]["resource_attributes"]["process.command_args"],
             "[\"node\"]"
+        );
+        assert_eq!(
+            objects[0]["resource_attributes"]["opaque.resource"],
+            "sp.json:keep-me"
         );
         assert_eq!(
             objects[0]["resource_attributes"]["service.name"],

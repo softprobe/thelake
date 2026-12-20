@@ -111,6 +111,10 @@ pub struct Span {
     pub http_response_status_code: Option<i32>,
     pub http_response_headers: Option<String>,
     pub http_response_body: Option<String>,
+    /// Infrastructure-owned physical ingest provenance (`traces.ingest_provenance VARCHAR NOT NULL`).
+    /// Never sourced from caller OTLP attributes or custom promotions (§1.2, §5.2.1).
+    #[serde(default)]
+    pub ingest_provenance: crate::payload_policy::IngestProvenance,
     // Partition day is derived from `timestamp` at write (year/month/day hive keys).
 }
 
@@ -165,11 +169,33 @@ impl Span {
         crate::storage::schema::arrow::spans_to_variant_record_batches_by_date(spans, schema)
     }
 
-    /// Create a Span from an OTLP span and resource attributes
+    /// Create a Span from an OTLP span and resource attributes (defaults to `Observation` provenance).
     pub fn from_otlp(
         otlp_span: opentelemetry_proto::tonic::trace::v1::Span,
         resource_attributes: &HashMap<String, String>,
     ) -> Result<Self> {
+        let (span, _) = Self::from_otlp_with_provenance(
+            otlp_span,
+            resource_attributes,
+            crate::payload_policy::IngestProvenance::Observation,
+        )?;
+        Ok(span)
+    }
+
+    /// Create a Span from an OTLP span under an explicit trusted [`IngestProvenance`].
+    ///
+    /// For `Observation`, enforces §4.1.A Step 1 raw decode anti-OOM caps (`512` attrs, `256` events,
+    /// `1 MiB` raw value with UTF-8 boundary truncation) and returns the set of span attribute keys
+    /// truncated during Step 1 so Step 3 can stamp `payload.truncated = "true"` when migrating them.
+    /// For `AuthorizedRecording` (§4.1.B), skips Step 1 observation truncation completely so >1 MiB
+    /// Target payloads stay 100% lossless.
+    pub fn from_otlp_with_provenance(
+        otlp_span: opentelemetry_proto::tonic::trace::v1::Span,
+        resource_attributes: &HashMap<String, String>,
+        provenance: crate::payload_policy::IngestProvenance,
+    ) -> Result<(Self, std::collections::HashSet<String>)> {
+        use crate::payload_policy::{budgets, status_keys, INGEST_PROVENANCE_COLUMN};
+
         // Reject timestamps outside the signed-nanosecond range so they can
         // never silently persist as epoch/null downstream.
         for label in [
@@ -190,15 +216,35 @@ impl Span {
                 event.time_unix_nano
             );
         }
-        let mut attributes = crate::models::key_values_to_map(&otlp_span.attributes);
+        let (mut attributes, truncated_span_attrs) = if provenance.is_observation() {
+            crate::ingest::normalize::decode_otlp_key_values_bounded(
+                &otlp_span.attributes,
+                budgets::RAW_DECODE_MAX_ATTRIBUTES,
+                budgets::RAW_DECODE_MAX_VALUE_BYTES,
+            )
+        } else {
+            (
+                crate::models::key_values_to_map(&otlp_span.attributes),
+                std::collections::HashSet::new(),
+            )
+        };
+        // Strip spoofed caller `ingest_provenance` attribute unconditionally.
+        attributes.retain(|k, _| !k.eq_ignore_ascii_case(INGEST_PROVENANCE_COLUMN));
+        let mut clean_resource_attributes = resource_attributes.clone();
+        clean_resource_attributes.retain(|k, _| !k.eq_ignore_ascii_case(INGEST_PROVENANCE_COLUMN));
+
         let canonical = canonicalize_multi_standard_llm_attributes(
             &otlp_span.name,
             &mut attributes,
-            resource_attributes,
+            &clean_resource_attributes,
         );
 
-        let events = otlp_span
-            .events
+        let raw_events = if provenance.is_observation() {
+            &otlp_span.events[..otlp_span.events.len().min(budgets::RAW_DECODE_MAX_EVENTS)]
+        } else {
+            &otlp_span.events[..]
+        };
+        let events = raw_events
             .iter()
             .map(|event| {
                 let event_timestamp = if event.time_unix_nano > 0 {
@@ -211,10 +257,29 @@ impl Span {
                     chrono::Utc::now()
                 };
 
+                let mut ev_attrs = if provenance.is_observation() {
+                    let (mut decoded, truncated_ev) =
+                        crate::ingest::normalize::decode_otlp_key_values_bounded(
+                            &event.attributes,
+                            budgets::RAW_DECODE_MAX_ATTRIBUTES,
+                            budgets::RAW_DECODE_MAX_VALUE_BYTES,
+                        );
+                    if !truncated_ev.is_empty() {
+                        decoded.insert(
+                            status_keys::PAYLOAD_TRUNCATED.to_string(),
+                            "true".to_string(),
+                        );
+                    }
+                    decoded
+                } else {
+                    crate::models::key_values_to_map(&event.attributes)
+                };
+                ev_attrs.retain(|k, _| !k.eq_ignore_ascii_case(INGEST_PROVENANCE_COLUMN));
+
                 SpanEvent {
                     name: event.name.clone(),
                     timestamp: event_timestamp,
-                    attributes: crate::models::key_values_to_map(&event.attributes),
+                    attributes: ev_attrs,
                 }
             })
             .collect();
@@ -249,16 +314,16 @@ impl Span {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         };
-        let app_id = non_empty(resource_attributes.get("sp.app.id"))
-            .or_else(|| non_empty(resource_attributes.get("sp_app_id")))
+        let app_id = non_empty(clean_resource_attributes.get("sp.app.id"))
+            .or_else(|| non_empty(clean_resource_attributes.get("sp_app_id")))
             .or_else(|| non_empty(attributes.get("sp_app_id")))
             .or_else(|| non_empty(attributes.get("sp.app.id")))
-            .or_else(|| non_empty(resource_attributes.get("service.name")))
-            .or_else(|| non_empty(resource_attributes.get("service_name")))
+            .or_else(|| non_empty(clean_resource_attributes.get("service.name")))
+            .or_else(|| non_empty(clean_resource_attributes.get("service_name")))
             .or_else(|| non_empty(attributes.get("service.name")))
             .or_else(|| non_empty(attributes.get("service_name")))
-            .or_else(|| non_empty(resource_attributes.get("appId")))
-            .or_else(|| non_empty(resource_attributes.get("app_id")))
+            .or_else(|| non_empty(clean_resource_attributes.get("appId")))
+            .or_else(|| non_empty(clean_resource_attributes.get("app_id")))
             .or_else(|| non_empty(attributes.get("appId")))
             .or_else(|| non_empty(attributes.get("app_id")))
             .unwrap_or_else(|| "unknown".to_string());
@@ -277,8 +342,8 @@ impl Span {
                 Some(hex::encode(&otlp_span.parent_span_id))
             },
             app_id,
-            organization_id: resource_attributes.get("sp.organization.id").cloned(),
-            workspace_id: resource_attributes.get("sp.tenant.id").cloned(),
+            organization_id: clean_resource_attributes.get("sp.organization.id").cloned(),
+            workspace_id: clean_resource_attributes.get("sp.tenant.id").cloned(),
             agent_id: None,
             agent_name: canonical.agent_name,
             message_type: otlp_span.name.clone(),
@@ -286,9 +351,9 @@ impl Span {
             timestamp,
             end_timestamp,
             attributes,
-            resource_attributes: resource_attributes.clone(),
+            resource_attributes: clean_resource_attributes,
             events,
-            // HTTP fields will be populated by extract_http_data_from_events()
+            // HTTP fields will be populated by extract_http_data_from_events() (and refined in Step 3-4)
             http_request_method: None,
             http_request_path: None,
             http_request_headers: None,
@@ -296,6 +361,7 @@ impl Span {
             http_response_status_code: None,
             http_response_headers: None,
             http_response_body: None,
+            ingest_provenance: provenance,
             status_code: otlp_span
                 .status
                 .as_ref()
@@ -312,36 +378,34 @@ impl Span {
         // Extract HTTP data from span events and attributes
         span.extract_http_data_from_events();
 
-        Ok(span)
+        Ok((span, truncated_span_attrs))
     }
 
     /// Extract resource attributes from OTLP ResourceSpans
     pub fn extract_resource_attributes(
         resource_spans: &opentelemetry_proto::tonic::trace::v1::ResourceSpans,
     ) -> HashMap<String, String> {
-        match &resource_spans.resource {
+        let mut map = match &resource_spans.resource {
             Some(resource) => crate::models::key_values_to_map(&resource.attributes),
             None => HashMap::new(),
-        }
+        };
+        map.retain(|k, _| !k.eq_ignore_ascii_case(crate::payload_policy::INGEST_PROVENANCE_COLUMN));
+        map
     }
 
-    /// Extract HTTP data from span events
-    /// Looks for `http.request` / `http.response` events and span-attribute fallbacks.
-    /// Request/response bodies accept the proxy/SDK keys (`http.request.body`, `http.response.body`)
-    /// and the OBI eBPF convention (`http.request.body.content`, `http.response.body.content`);
-    /// when both are present, the shorter legacy keys win.
-    fn extract_http_data_from_events(&mut self) {
+    /// Extract HTTP data from span events and attribute aliases (all 8 shared HTTP body aliases).
+    pub(crate) fn extract_http_data_from_events(&mut self) {
+        use crate::payload_policy::PayloadPolicy;
+
         // Find http.request event
         if let Some(request_event) = self.events.iter().find(|e| e.name == "http.request") {
             self.http_request_headers = request_event
                 .attributes
                 .get("http.request.headers")
                 .cloned();
-            self.http_request_body = request_event
-                .attributes
-                .get("http.request.body")
-                .or_else(|| request_event.attributes.get("http.request.body.content"))
-                .cloned();
+            self.http_request_body = PayloadPolicy::HTTP_REQUEST_BODY_ALIASES
+                .iter()
+                .find_map(|alias| request_event.attributes.get(*alias).cloned());
         }
 
         // Find http.response event
@@ -350,11 +414,9 @@ impl Span {
                 .attributes
                 .get("http.response.headers")
                 .cloned();
-            self.http_response_body = response_event
-                .attributes
-                .get("http.response.body")
-                .or_else(|| response_event.attributes.get("http.response.body.content"))
-                .cloned();
+            self.http_response_body = PayloadPolicy::HTTP_RESPONSE_BODY_ALIASES
+                .iter()
+                .find_map(|alias| response_event.attributes.get(*alias).cloned());
         }
 
         // Fall back to span attributes when events do not carry HTTP payload fields.
@@ -362,21 +424,17 @@ impl Span {
             self.http_request_headers = self.attributes.get("http.request.headers").cloned();
         }
         if self.http_request_body.is_none() {
-            self.http_request_body = self
-                .attributes
-                .get("http.request.body")
-                .or_else(|| self.attributes.get("http.request.body.content"))
-                .cloned();
+            self.http_request_body = PayloadPolicy::HTTP_REQUEST_BODY_ALIASES
+                .iter()
+                .find_map(|alias| self.attributes.get(*alias).cloned());
         }
         if self.http_response_headers.is_none() {
             self.http_response_headers = self.attributes.get("http.response.headers").cloned();
         }
         if self.http_response_body.is_none() {
-            self.http_response_body = self
-                .attributes
-                .get("http.response.body")
-                .or_else(|| self.attributes.get("http.response.body.content"))
-                .cloned();
+            self.http_response_body = PayloadPolicy::HTTP_RESPONSE_BODY_ALIASES
+                .iter()
+                .find_map(|alias| self.attributes.get(*alias).cloned());
         }
 
         // Extract standard HTTP attributes from span attributes
@@ -601,17 +659,86 @@ pub fn is_recording_span(span: &Span) -> bool {
         .is_some_and(|v| v.trim() == "recording")
 }
 
-/// Spec B §5.4 3-state mixed-fleet observation isolation (`SB-P0-01`).
+/// Unified §1.2 `isObservationVisible` predicate (fail-closed across all observation readers &
+/// materializers).
 ///
-/// Pure observation spans (`sp.obs.mode` absent) and legacy recording spans
-/// (`sp.obs.mode` absent or exact `"legacy"`) are visible to observation views;
-/// Phase 2 `direct_obs`, `obs_disabled`, empty, case-variant, or unknown
-/// non-legacy recording modes are strictly excluded fail-closed.
+/// A span is observation-visible iff:
+/// 1. `sp.obs.mode` is absent or exact `"legacy"` (checked on both Span and Resource attributes), AND
+/// 2. No replay ID is non-empty across all 6 replay ID keys (Span/Resource/promoted carrier), AND
+/// 3. No replay environment equals `2` across all 4 replay env keys (Span/Resource/promoted carrier), AND
+/// 4. No replay mode (`sp.mode` OR `sp_mode`, trimmed & case-insensitive) is in `{"replay", "full-replay"}`
+///    across both Span and Resource attributes.
 pub fn is_observation_visible_span(span: &Span) -> bool {
-    match span.attributes.get("sp.obs.mode") {
-        None => true,
-        Some(mode) => mode == "legacy",
+    use crate::payload_policy::visibility;
+
+    // 1) sp.obs.mode must be absent or exact "legacy".
+    if let Some(mode) = span.attributes.get(visibility::OBS_MODE_KEY) {
+        if mode != visibility::OBS_MODE_ALLOWED_VISIBLE {
+            return false;
+        }
     }
+    if let Some(mode) = span.resource_attributes.get(visibility::OBS_MODE_KEY) {
+        if mode != visibility::OBS_MODE_ALLOWED_VISIBLE {
+            return false;
+        }
+    }
+
+    // 2) Replay ID keys (all 6) on Span, Resource, or promoted carrier.
+    for key in visibility::REPLAY_ID_KEYS {
+        if span
+            .attributes
+            .get(*key)
+            .is_some_and(|v| !v.trim().is_empty())
+            || span
+                .resource_attributes
+                .get(*key)
+                .is_some_and(|v| !v.trim().is_empty())
+        {
+            return false;
+        }
+    }
+    let promoted_replay_id = format!("{RESERVED_PROMOTED_ATTRIBUTE_PREFIX}record_replay_id");
+    if span
+        .attributes
+        .get(&promoted_replay_id)
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return false;
+    }
+
+    // 3) Replay environment == 2 (all 4 keys) on Span, Resource, or promoted carrier.
+    for key in visibility::REPLAY_ENVIRONMENT_KEYS {
+        if span.attributes.get(*key).is_some_and(|v| v.trim() == "2")
+            || span
+                .resource_attributes
+                .get(*key)
+                .is_some_and(|v| v.trim() == "2")
+        {
+            return false;
+        }
+    }
+    let promoted_env = format!("{RESERVED_PROMOTED_ATTRIBUTE_PREFIX}record_environment");
+    if span
+        .attributes
+        .get(&promoted_env)
+        .is_some_and(|v| v.trim() == "2")
+    {
+        return false;
+    }
+
+    // 4) Replay mode (BOTH `sp.mode` and `sp_mode`, trimmed case-insensitive) IN ('replay', 'full-replay').
+    for key in visibility::REPLAY_MODE_KEYS {
+        for map in [&span.attributes, &span.resource_attributes] {
+            if let Some(raw) = map.get(*key) {
+                let norm = raw.trim().to_ascii_lowercase();
+                if visibility::REPLAY_MODE_VALUES.contains(&norm.as_str()) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    true
 }
 
 fn recording_span_session_id(span: &Span) -> Option<String> {
@@ -942,6 +1069,7 @@ mod tests {
             http_response_status_code: None,
             http_response_headers: None,
             http_response_body: None,
+            ingest_provenance: crate::payload_policy::IngestProvenance::Observation,
         }
     }
 
@@ -1959,8 +2087,10 @@ mod tests {
         slice_baggage_span.span_id = "02".to_string();
         slice_baggage_span.attributes.insert(
             "http.request.header.baggage".to_string(),
-            r#"sp.json:["other=1","sp.session.id=sess%3Aslice+ok;ttl=30,session.id=fallback"]"#
-                .to_string(),
+            format!(
+                r#"{}["other=1","sp.session.id=sess%3Aslice+ok;ttl=30,session.id=fallback"]"#,
+                crate::models::NESTED_JSON_PREFIX
+            ),
         );
 
         let mut headers_baggage_span = base_span();
@@ -1969,7 +2099,10 @@ mod tests {
         headers_baggage_span.span_id = "03".to_string();
         headers_baggage_span.attributes.insert(
             "http.request.headers".to_string(),
-            r#"sp.json:{"Baggage":["foo=bar","session.id=sess-from-json;p=1"]}"#.to_string(),
+            format!(
+                r#"{}{{"Baggage":["foo=bar","session.id=sess-from-json;p=1"]}}"#,
+                crate::models::NESTED_JSON_PREFIX
+            ),
         );
 
         let mut event_baggage_span = base_span();

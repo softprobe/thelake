@@ -1046,6 +1046,7 @@ fn sample_span(counter: u64) -> Span {
         http_response_status_code: Some(http_status),
         http_response_headers: None,
         http_response_body: None,
+        ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
     }
 }
 

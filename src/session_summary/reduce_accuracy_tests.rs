@@ -147,12 +147,16 @@ fn run_reduce(conn: &Connection, session_ids: &[&str], from_secs: i64, to_secs: 
     let sql = compile_session_summary_reduce_sql("traces", &ids, from, to).expect("sql");
     let lower = sql.to_lowercase();
     let stripped = lower.replace(
-        "coalesce(cast(attributes['sp.obs.mode'] as varchar), 'legacy') = 'legacy'",
+        &crate::sql::MIXED_FLEET_OBS_ISOLATION_SQL.to_lowercase(),
         "",
     );
     assert!(
         !stripped.contains("attributes"),
-        "reduce SQL must not touch attributes outside sp.obs.mode isolation: {sql}"
+        "reduce SQL must not touch attributes outside unified §1.2 isObservationVisible isolation: {sql}"
+    );
+    assert!(
+        !lower.contains("events"),
+        "reduce SQL must never read events: {sql}"
     );
     let mut stmt = conn.prepare(&sql).expect("prepare");
     stmt.query_map([], |row| {

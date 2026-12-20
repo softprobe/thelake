@@ -51,6 +51,7 @@ async fn strict_trace_union_shape_ducklake_contract() {
         http_response_status_code: Some(201),
         http_response_headers: Some(r#"{"X-Resp":"ok"}"#.to_string()),
         http_response_body: None,
+        ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
         status_code: None,
         status_message: None,
     };
@@ -139,6 +140,7 @@ async fn strict_session_correlates_traces_and_logs() {
         http_response_status_code: None,
         http_response_headers: None,
         http_response_body: None,
+        ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
         status_code: None,
         status_message: None,
     };

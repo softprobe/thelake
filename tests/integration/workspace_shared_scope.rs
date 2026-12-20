@@ -77,6 +77,7 @@ fn span(workspace_id: &str, trace_id: &str, session_id: &str) -> Span {
         http_response_status_code: None,
         http_response_headers: None,
         http_response_body: None,
+        ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
     }
 }
 

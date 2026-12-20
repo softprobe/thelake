@@ -1164,25 +1164,62 @@ LIMIT 1;"#
         Ok(spec_id)
     }
 
+    async fn load_active_telemetry_manifests_tx(
+        tx: &deadpool_postgres::Transaction<'_>,
+        metadata_schema: &str,
+    ) -> Result<Vec<TelemetryColumnsManifest>> {
+        let schema = metadata_schema.replace('"', "\"\"");
+        let rows = tx
+            .query(
+                &include_str!("sql/schema/promotion_specs_load_active_telemetry.sql")
+                    .replace("{{schema}}", &schema),
+                &[],
+            )
+            .await?;
+        let mut manifests = Vec::new();
+        for row in rows {
+            let spec_id: String = row.get(0);
+            let manifest_json: String = row.get(1);
+            if let Some(manifest) =
+                crate::promotion::telemetry_manifest_from_row(&spec_id, &manifest_json)
+                    .map_err(map_spec_load_error)?
+            {
+                manifests.push(manifest);
+            }
+        }
+        Ok(manifests)
+    }
+
     /// Apply telemetry DDL and activation through the shared lifecycle under a Postgres lock.
+    ///
+    /// Preserves compatible existing custom workspace promotions for the same target table family
+    /// before executing pre-activation `DESCRIBE` checks and DDL (§4.1.A Step 5).
     pub(crate) async fn apply_telemetry_promotion_guarded<F, Fut>(
         &self,
         metadata_schema: &str,
-        manifest_yaml: &str,
+        spec: &TelemetryColumnsManifest,
         target_tables: &[String],
         apply_ddl: F,
     ) -> Result<String>
     where
-        F: FnOnce() -> Fut,
+        F: FnOnce(TelemetryColumnsManifest) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
         Self::lock_promotion_tx(&tx, metadata_schema, "telemetry_columns").await?;
-        let activation = telemetry_spec_activation(manifest_yaml, target_tables);
-        let spec_id = run_telemetry_apply(apply_ddl, || async {
-            Self::activate_spec_tx(&tx, metadata_schema, manifest_yaml, &activation).await
-        })
+        let existing = Self::load_active_telemetry_manifests_tx(&tx, metadata_schema).await?;
+        let merged = crate::promotion::merge_telemetry_promotion_preserving_custom(&existing, spec)
+            .map_err(anyhow::Error::new)?;
+        let merged_yaml = crate::promotion::telemetry_columns_manifest_to_yaml(&merged);
+        let activation = telemetry_spec_activation(&merged_yaml, target_tables);
+        let merged_for_ddl = merged.clone();
+        let spec_id = run_telemetry_apply(
+            || apply_ddl(merged_for_ddl),
+            || async {
+                Self::activate_spec_tx(&tx, metadata_schema, &merged_yaml, &activation).await
+            },
+        )
         .await?;
         tx.commit().await?;
         Ok(spec_id)
