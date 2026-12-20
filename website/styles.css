@@ -706,6 +706,232 @@ a:hover {
   white-space: pre;
 }
 
+.cta-inline {
+  margin-top: 0;
+  opacity: 1;
+  transform: none;
+  animation: none;
+}
+
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.9rem;
+  margin: clamp(2rem, 4.5vw, 3rem) 0 0;
+  opacity: 0;
+  transform: translateY(16px);
+  animation: rise 0.9s var(--ease) 0.42s forwards;
+}
+
+.kpi-card {
+  margin: 0;
+  padding: 1.15rem 1.2rem;
+  border-radius: 16px;
+  border: 1px solid color-mix(in srgb, var(--ink) 10%, var(--line));
+  background: color-mix(in srgb, var(--white) 90%, transparent);
+  backdrop-filter: blur(6px);
+}
+
+.kpi-card dt {
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.kpi-card dd {
+  margin: 0.4rem 0 0.35rem;
+  font-size: clamp(1.65rem, 3vw, 2.2rem);
+  font-weight: 700;
+  letter-spacing: -0.045em;
+  line-height: 1.05;
+  color: var(--ink);
+}
+
+.kpi-card p {
+  margin: 0;
+  font-size: 0.88rem;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.bench-figure {
+  margin: 2.25rem 0 0;
+  padding: 1rem;
+  border-radius: 18px;
+  border: 1px solid var(--line);
+  background: var(--white);
+}
+
+.bench-figure-secondary {
+  margin-top: 2rem;
+}
+
+.bench-figure img {
+  width: 100%;
+  height: auto;
+  border-radius: 10px;
+}
+
+.bench-figure figcaption {
+  margin-top: 0.85rem;
+  font-size: 0.92rem;
+  color: var(--muted);
+}
+
+.table-wrapper {
+  margin-top: 2rem;
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(520px, 80vh);
+  container-type: inline-size;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--white);
+}
+
+.table-wrapper:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.bench-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.92rem;
+  font-variant-numeric: tabular-nums;
+  --label-2: "HTTP ingest (30s)";
+  --label-3: "Parquet flush (30s)";
+  --label-4: "Sessions / sec";
+  --label-5: "Zstd ratio";
+  --label-6: "Catalog register p50";
+  --label-7: "Warm 2.5 MiB read";
+  --label-8: "PG peak CPU";
+}
+
+.bench-table caption {
+  padding: 0.9rem 1.1rem;
+  text-align: left;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--muted);
+  border-bottom: 1px solid var(--line);
+  background: var(--paper);
+}
+
+.bench-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+}
+
+.bench-table thead th {
+  padding: 0.8rem 0.95rem;
+  text-align: left;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--muted);
+  background: var(--paper-2);
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+
+.bench-table tbody th,
+.bench-table tbody td {
+  padding: 0.8rem 0.95rem;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+
+.bench-table tbody th {
+  position: sticky;
+  inset-inline-start: 0;
+  text-align: left;
+  font-weight: 600;
+  color: var(--ink);
+  background: var(--white);
+}
+
+.bench-table tbody tr:last-child th,
+.bench-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.bench-table tbody tr.row-highlight th,
+.bench-table tbody tr.row-highlight td {
+  background: color-mix(in srgb, var(--accent) 10%, var(--white));
+}
+
+@container (width < 640px) {
+  .bench-table,
+  .bench-table thead,
+  .bench-table tbody,
+  .bench-table tr,
+  .bench-table th,
+  .bench-table td {
+    display: block;
+  }
+
+  .bench-table thead {
+    display: none;
+  }
+
+  .bench-table tbody tr {
+    margin: 0.75rem;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+
+  .bench-table tbody th {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    background: var(--paper-2);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .bench-table tbody td {
+    display: flex;
+    justify-content: space-between;
+    gap: 1rem;
+    white-space: normal;
+  }
+
+  .bench-table tbody td::before {
+    font-family: var(--mono);
+    font-size: 0.78rem;
+    color: var(--muted);
+  }
+
+  .bench-table td:nth-child(2)::before { content: var(--label-2) ": "; }
+  .bench-table td:nth-child(3)::before { content: var(--label-3) ": "; }
+  .bench-table td:nth-child(4)::before { content: var(--label-4) ": "; }
+  .bench-table td:nth-child(5)::before { content: var(--label-5) ": "; }
+  .bench-table td:nth-child(6)::before { content: var(--label-6) ": "; }
+  .bench-table td:nth-child(7)::before { content: var(--label-7) ": "; }
+  .bench-table td:nth-child(8)::before { content: var(--label-8) ": "; }
+}
+
+@media (max-width: 900px) {
+  .kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 520px) {
+  .kpi-strip {
+    grid-template-columns: 1fr;
+  }
+}
+
 .foot {
   padding: 2.5rem 0 3rem;
   border-top: 1px solid var(--line);
@@ -811,6 +1037,7 @@ a:hover {
   .slogan,
   .lede,
   .cta,
+  .kpi-strip,
   .hero-visual,
   .hero::before,
   .reveal {

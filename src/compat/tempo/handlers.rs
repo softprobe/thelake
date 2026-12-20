@@ -32,10 +32,11 @@ async fn backend_for(
             format!("workspace engine unavailable: {err}"),
         )
     })?;
-    Ok(DuckLakeTraceBackend::with_tag_index(
-        ws.query().clone(),
-        ws.tag_index_reader(),
-    ))
+    let backend = match ws.tag_index_reader() {
+        Some(tag_index) => DuckLakeTraceBackend::with_tag_index(ws.query().clone(), tag_index),
+        None => DuckLakeTraceBackend::new(ws.query().clone()),
+    };
+    Ok(backend)
 }
 
 fn compat_workspace_context(

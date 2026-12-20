@@ -3,9 +3,10 @@
 //! Steady-state list path: no DuckLake scan. Filters use typed summary columns.
 //! Postgres stores event-time bounds as signed epoch nanoseconds.
 
-use crate::session_summary::list_query::{SessionOrderBy, SessionSearchRequest, SortDirection};
+use crate::session_summary::list_query::{
+    validate_session_search, SessionOrderBy, SessionSearchRequest,
+};
 use crate::sql::literal::sql_string_literal;
-use crate::sql::paging::decode_cursor;
 
 const WINDOW_LOOKUP_SQL: &str = include_str!("window_lookup.sql");
 
@@ -49,13 +50,11 @@ pub fn compile_session_summary_list_sql_for_workspace(
     request: &SessionSearchRequest,
     limit: usize,
 ) -> Result<String, String> {
-    if request.from > request.to {
-        return Err("`from` must be <= `to`".to_string());
-    }
+    let validated = validate_session_search(request)?;
 
     let mut predicates = vec![
-        format!("start_time_ns >= {}", timestamp_ns(&request.from)?),
-        format!("start_time_ns <= {}", timestamp_ns(&request.to)?),
+        format!("start_time_ns >= {}", validated.from_ns),
+        format!("start_time_ns <= {}", validated.to_ns),
     ];
     if let Some(workspace_id) = workspace_id {
         predicates.insert(
@@ -70,32 +69,18 @@ pub fn compile_session_summary_list_sql_for_workspace(
         predicates.push("error_count = 0".to_string());
     }
 
-    if let Some(agent) = request
-        .agent_name
-        .as_deref()
-        .filter(|v| !v.trim().is_empty())
-    {
-        predicates.push(format!("agent_name = {}", sql_string_literal(agent.trim())));
+    if let Some(agent) = validated.agent_name.as_deref() {
+        predicates.push(format!("agent_name = {}", sql_string_literal(agent)));
     }
-    if let Some(user_id) = request.user_id.as_deref().filter(|v| !v.trim().is_empty()) {
-        predicates.push(format!("user_id = {}", sql_string_literal(user_id.trim())));
+    if let Some(user_id) = validated.user_id.as_deref() {
+        predicates.push(format!("user_id = {}", sql_string_literal(user_id)));
     }
-    if let Some(model) = request
-        .model_name
-        .as_deref()
-        .filter(|v| !v.trim().is_empty())
-    {
-        predicates.push(format!("model_name = {}", sql_string_literal(model.trim())));
+    if let Some(model) = validated.model_name.as_deref() {
+        predicates.push(format!("model_name = {}", sql_string_literal(model)));
     }
 
-    if let Some(cursor) = request.cursor.as_deref().filter(|v| !v.is_empty()) {
-        if request.order_by != SessionOrderBy::StartTime {
-            return Err("`cursor` is only supported with order_by=start_time".to_string());
-        }
-        if request.order != SortDirection::Desc {
-            return Err("`cursor` is only supported with order=desc".to_string());
-        }
-        predicates.push(pg_cursor_predicate(cursor, "start_time_ns", "session_id")?);
+    if let Some((ts, ref id)) = validated.cursor {
+        predicates.push(pg_cursor_predicate(ts, id, "start_time_ns", "session_id"));
     }
 
     let direction = request.order.as_sql();
@@ -148,25 +133,18 @@ pub fn compile_session_summary_list_sql_for_workspace(
     ))
 }
 
-fn timestamp_ns(value: &chrono::DateTime<chrono::Utc>) -> Result<i64, String> {
-    value
-        .timestamp_nanos_opt()
-        .ok_or_else(|| "timestamp is outside signed nanosecond range".to_string())
-}
-
 /// Keyset cursor uses the same exact epoch-ns representation as the summary.
-fn pg_cursor_predicate(cursor: &str, timestamp_col: &str, id_col: &str) -> Result<String, String> {
-    let decoded = decode_cursor(cursor)?;
-    let ts = timestamp_ns(&decoded.t)?;
-    Ok(format!(
+fn pg_cursor_predicate(ts: i64, id: &str, timestamp_col: &str, id_col: &str) -> String {
+    format!(
         "({timestamp_col} < {ts} OR ({timestamp_col} = {ts} AND {id_col} < {id}))",
-        id = sql_string_literal(&decoded.id),
-    ))
+        id = sql_string_literal(id),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session_summary::list_query::SortDirection;
     use chrono::{TimeZone, Utc};
 
     fn base_request() -> SessionSearchRequest {

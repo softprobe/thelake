@@ -724,7 +724,7 @@ fn span_status_code_sql() -> String {
     )
 }
 
-fn persisted_status_code_numeric_sql(value: &str) -> String {
+pub(crate) fn persisted_status_code_numeric_sql(value: &str) -> String {
     // R9 P2-08: Reuse the exact 25-codepoint Rust `str::trim()` SQL helper (`sql_trim_ws`) and
     // require ASCII characters before `UPPER(...)` so `"\tError\n"` -> 2 and `"unſet"` -> NULL
     // match Rust `canonical_status_code` 100% identically!

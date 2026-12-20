@@ -13,8 +13,18 @@ use opentelemetry_proto::tonic::collector::trace::v1::{
     ExportTraceServiceRequest, ExportTraceServiceResponse,
 };
 use prost::Message;
+use tonic::codec::CompressionEncoding;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
+
+/// Optional pre-ingest validator executed on the decoded OTLP/gRPC [`ExportTraceServiceRequest`]
+/// before [`process_traces_with_baggage`]. Allows embedding hosts (e.g. Blackbox) to enforce
+/// identical observation reserved-attribute guards and promotion readiness across HTTP and gRPC.
+pub type OtlpTracePreIngestHook = std::sync::Arc<
+    dyn Fn(&ExportTraceServiceRequest, &tonic::metadata::MetadataMap) -> Result<(), Status>
+        + Send
+        + Sync,
+>;
 
 /// gRPC [`TraceService`] implementation; exposed for `integration-e2e` tests that assert OTLP/gRPC parity with HTTP ingest.
 pub struct GrpcTraceService {
@@ -27,37 +37,74 @@ impl TraceService for GrpcTraceService {
         &self,
         request: Request<ExportTraceServiceRequest>,
     ) -> Result<Response<ExportTraceServiceResponse>, Status> {
-        let metadata = request.metadata().clone();
-        let inner = request.into_inner();
-        let body_size = inner.encoded_len();
-        let baggage_headers: Vec<String> = metadata
-            .get_all("baggage")
-            .iter()
-            .filter_map(|v| v.to_str().ok().map(str::to_owned))
-            .collect();
+        export_traces(&self.state, None, None, request).await
+    }
+}
 
-        let auth = extract_grpc_workspace_auth(&self.state, &metadata).await?;
-        process_traces_with_baggage(
-            self.state.clone(),
-            inner,
-            body_size,
-            Some(auth),
-            &baggage_headers,
-            crate::payload_policy::IngestProvenance::Observation,
+struct HookedTraceService {
+    state: AppState,
+    local_auth: Option<crate::authn::WorkspaceAuth>,
+    pre_ingest: Option<OtlpTracePreIngestHook>,
+}
+
+#[tonic::async_trait]
+impl TraceService for HookedTraceService {
+    async fn export(
+        &self,
+        request: Request<ExportTraceServiceRequest>,
+    ) -> Result<Response<ExportTraceServiceResponse>, Status> {
+        export_traces(
+            &self.state,
+            self.local_auth.as_ref(),
+            self.pre_ingest.as_ref(),
+            request,
         )
         .await
-        .map_err(|e| {
-            if let Some(val_err) = e.downcast_ref::<crate::models::span::SpanValidationError>() {
-                return Status::invalid_argument(val_err.to_string());
-            }
-            let msg = e.to_string();
-            if msg.contains("payload exceeds") || msg.contains("max_spans_per_request") {
-                return Status::resource_exhausted(msg);
-            }
-            Status::unavailable(msg)
-        })?;
-        Ok(Response::new(ExportTraceServiceResponse::default()))
     }
+}
+
+async fn export_traces(
+    state: &AppState,
+    local_auth: Option<&crate::authn::WorkspaceAuth>,
+    pre_ingest: Option<&OtlpTracePreIngestHook>,
+    request: Request<ExportTraceServiceRequest>,
+) -> Result<Response<ExportTraceServiceResponse>, Status> {
+    let metadata = request.metadata().clone();
+    let inner = request.into_inner();
+    let body_size = inner.encoded_len();
+    let baggage_headers: Vec<String> = metadata
+        .get_all("baggage")
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(str::to_owned))
+        .collect();
+
+    let auth = match local_auth {
+        Some(auth) => auth.clone(),
+        None => extract_grpc_workspace_auth(state, &metadata).await?,
+    };
+    if let Some(hook) = pre_ingest {
+        hook(&inner, &metadata)?;
+    }
+    process_traces_with_baggage(
+        state.clone(),
+        inner,
+        body_size,
+        Some(auth),
+        &baggage_headers,
+        crate::payload_policy::IngestProvenance::Observation,
+    )
+    .await
+    .map_err(|e| {
+        if let Some(val_err) = e.downcast_ref::<crate::models::span::SpanValidationError>() {
+            return Status::invalid_argument(val_err.to_string());
+        }
+        let msg = e.to_string();
+        if msg.contains("payload exceeds") || msg.contains("max_spans_per_request") {
+            return Status::resource_exhausted(msg);
+        }
+        Status::unavailable(msg)
+    })?;
+    Ok(Response::new(ExportTraceServiceResponse::default()))
 }
 
 #[allow(clippy::result_large_err)]
@@ -154,6 +201,10 @@ fn verify_grpc_assertion_auth(raw: &str) -> Result<crate::authn::WorkspaceAuth, 
     })
 }
 
+fn grpc_trace_service<T: TraceService>(service: T) -> TraceServiceServer<T> {
+    TraceServiceServer::new(service).accept_compressed(CompressionEncoding::Gzip)
+}
+
 pub async fn run_trace_grpc_server(
     addr: std::net::SocketAddr,
     state: AppState,
@@ -169,13 +220,60 @@ pub async fn run_trace_grpc_server_with_shutdown<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    run_trace_grpc_server_with_hook(addr, state, None, shutdown).await
+}
+
+/// Serve authenticated OTLP/gRPC with an optional pre-ingest observation validator hook.
+pub async fn run_trace_grpc_server_with_hook<F>(
+    addr: std::net::SocketAddr,
+    state: AppState,
+    pre_ingest: Option<OtlpTracePreIngestHook>,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     if state.workspaces.control_plane().is_none() {
         anyhow::bail!("gRPC ingest requires control-plane runtime");
     }
-    let svc = GrpcTraceService { state };
+    let svc = HookedTraceService {
+        state,
+        local_auth: None,
+        pre_ingest,
+    };
     Server::builder()
-        .add_service(TraceServiceServer::new(svc))
+        .add_service(grpc_trace_service(svc))
         .serve_with_shutdown(addr, shutdown)
+        .await?;
+    Ok(())
+}
+
+/// Serve OTLP/gRPC for a single local workspace on a prebound listener.
+pub async fn run_trace_grpc_server_local(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+    auth: crate::authn::WorkspaceAuth,
+) -> anyhow::Result<()> {
+    run_trace_grpc_server_local_with_hook(listener, state, auth, None).await
+}
+
+/// Serve OTLP/gRPC for a single local workspace on a prebound listener with an optional
+/// pre-ingest observation validator hook.
+pub async fn run_trace_grpc_server_local_with_hook(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+    auth: crate::authn::WorkspaceAuth,
+    pre_ingest: Option<OtlpTracePreIngestHook>,
+) -> anyhow::Result<()> {
+    let incoming = tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));
+    let svc = HookedTraceService {
+        state,
+        local_auth: Some(auth),
+        pre_ingest,
+    };
+    Server::builder()
+        .add_service(grpc_trace_service(svc))
+        .serve_with_incoming(incoming)
         .await?;
     Ok(())
 }
@@ -299,9 +397,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grpc_export_forwards_baggage_metadata_and_rejects_invalid_recording() {
+    async fn grpc_server_accepts_gzip_and_forwards_baggage_metadata_and_rejects_invalid_recording()
+    {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
         use hmac::{Hmac, Mac};
+        use opentelemetry_proto::tonic::collector::trace::v1::trace_service_client::TraceServiceClient;
         use opentelemetry_proto::tonic::common::v1::{any_value, AnyValue, KeyValue};
         use opentelemetry_proto::tonic::resource::v1::Resource;
         use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span as OtlpSpan};
@@ -348,9 +448,21 @@ mod tests {
             })
             .await
             .expect("provision scope");
-        let svc = GrpcTraceService {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tonic::transport::server::TcpIncoming::from(listener);
+        let service = grpc_trace_service(GrpcTraceService {
             state: state.clone(),
-        };
+        });
+        let server = tokio::spawn(
+            Server::builder()
+                .add_service(service)
+                .serve_with_incoming(incoming),
+        );
+        let mut client = TraceServiceClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap()
+            .send_compressed(CompressionEncoding::Gzip);
 
         let trace_id = vec![0x91u8; 16];
         let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap() as u64;
@@ -388,9 +500,24 @@ mod tests {
             "other=1,sp.session.id=sess-grpc-hdr".parse().unwrap(),
         );
 
-        TraceService::export(&svc, req)
+        let mut oversized = req.get_ref().clone();
+        oversized.resource_spans[0].scope_spans[0].spans[0]
+            .attributes
+            .push(KeyValue {
+                key: "http.response.body".into(),
+                value: Some(AnyValue {
+                    value: Some(any_value::Value::StringValue("a".repeat(4 * 1024 * 1024))),
+                }),
+            });
+        let mut oversized_req = Request::new(oversized);
+        *oversized_req.metadata_mut() = req.metadata().clone();
+        let err = client
+            .export(oversized_req)
             .await
-            .expect("gRPC export with baggage");
+            .expect_err("oversized decoded export should fail");
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+
+        client.export(req).await.expect("gRPC export with baggage");
 
         let ws = state.workspace_for_id(ws_id).await.expect("workspace");
         ws.ingest().force_flush_spans().await.expect("flush");
@@ -460,11 +587,13 @@ mod tests {
         bad_rec_req
             .metadata_mut()
             .insert("baggage", "sp.session.id=sess-ignored".parse().unwrap());
-        let err = TraceService::export(&svc, bad_rec_req)
+        let err = client
+            .export(bad_rec_req)
             .await
             .expect_err("recording without span session.id must fail");
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
 
+        server.abort();
         match prev_secret {
             Some(v) => std::env::set_var("ASSERTION_HMAC_SECRET", v),
             None => std::env::remove_var("ASSERTION_HMAC_SECRET"),

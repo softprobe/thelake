@@ -2437,7 +2437,8 @@ CREATE TRIGGER trg_fail_catalog_register
         let err_msg = format!("{err_obj:#}");
         let err_dbg = format!("{err_obj:?}");
         assert!(
-            err_msg.contains("insert_data_file")
+            (err_msg.contains("direct catalog atomic commit CTE")
+                || err_msg.contains("insert_data_file"))
                 && err_dbg.contains("injected_catalog_commit_failure"),
             "expected failure specifically at PG catalog registration after Parquet upload, got display={err_msg} debug={err_dbg}"
         );

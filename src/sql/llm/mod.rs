@@ -10,6 +10,7 @@ pub use search::{
 use crate::session_summary::list_query::{SessionOrderBy, SessionSearchRequest, SortDirection};
 use crate::sql::literal::sql_string_literal;
 use crate::sql::paging::cursor_predicate;
+use crate::sql::tempo::persisted_status_code_numeric_sql;
 use crate::sql::QueryWindow;
 use crate::storage::schema::attribute_map::{
     attribute_map_as_json, attribute_map_try_cast, attribute_map_varchar, prefer_attr_try_cast,
@@ -364,6 +365,26 @@ pub fn compile_span_search_sql(request: &SpanSearchRequest) -> Result<String, St
     if let Some(trace_id) = &request.trace_id {
         identity.push(format!("trace_id = {}", sql_string_literal(trace_id)));
     }
+    if let Some(name) = &request.name {
+        identity.push(format!("message_type = {}", sql_string_literal(name)));
+    }
+    if let Some(service) = &request.service {
+        identity.push(format!(
+            "{} = {}",
+            expr_service_name(),
+            sql_string_literal(service)
+        ));
+    }
+    if let Some(status) = &request.status {
+        let status = crate::compat::tempo::traceql::canonical_status_code(status)
+            .filter(|code| (0..=2).contains(code))
+            .ok_or("status must be unset, ok, or error")?;
+        identity.push(format!(
+            "{} = {status}",
+            persisted_status_code_numeric_sql("UPPER(TRIM(status_code))")
+        ));
+    }
+    identity.push(exclude_recording_observation_sql());
 
     let cursor_suffix = match &request.cursor {
         Some(cursor) => format!(" AND {}", cursor_predicate(cursor, "timestamp", "span_id")?),
@@ -379,16 +400,17 @@ pub fn compile_span_search_sql(request: &SpanSearchRequest) -> Result<String, St
 
     Ok(window
         .scan_with_timestamp_filter("", |bound| {
+            // Insert request predicates after the fixed template fields.
             SPAN_SEARCH_SQL
                 .replace("{{projection}}", &projection)
-                .replace("{{identity_prefix}}", &identity_prefix)
                 .replace("{{timestamp_filter}}", bound)
                 .replace(
                     "{{obs_isolation_filter}}",
                     crate::sql::observation_visible_base_sql(),
                 )
-                .replace("{{cursor_suffix}}", &cursor_suffix)
                 .replace("{{fetch}}", &fetch)
+                .replacen("{{cursor_suffix}}", &cursor_suffix, 1)
+                .replacen("{{identity_prefix}}", &identity_prefix, 1)
         })
         .into_sql())
 }
@@ -556,8 +578,9 @@ fn session_score_window(
     QueryWindow::try_new(start, end)
 }
 
-/// Recording spans share `session_id` with LLM work but must not inflate
-/// session list / detail LLM aggregates or crowd out conversation traces.
+/// Rows stored with observation type `recording` share `session_id` with
+/// real work. Span lists, trace summaries, and session aggregates omit them.
+/// Read the screen recording with `GET /v1/sessions/{session_id}/recording`.
 fn exclude_recording_observation_sql() -> String {
     format!(
         "COALESCE({}, '') <> 'recording' AND {}",
@@ -895,6 +918,9 @@ mod tests {
             user_id: None,
             session_id: None,
             trace_id: None,
+            name: None,
+            service: None,
+            status: None,
             limit: Some(10),
             cursor: None,
         };
@@ -918,6 +944,15 @@ mod tests {
                 panic!("scope validation failed ({e}) for SQL: {}", q.as_str())
             });
         }
+        let telemetry_scope = crate::storage::ducklake::PhysicalScope::from_ducklake(
+            &crate::config::DuckLakeConfig {
+                metadata_schema: "telemetry".into(),
+                ..Default::default()
+            },
+        );
+        trusted
+            .validate_for_scope(&telemetry_scope)
+            .expect("span search accepts the telemetry metadata schema");
         assert_eq!(trusted.as_str(), compiled);
         assert!(trusted.as_str().contains("timestamp >="));
         assert!(trusted.as_str().contains("timestamp <="));
@@ -930,6 +965,60 @@ mod tests {
         conn.execute_batch(include_str!("../schema/scores.sql"))
             .expect("create scores");
         conn
+    }
+
+    #[test]
+    fn span_search_filters_before_cursor_pagination() {
+        let conn = open_duckdb_with_traces_and_scores();
+        conn.execute_batch(include_str!("test_span_search_seed.sql"))
+            .expect("seed spans");
+        let mut request = SpanSearchRequest {
+            from: Utc.with_ymd_and_hms(2026, 7, 18, 12, 0, 0).unwrap(),
+            to: Utc.with_ymd_and_hms(2026, 7, 18, 12, 1, 0).unwrap(),
+            span_types: vec![],
+            model_name: None,
+            user_id: None,
+            session_id: Some("trip".into()),
+            trace_id: Some("trace-1".into()),
+            name: Some("traveler's flight search".into()),
+            service: Some("travel-ota".into()),
+            status: Some("eRrOr".into()),
+            limit: Some(1),
+            cursor: None,
+        };
+        let span_ids = |request: &SpanSearchRequest| -> Vec<String> {
+            let query = search_spans(request).expect("approve span search");
+            conn.prepare(query.as_str())
+                .unwrap()
+                .query_map([], |row| row.get("span_id"))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(span_ids(&request), ["matching-2", "matching-1"]);
+        request.cursor = Some(crate::sql::paging::encode_cursor(
+            Utc.with_ymd_and_hms(2026, 7, 18, 12, 0, 1).unwrap(),
+            "matching-2",
+        ));
+        request.status = Some("STATUS_CODE_ERROR".into());
+        assert_eq!(span_ids(&request), ["matching-1"]);
+        request.name = Some("flight search".into());
+        assert!(span_ids(&request).is_empty());
+
+        conn.execute_batch(include_str!("test_span_search_recording_seed.sql"))
+            .expect("seed recording");
+        request.name = None;
+        request.service = None;
+        request.status = None;
+        request.trace_id = None;
+        request.cursor = None;
+        request.span_types.clear();
+        request.limit = Some(20);
+        let ids = span_ids(&request);
+        assert!(ids.iter().any(|id| id == "matching-1"), "{ids:?}");
+        assert!(!ids.iter().any(|id| id == "recording-batch"), "{ids:?}");
+        request.span_types = vec!["recording".into()];
+        assert!(span_ids(&request).is_empty());
     }
 
     #[test]

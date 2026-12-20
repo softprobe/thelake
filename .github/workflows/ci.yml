@@ -1,6 +1,6 @@
 name: CI
 
-# Continuous Integration (PR and main): lint, unit tests, DuckLake/Explorer E2E, GHCR images, and pre-merge local System E2E.
+# Continuous Integration (PR and main): checks, DuckLake E2E, image publishing, and candidate HTTP smoke.
 # Dev Cargo profile only (clippy + tests share one compile). Warm SLO ≤ 18m.
 # Cache: ~/.cache/thelake via Make + actions/cache on registry + target.
 on:
@@ -40,13 +40,6 @@ jobs:
         uses: actions/checkout@v5
         with:
           fetch-depth: 2
-
-      - name: Set up Node.js for the embedded Explorer
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: packages/thelake-explorer/package-lock.json
 
       - name: Restore build cache
         uses: ./.github/actions/thelake-cache
@@ -168,48 +161,6 @@ jobs:
         if: always()
         run: make teardown
 
-  e2e-explorer-ui:
-    name: E2E (shared Explorer UI)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    services:
-      ducklake-postgres:
-        image: postgres:17
-        env:
-          POSTGRES_PASSWORD: ducklake
-          POSTGRES_USER: ducklake
-          POSTGRES_DB: ducklake
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U ducklake -d ducklake"
-          --health-interval 2s
-          --health-timeout 10s
-          --health-retries 15
-    env:
-      CI: "true"
-      CARGO_INCREMENTAL: "0"
-      DUCKDB_DOWNLOAD_LIB: "1"
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: packages/thelake-explorer/package-lock.json
-
-      - name: Restore build cache
-        uses: ./.github/actions/thelake-cache
-
-      - name: Bootstrap ubuntu runner
-        uses: ./.github/actions/ubuntu-runner
-
-      - name: Run Explorer UI E2E
-        run: make test-explorer-ui
-
   build-ci-image:
     name: Build CI image (${{ matrix.arch }})
     needs: ci
@@ -251,13 +202,6 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-
-      - name: Set up Node.js for the embedded Explorer
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: packages/thelake-explorer/package-lock.json
 
       - name: Restore build cache
         uses: ./.github/actions/thelake-cache
@@ -422,85 +366,21 @@ jobs:
           echo "${raw}" | jq -e '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")' >/dev/null
           echo "${raw}" | jq -e '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64")' >/dev/null
 
-  dispatch-system-e2e:
-    name: Pre-merge System E2E (local)
+  candidate-http:
+    name: Candidate HTTP compatibility
     needs: publish-ci-image
     if: github.repository == 'softprobe/thelake' && github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
-      - name: Dispatch system-e2e workflow when org token is configured
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.publish-ci-image.outputs.target_sha }}
+          persist-credentials: false
+
+      - name: Verify the published candidate image over HTTP
         env:
-          GH_TOKEN: ${{ secrets.GH_PAT }}
           TARGET_SHA: ${{ needs.publish-ci-image.outputs.target_sha }}
-          EXPLORER_BRANCH: ${{ github.head_ref }}
-          DEV_BRANCH: ${{ github.head_ref }}
-        run: |
-          set -euo pipefail
-          if [ -z "${GH_TOKEN}" ]; then
-            echo "GH_PAT secret is not configured; skipping cross-repo dispatch to private softprobe/dev."
-            exit 0
-          fi
-          git_github() {
-            local hdr
-            hdr="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\r\n')"
-            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${hdr}" "$@"
-          }
-          explorer_sha=""
-          if [ -n "${EXPLORER_BRANCH}" ]; then
-            explorer_sha="$(git_github ls-remote --heads \
-              https://github.com/softprobe/explorer.git \
-              "refs/heads/${EXPLORER_BRANCH}" | awk 'NR == 1 { print $1 }')"
-          fi
-          dev_ref=""
-          if [ -n "${DEV_BRANCH}" ]; then
-            dev_refs="$(git_github ls-remote --heads \
-              https://github.com/softprobe/dev.git \
-              "refs/heads/${DEV_BRANCH}")"
-            if [ -n "${dev_refs}" ]; then
-              dev_ref="${DEV_BRANCH}"
-            fi
-          fi
-          dispatch_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          dispatch_args=(--repo softprobe/dev -f override_repo=thelake -f "override_ref=sha-${TARGET_SHA}")
-          if [ -n "${dev_ref}" ]; then
-            echo "Dispatching system-e2e from matching dev branch ${dev_ref}"
-            dispatch_args+=(--ref "${dev_ref}")
-          else
-            echo "No matching dev branch ${DEV_BRANCH}; dispatching from the default branch"
-          fi
-          if [ -n "${explorer_sha}" ]; then
-            dispatch_args+=(-f "extra_overrides=explorer=${explorer_sha}")
-          fi
-          set +e
-          dispatch_err="$(gh workflow run system-e2e.yml "${dispatch_args[@]}" 2>&1)"
-          rc=$?
-          set -e
-          if [ "${rc}" -ne 0 ]; then
-            if echo "${dispatch_err}" | grep -q "not in the list of allowed values"; then
-              echo "softprobe/dev system-e2e.yml does not accept override_repo=thelake yet (tracked in softprobe/dev#258); skipping."
-              exit 0
-            fi
-            echo "${dispatch_err}" >&2
-            exit "${rc}"
-          fi
-          run_id=""
-          for _ in $(seq 1 24); do
-            sleep 5
-            run_id="$(gh run list \
-              --repo softprobe/dev \
-              --workflow system-e2e.yml \
-              --event workflow_dispatch \
-              --limit 10 \
-              --json databaseId,createdAt,displayTitle \
-              --jq "[.[] | select(.createdAt >= \"${dispatch_ts}\")][0].databaseId // empty")"
-            if [ -n "${run_id}" ]; then
-              break
-            fi
-          done
-          if [ -z "${run_id}" ]; then
-            echo "Failed to locate dispatched system-e2e run on softprobe/dev." >&2
-            exit 1
-          fi
-          gh run watch "${run_id}" --repo softprobe/dev --exit-status
+        run: python3 scripts/test-candidate-http.py "ghcr.io/softprobe/thelake:sha-${TARGET_SHA}"

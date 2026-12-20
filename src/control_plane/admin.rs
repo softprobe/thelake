@@ -34,39 +34,45 @@ impl AdminEngine {
         spec: &TelemetryColumnsManifest,
         target_tables: &[String],
     ) -> Result<String> {
+        let writer = Arc::clone(&self.writer);
         self.resolver
             .apply_telemetry_promotion_guarded(
                 self.writer.metadata_schema(),
                 spec,
                 target_tables,
-                |merged_spec| async move {
-                    self.writer
-                        .apply_telemetry_column_promotion(&merged_spec)
-                        .await
-                        .map(|_| ())
-                },
+                Box::new(move |merged_spec| {
+                    Box::pin(async move {
+                        writer
+                            .apply_telemetry_column_promotion(&merged_spec)
+                            .await
+                            .map(|_| ())
+                    })
+                }),
             )
             .await
     }
 
     /// Strict delta promotion apply for recommendation approval: merges only the newly approved
-    /// column(s) against the latest active manifest inside the Postgres transaction lock (R2 P1-15).
+    /// column(s) against the latest active manifest inside the metadata transaction lock (R2 P1-15).
     pub async fn apply_and_record_telemetry_promotion_delta(
         &self,
         delta: &TelemetryColumnsManifest,
         target_tables: &[String],
     ) -> Result<String> {
+        let writer = Arc::clone(&self.writer);
         self.resolver
             .apply_telemetry_promotion_delta_guarded(
                 self.writer.metadata_schema(),
                 delta,
                 target_tables,
-                |merged_spec| async move {
-                    self.writer
-                        .apply_telemetry_column_promotion(&merged_spec)
-                        .await
-                        .map(|_| ())
-                },
+                Box::new(move |merged_spec| {
+                    Box::pin(async move {
+                        writer
+                            .apply_telemetry_column_promotion(&merged_spec)
+                            .await
+                            .map(|_| ())
+                    })
+                }),
             )
             .await
     }
@@ -76,17 +82,21 @@ impl AdminEngine {
         manifest_yaml: &str,
         spec: &BusinessTableManifest,
     ) -> std::result::Result<String, BusinessApplyError> {
+        let writer = Arc::clone(&self.writer);
+        let owned_spec = spec.clone();
         self.resolver
             .apply_business_promotion_guarded(
                 self.writer.metadata_schema(),
                 manifest_yaml,
                 spec,
-                || async {
-                    self.writer
-                        .apply_business_table_promotion(spec)
-                        .await
-                        .map(|_| ())
-                },
+                Box::new(move || {
+                    Box::pin(async move {
+                        writer
+                            .apply_business_table_promotion(&owned_spec)
+                            .await
+                            .map(|_| ())
+                    })
+                }),
             )
             .await
     }

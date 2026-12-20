@@ -1,6 +1,5 @@
 //! Physical-scope maintenance facade.
 
-use crate::async_jobs::LeaseStore;
 use crate::catalog_sessions::CatalogSessions;
 use crate::config::Config;
 use crate::storage::ducklake::PhysicalScope;
@@ -8,7 +7,6 @@ use crate::workspace::DuckLakeScopeResolver;
 use crate::workspace_scope::DEFAULT_WORKSPACE_ID;
 use anyhow::{anyhow, Result};
 use chrono::Utc;
-use deadpool_postgres::Pool;
 use duckdb::Connection;
 use tokio::sync::watch;
 
@@ -55,7 +53,6 @@ pub struct MaintenanceEngine {
 pub(crate) struct MaintenanceScope {
     scope_key: String,
     physical: PhysicalScope,
-    pool: Pool,
 }
 
 impl MaintenanceEngine {
@@ -107,13 +104,16 @@ impl MaintenanceEngine {
         {
             anyhow::bail!("workspace purge requires shared workspace scope mode");
         }
+        if self.scope_registry.is_sqlite() {
+            anyhow::bail!("shared workspace purge requires PostgreSQL catalog registry");
+        }
 
         let physical = self.default_physical.clone();
         let scope_key = physical.id().registry_token().to_string();
         let holder_id = format!("workspace-purge-{}", uuid::Uuid::new_v4());
         let lease_ttl =
             std::time::Duration::from_secs(self.config.async_jobs.lease_ttl_seconds.max(1));
-        let leases = crate::async_jobs::PostgresLeaseStore::from_resolver(&self.scope_registry);
+        let leases = self.scope_registry.metadata().lease_store();
         let token = loop {
             if let Some(token) = leases
                 .acquire_lease(
@@ -322,7 +322,6 @@ impl MaintenanceEngine {
         Ok(MaintenanceScope {
             scope_key,
             physical,
-            pool: self.scope_registry.pool().clone(),
         })
     }
 
@@ -357,7 +356,7 @@ impl MaintenanceEngine {
     ) -> Result<usize> {
         let scope = self.resolve_scope(scope_key).await?;
         crate::session_summary::rebuild_workspace_window_cancellable(
-            &scope.pool,
+            self.scope_registry.metadata(),
             scope.physical.pg_namespace(),
             &self.config,
             &scope.physical,
@@ -377,7 +376,7 @@ impl MaintenanceEngine {
         max_sessions: u64,
     ) -> Result<usize> {
         crate::session_summary::reduce_workspace(
-            &scope.pool,
+            self.scope_registry.metadata(),
             scope.physical.pg_namespace(),
             &scope.scope_key,
             &self.config,
@@ -396,7 +395,7 @@ impl MaintenanceEngine {
         max_reduce_span_seconds: u64,
     ) -> Result<usize> {
         crate::session_summary::rebuild_workspace_window(
-            &scope.pool,
+            self.scope_registry.metadata(),
             scope.physical.pg_namespace(),
             &self.config,
             &scope.physical,
@@ -505,14 +504,31 @@ impl MaintenanceEngine {
     ) -> Result<()> {
         let started = std::time::Instant::now();
         ensure_active()?;
+        let is_sqlite = self.scope_registry.is_sqlite();
         let lease_epoch = lease_token.map(|token| token.epoch).unwrap_or(0);
-        let sql = crate::sql::maintenance::render_maintenance_sql(
-            &crate::sql::maintenance::MaintenanceSqlParams {
-                registry_schema: self.scope_registry.registry_schema(),
-                scope_key,
-                lease_epoch,
-            },
-        );
+        let sql = if is_sqlite {
+            crate::sql::maintenance::render_local_maintenance_sql(
+                &crate::sql::maintenance::MaintenanceLocalSqlParams {
+                    catalog_alias: physical.attach_alias(),
+                    metadata_schema: physical.pg_namespace(),
+                    compaction_enabled: self.config.maintenance.enabled,
+                    metadata_enabled: self.config.maintenance.metadata_enabled
+                        || force_metadata_cleanup,
+                    reader_safety_grace_seconds: self
+                        .config
+                        .maintenance
+                        .reader_safety_grace_seconds,
+                },
+            )
+        } else {
+            crate::sql::maintenance::render_maintenance_sql(
+                &crate::sql::maintenance::MaintenanceSqlParams {
+                    registry_schema: self.scope_registry.registry_schema(),
+                    scope_key,
+                    lease_epoch,
+                },
+            )
+        };
         let upsert_sql =
             crate::sql::maintenance::scope_config_upsert_sql(self.scope_registry.registry_schema());
         let scope_key_owned = scope_key.to_owned();
@@ -529,36 +545,38 @@ impl MaintenanceEngine {
         let ttl_now = Utc::now();
         let ((), cold, open_elapsed) = self
             .with_maintenance_conn(physical, move |conn| {
-                conn.execute(
-                    &upsert_sql,
-                    duckdb::params![
-                        scope_key_owned.as_str(),
-                        attach_alias.as_str(),
-                        pg_namespace.as_str(),
-                        maint_enabled,
-                        meta_enabled,
-                        grace_secs,
-                        lease_job,
-                        lease_holder.as_deref(),
-                        lease_epoch,
-                    ],
-                )?;
-                // Spec B §6.1: run replay-aware daily partition row-level TTL strictly
-                // BEFORE maintenance.sql's ducklake_expire_snapshots + ducklake_cleanup_old_files.
-                if maint_config.daily_partition_ttl_enabled {
-                    let ttl_scripts = build_daily_partition_ttl_scripts_for_conn(
-                        conn,
-                        &maint_config,
-                        &registry_schema_owned,
-                        &scope_key_owned,
-                        &attach_alias,
-                        &pg_namespace,
-                        lease_holder.as_deref(),
-                        lease_epoch,
-                        ttl_now,
+                if !is_sqlite {
+                    conn.execute(
+                        &upsert_sql,
+                        duckdb::params![
+                            scope_key_owned.as_str(),
+                            attach_alias.as_str(),
+                            pg_namespace.as_str(),
+                            maint_enabled,
+                            meta_enabled,
+                            grace_secs,
+                            lease_job,
+                            lease_holder.as_deref(),
+                            lease_epoch,
+                        ],
                     )?;
-                    for ttl_sql in ttl_scripts {
-                        execute_maintenance_script(conn, &ttl_sql, script_lease_lost.as_ref())?;
+                    // Spec B §6.1: run replay-aware daily partition row-level TTL strictly
+                    // BEFORE maintenance.sql's ducklake_expire_snapshots + ducklake_cleanup_old_files.
+                    if maint_config.daily_partition_ttl_enabled {
+                        let ttl_scripts = build_daily_partition_ttl_scripts_for_conn(
+                            conn,
+                            &maint_config,
+                            &registry_schema_owned,
+                            &scope_key_owned,
+                            &attach_alias,
+                            &pg_namespace,
+                            lease_holder.as_deref(),
+                            lease_epoch,
+                            ttl_now,
+                        )?;
+                        for ttl_sql in ttl_scripts {
+                            execute_maintenance_script(conn, &ttl_sql, script_lease_lost.as_ref())?;
+                        }
                     }
                 }
                 execute_maintenance_script(conn, &sql, script_lease_lost.as_ref())?;

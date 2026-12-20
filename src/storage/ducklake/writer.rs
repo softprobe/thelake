@@ -28,7 +28,7 @@ static RESET_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock:
 use super::attach::ducklake_qualified_table_name;
 use super::util::escape_sql_literal;
 
-struct TempParquetGuard(PathBuf);
+pub(super) struct TempParquetGuard(pub(super) PathBuf);
 
 impl Drop for TempParquetGuard {
     fn drop(&mut self) {
@@ -64,7 +64,7 @@ impl DuckLakeWriter {
         self.access.physical_scope()
     }
 
-    /// Bound Postgres metadata schema — the only codec engines need upward.
+    /// Bound catalog metadata schema — the only codec engines need upward.
     pub(crate) fn metadata_schema(&self) -> &str {
         self.access.physical_scope().pg_namespace()
     }
@@ -139,18 +139,20 @@ impl DuckLakeWriter {
         // transaction, clearing any old marker BEFORE dropping tables and publishing the fresh
         // `softprobe_schema_version = 'telemetry.v1'` marker strictly AFTER all four base tables,
         // reapplied promotions, and shared `workspace_id` checks all succeed (R2 P0-03).
-        super::attach::with_scope_ddl_lock(scope, |pg_tx| {
-            super::attach::delete_catalog_schema_marker_immediately(
+        super::attach::with_scope_ddl_lock(scope, |catalog_tx| {
+            catalog_tx.clear_marker_immediately(
                 scope,
                 crate::payload_policy::CATALOG_SCHEMA_MARKER_KEY,
             )?;
             Self::drop_lake_tables(conn, scope)?;
             for table_name in ["traces", "logs", "scores", "score_configs"] {
-                Self::ensure_table_with_conn_inner(conn, pg_tx, scope, table_name, None, false)?;
+                Self::ensure_table_with_conn_inner(
+                    conn, catalog_tx, scope, table_name, None, false,
+                )?;
             }
             Self::reapply_promotions(conn, scope, &reset.telemetry, &reset.business)?;
             crate::storage::ducklake::validate_shared_workspace_schema(conn, scope)?;
-            Self::write_catalog_schema_marker_locked(pg_tx, scope)?;
+            Self::write_catalog_schema_marker_locked(catalog_tx, scope)?;
             Ok(())
         })
     }
@@ -252,7 +254,7 @@ impl DuckLakeWriter {
     }
 
     fn write_catalog_schema_marker_locked(
-        pg_tx: &super::attach::PostgresCatalogTx,
+        pg_tx: &super::attach::CatalogTx,
         scope: &PhysicalScope,
     ) -> Result<()> {
         pg_tx.write_marker(
@@ -370,7 +372,7 @@ impl DuckLakeWriter {
     }
 
     fn verify_no_reserved_traces_promotion_specs_locked(
-        pg_tx: &super::attach::PostgresCatalogTx,
+        pg_tx: &super::attach::CatalogTx,
         scope: &PhysicalScope,
     ) -> Result<()> {
         let pg_schema = scope.pg_namespace();
@@ -502,7 +504,7 @@ impl DuckLakeWriter {
 
     fn verify_traces_clean_catalog_preflight_locked(
         conn: &Connection,
-        pg_tx: &super::attach::PostgresCatalogTx,
+        pg_tx: &super::attach::CatalogTx,
         scope: &PhysicalScope,
         qualified_table: &str,
         existing_cols: &HashMap<String, crate::storage::schema::ColumnDescribe>,
@@ -587,7 +589,7 @@ impl DuckLakeWriter {
 
     fn ensure_table_with_conn_inner(
         conn: &Connection,
-        pg_tx: &super::attach::PostgresCatalogTx,
+        pg_tx: &super::attach::CatalogTx,
         scope: &PhysicalScope,
         table_name: &str,
         custom_schema: Option<&Arc<Schema>>,
@@ -817,6 +819,87 @@ impl DuckLakeWriter {
         })
     }
 
+    async fn ensure_write_table(
+        &self,
+        scope: &PhysicalScope,
+        table_name: &str,
+        schema: Arc<Schema>,
+    ) -> Result<()> {
+        let pool = &self.pool;
+        if !pool.is_table_ready(table_name) {
+            let lock = pool.table_lock(table_name);
+            let _guard = lock.lock().await;
+            if !pool.is_table_ready(table_name) {
+                let scope = scope.clone();
+                let table_name_owned = table_name.to_string();
+                pool.with_writer(move |conn| {
+                    Self::ensure_table_with_conn(conn, &scope, &table_name_owned, Some(&schema))
+                })
+                .await?;
+                pool.mark_table_ready(table_name);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn write_browser_span_batches(
+        &self,
+        daily_batches: Vec<(crate::sql::QueryWindow, RecordBatch)>,
+    ) -> Result<()> {
+        let Some((_, first)) = daily_batches.first() else {
+            return Ok(());
+        };
+        let scope = self.physical_scope();
+        self.ensure_write_table(scope, "traces", first.schema())
+            .await?;
+        let staged = tokio::task::spawn_blocking(move || {
+            daily_batches
+                .into_iter()
+                .map(|(window, batch)| {
+                    Self::write_temp_parquet("traces", &[batch]).map(|file| (window, file))
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .await??;
+
+        let scope = scope.clone();
+        let schema = scope.pg_namespace().to_string();
+        let pool = Arc::clone(&self.pool);
+        let is_sqlite = scope.is_sqlite_catalog();
+        let write_pool = Arc::clone(&pool);
+        let write = async move {
+            write_pool
+                .with_writer(move |conn| {
+                    let _catalog_lock = super::attach::lock_sqlite_browser_span_writes(&scope)?;
+                    super::layout::apply_otlp_writer_session(conn, "traces")?;
+                    let table = ducklake_qualified_table_name(&scope, "traces");
+                    let select = parquet_select_for_table("traces");
+                    let transaction = conn.unchecked_transaction()?;
+                    for (window, file) in &staged {
+                        let path = escape_sql_literal(&file.0.to_string_lossy());
+                        let sql = crate::sql::writer::insert_new_browser_spans_sql(
+                            &table,
+                            &select,
+                            &path,
+                            window,
+                            insert_order_by("traces"),
+                        );
+                        crate::sql::execute_batch_for_parquet_ingest(&transaction, &sql)?;
+                    }
+                    transaction.commit()?;
+                    Ok(())
+                })
+                .await
+        };
+        if is_sqlite {
+            return write.await;
+        }
+        let registrar = pool.direct_registrar().await?.clone();
+        // Keep the PostgreSQL lock alive until the blocking DuckLake write finishes.
+        tokio::spawn(async move { registrar.with_browser_span_write_lock(&schema, write).await })
+            .await?
+    }
+
     pub(super) async fn write_record_batches_internal_with_ducklake(
         &self,
         scope: &PhysicalScope,
@@ -828,28 +911,24 @@ impl DuckLakeWriter {
             return Ok(());
         }
 
+        self.ensure_write_table(scope, table_name, record_batches[0].schema())
+            .await?;
         let pool = Arc::clone(&self.pool);
         let qualified_table = ducklake_qualified_table_name(scope, table_name);
-
-        if !pool.is_table_ready(table_name) {
-            let lock = pool.table_lock(table_name);
-            let _guard = lock.lock().await;
-            if !pool.is_table_ready(table_name) {
-                let scope = scope.clone();
-                let table_name_owned = table_name.to_string();
-                let schema_ref = record_batches[0].schema();
-                pool.with_writer(move |conn| {
-                    Self::ensure_table_with_conn(conn, &scope, &table_name_owned, Some(&schema_ref))
-                })
-                .await?;
-                pool.mark_table_ready(table_name);
-            }
-        }
 
         let deduplicate_scores =
             table_name == ScoreTable::table_name() || table_name == ScoreConfigTable::table_name();
         let rows: usize = record_batches.iter().map(|b| b.num_rows()).sum();
-        if !deduplicate_scores && is_otlp_table(table_name) {
+        let is_sqlite = scope.is_sqlite_catalog();
+        let inlining_limit = pool
+            .config()
+            .ducklake
+            .data_inlining_row_limit
+            .unwrap_or(500);
+        if !deduplicate_scores
+            && is_otlp_table(table_name)
+            && (!is_sqlite || inlining_limit == 0 || rows as u64 > inlining_limit)
+        {
             let t_total = std::time::Instant::now();
             let table_name_for_encode = table_name.to_string();
             let t_encode = std::time::Instant::now();
@@ -880,20 +959,28 @@ impl DuckLakeWriter {
                 .await?;
             let upload_ms = t_upload.elapsed().as_millis();
             let t_register = std::time::Instant::now();
-            let registrar = pool.direct_registrar().await?;
-            let (register_mode, res) = match registrar
-                .register_files(scope, table_name, &uploaded_files)
-                .await?
-            {
-                super::direct_register::DirectRegisterOutcome::Committed { .. } => {
+            use super::direct_register::DirectRegisterOutcome;
+            let outcome = if is_sqlite {
+                None
+            } else {
+                Some(
+                    pool.direct_registrar()
+                        .await?
+                        .register_files(scope, table_name, &uploaded_files)
+                        .await?,
+                )
+            };
+            let (register_mode, res) =
+                if matches!(outcome, Some(DirectRegisterOutcome::Committed { .. })) {
                     ("direct_pg", Ok(()))
-                }
-                super::direct_register::DirectRegisterOutcome::Fallback(reason) => {
-                    tracing::info!(
-                        table = table_name,
-                        reason,
-                        "direct_catalog_register_fallback_to_duckdb"
-                    );
+                } else {
+                    if let Some(DirectRegisterOutcome::Fallback(reason)) = outcome {
+                        tracing::info!(
+                            table = table_name,
+                            reason,
+                            "direct_catalog_register_fallback_to_duckdb"
+                        );
+                    }
                     let sqls = uploaded_files
                         .iter()
                         .map(|uploaded| {
@@ -907,15 +994,16 @@ impl DuckLakeWriter {
                         .collect::<Vec<_>>();
                     let res = pool
                         .with_writer(move |conn| {
+                            let transaction = conn.unchecked_transaction()?;
                             for sql in &sqls {
-                                crate::sql::execute_batch_for_parquet_ingest(conn, sql)?;
+                                crate::sql::execute_batch_for_parquet_ingest(&transaction, sql)?;
                             }
+                            transaction.commit()?;
                             Ok(())
                         })
                         .await;
                     ("duckdb", res)
-                }
-            };
+                };
             let register_ms = t_register.elapsed().as_millis();
             tracing::info!(
                 table = table_name,
@@ -933,7 +1021,7 @@ impl DuckLakeWriter {
 
         let table_for_temp = table_name.to_string();
         let temp_guard = tokio::task::spawn_blocking(move || {
-            Self::write_temp_parquet(&table_for_temp, &record_batches).map(TempParquetGuard)
+            Self::write_temp_parquet(&table_for_temp, &record_batches)
         })
         .await
         .map_err(|e| anyhow!("temp Parquet stage task join failed: {e}"))??;
@@ -1020,7 +1108,10 @@ impl DuckLakeWriter {
         .await
     }
 
-    pub(super) fn write_temp_parquet(table_name: &str, batches: &[RecordBatch]) -> Result<PathBuf> {
+    pub(super) fn write_temp_parquet(
+        table_name: &str,
+        batches: &[RecordBatch],
+    ) -> Result<TempParquetGuard> {
         let base_dir = std::env::temp_dir().join("splake-ducklake");
         std::fs::create_dir_all(&base_dir)?;
         // The staging dir is shared by every engine in the process (and other
@@ -1037,7 +1128,15 @@ impl DuckLakeWriter {
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
             seq
         ));
-        let file = std::fs::File::create(&temp_path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&temp_path)?;
+        let staged = TempParquetGuard(temp_path);
         let mut writer = ArrowWriter::try_new(
             file,
             batches[0].schema(),
@@ -1047,11 +1146,14 @@ impl DuckLakeWriter {
             writer.write(batch)?;
         }
         writer.close()?;
-        Ok(temp_path)
+        Ok(staged)
     }
 
     pub(super) fn ensure_schema_for(conn: &Connection, scope: &PhysicalScope) -> Result<()> {
-        super::attach::with_scope_ddl_lock(scope, |_pg_tx| {
+        if scope.is_sqlite_catalog() {
+            return Ok(());
+        }
+        super::attach::with_scope_ddl_lock(scope, |_catalog_tx| {
             conn.execute_batch(&format!(
                 "CREATE SCHEMA IF NOT EXISTS {}.{};",
                 scope.attach_alias(),
@@ -1090,6 +1192,62 @@ mod tests {
     use crate::storage::schema::arrow;
     use crate::storage::schema::OtlpLogsTable;
     use std::collections::HashMap;
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_http_payloads_are_private_and_cleaned_up() {
+        use ::arrow::array::{ArrayRef, StringArray};
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use std::os::unix::fs::PermissionsExt;
+
+        let table = format!("staged-payload-{}", uuid::Uuid::new_v4());
+        let batch = RecordBatch::try_from_iter([
+            (
+                "http_request_body",
+                Arc::new(StringArray::from(vec![r#"{"origin":"SFO"}"#])) as ArrayRef,
+            ),
+            (
+                "http_response_body",
+                Arc::new(StringArray::from(vec![r#"{"flights":["SP1"]}"#])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let staged =
+            DuckLakeWriter::write_temp_parquet(&table, std::slice::from_ref(&batch)).unwrap();
+        let path = staged.0.clone();
+        let file = std::fs::File::open(&path).unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        let read_back = ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(read_back, batch);
+        drop(staged);
+        assert!(!path.exists());
+
+        // Null bodies cannot be encoded under the first batch's non-null schema.
+        let invalid = RecordBatch::try_from_iter([
+            (
+                "http_request_body",
+                Arc::new(StringArray::from(vec![None::<&str>])) as ArrayRef,
+            ),
+            (
+                "http_response_body",
+                Arc::new(StringArray::from(vec![None::<&str>])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        assert!(DuckLakeWriter::write_temp_parquet(&table, &[batch, invalid]).is_err());
+        let staging = path.parent().unwrap();
+        assert!(!std::fs::read_dir(staging).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(&table)));
+    }
 
     #[test]
     fn arrow_field_to_duck_add_type_maps_bags_and_dates() {

@@ -255,7 +255,7 @@ pub async fn ingest_records_with_bearer(
                         .iter()
                         .map(|(key, value)| string_kv(otel_label_name(key), value))
                         .collect(),
-                    dropped_attributes_count: 0,
+                    ..Default::default()
                 }),
                 scope_logs: vec![ScopeLogs {
                     scope: None,

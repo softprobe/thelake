@@ -93,6 +93,60 @@ pub struct SessionSearchResponse {
     pub cursor_supported: bool,
 }
 
+/// Validated and normalized filters for `SessionSearchRequest`.
+pub(crate) struct ValidatedSessionSearch {
+    pub from_ns: i64,
+    pub to_ns: i64,
+    pub agent_name: Option<String>,
+    pub user_id: Option<String>,
+    pub model_name: Option<String>,
+    pub cursor: Option<(i64, String)>,
+}
+
+pub(crate) fn timestamp_ns(value: &DateTime<Utc>) -> Result<i64, String> {
+    value
+        .timestamp_nanos_opt()
+        .ok_or_else(|| "timestamp exceeds signed nanosecond range".to_string())
+}
+
+pub(crate) fn validate_session_search(
+    request: &SessionSearchRequest,
+) -> Result<ValidatedSessionSearch, String> {
+    if request.from > request.to {
+        return Err("`from` must be <= `to`".to_string());
+    }
+    let from_ns = timestamp_ns(&request.from)?;
+    let to_ns = timestamp_ns(&request.to)?;
+    let cursor = match request.cursor.as_deref().filter(|v| !v.is_empty()) {
+        Some(raw) => {
+            if request.order_by != SessionOrderBy::StartTime {
+                return Err("`cursor` is only supported with order_by=start_time".to_string());
+            }
+            if request.order != SortDirection::Desc {
+                return Err("`cursor` is only supported with order=desc".to_string());
+            }
+            let decoded = crate::sql::paging::decode_cursor(raw)?;
+            let cursor_ns = timestamp_ns(&decoded.t)?;
+            Some((cursor_ns, decoded.id))
+        }
+        None => None,
+    };
+    let normalize = |opt: &Option<String>| {
+        opt.as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    };
+    Ok(ValidatedSessionSearch {
+        from_ns,
+        to_ns,
+        agent_name: normalize(&request.agent_name),
+        user_id: normalize(&request.user_id),
+        model_name: normalize(&request.model_name),
+        cursor,
+    })
+}
+
 /// Truncate `items` to `limit` and return an opaque cursor when the page was
 /// actually cut short.
 pub(crate) fn next_cursor_from_sessions(
@@ -106,6 +160,26 @@ pub(crate) fn next_cursor_from_sessions(
     items
         .last()
         .map(|item| encode_cursor(item.start_time, &item.session_id))
+}
+
+pub(crate) fn build_session_search_response(
+    mut items: Vec<SessionSummary>,
+    request: &SessionSearchRequest,
+    limit: usize,
+) -> SessionSearchResponse {
+    let cursor_supported =
+        request.order_by == SessionOrderBy::StartTime && request.order == SortDirection::Desc;
+    let next_cursor = if cursor_supported {
+        next_cursor_from_sessions(&mut items, limit)
+    } else {
+        items.truncate(limit);
+        None
+    };
+    SessionSearchResponse {
+        items,
+        next_cursor,
+        cursor_supported,
+    }
 }
 
 #[cfg(test)]

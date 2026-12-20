@@ -654,7 +654,7 @@ fn span_to_otlp(span: &Span) -> ExportTraceServiceRequest {
 
     let resource = Resource {
         attributes: resource_attributes,
-        dropped_attributes_count: 0,
+        ..Default::default()
     };
 
     let scope = ScopeSpans {
@@ -742,7 +742,7 @@ fn log_to_otlp(log: &Log) -> ExportLogsServiceRequest {
 
     let resource = Resource {
         attributes: resource_attributes,
-        dropped_attributes_count: 0,
+        ..Default::default()
     };
 
     let scope = ScopeLogs {

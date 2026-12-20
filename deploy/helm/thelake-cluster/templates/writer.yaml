@@ -32,6 +32,13 @@ spec:
       annotations:
         sidecar.istio.io/inject: "false"
     spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: thelake-writer
+              topologyKey: kubernetes.io/hostname
       securityContext:
         fsGroup: 1000
       containers:

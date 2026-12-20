@@ -64,7 +64,7 @@ async fn main() {
                 )),
             }),
         }],
-        dropped_attributes_count: 0,
+        ..Default::default()
     };
     let rs = ResourceSpans {
         resource: Some(resource),

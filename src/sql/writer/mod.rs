@@ -23,6 +23,24 @@ pub fn insert_batch_sql(table: &str, select: &str, path: Option<&str>, order: &s
     }
 }
 
+pub(crate) fn insert_new_browser_spans_sql(
+    table: &str,
+    select: &str,
+    path: &str,
+    window: &crate::sql::QueryWindow,
+    order: &str,
+) -> String {
+    include_str!("insert_new_browser_spans.sql")
+        .replace("{{table}}", table)
+        .replace("{{select}}", select)
+        .replace("{{path}}", path)
+        .replace(
+            "{{timestamp_filter}}",
+            &window.timestamp_filter_sql("existing."),
+        )
+        .replace("{{order}}", order)
+}
+
 pub fn insert_deduped_parquet_sql(
     table: &str,
     select: &str,

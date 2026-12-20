@@ -344,6 +344,8 @@ paths:
         full attributes/events. LLM fields are derived from span attributes
         (`gen_ai.*`, `sp.*`) and do not require promotion to be applied.
         Cursor ordering is `(timestamp DESC, span_id DESC)`.
+        Screen recordings are omitted. Read them with
+        `GET /v1/sessions/{session_id}/recording`.
       operationId: searchSpans
       requestBody:
         required: true
@@ -1308,6 +1310,15 @@ components:
           type: string
         trace_id:
           type: string
+        name:
+          type: string
+          description: Exact stored span name.
+        service:
+          type: string
+          description: Exact service name from the span result.
+        status:
+          type: string
+          description: Persisted OTLP status. Accepts unset, ok, or error, their OTLP enum names, or 0, 1, or 2.
         limit:
           type: integer
           minimum: 1

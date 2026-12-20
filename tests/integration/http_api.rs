@@ -213,9 +213,12 @@ async fn landing_page_is_served_at_root_without_shadowing_health() {
     let html = String::from_utf8(body.to_vec()).expect("utf8");
     assert!(html.contains("thelake"));
     assert!(html.contains("make run"));
-    assert!(html.contains("End-to-end session tracing with full payloads"));
-    assert!(html.contains("DuckDB and DuckLake"));
-    assert!(html.contains("evidence lake"));
+    assert!(html.contains("private enterprise AI dataset"));
+    assert!(html.contains("Open Parquet"));
+    assert!(html.contains("3.65 GB/s"));
+    assert!(html.contains("DuckDB"));
+    assert!(html.contains("DuckLake"));
+    assert!(html.contains("Apache Parquet"));
     assert!(!html.contains("200x"));
     assert!(html.contains("https://www.softprobe.ai/"));
     assert!(html.contains("/styles.css"));
@@ -1911,7 +1914,7 @@ async fn invalid_vendor_token_strings_do_not_reject_promoted_otlp_ingest_batch()
         resource_spans: vec![ResourceSpans {
             resource: Some(Resource {
                 attributes: vec![string_kv("service.name", "vercel-agent")],
-                dropped_attributes_count: 0,
+                ..Default::default()
             }),
             scope_spans: vec![ScopeSpans {
                 scope: Some(InstrumentationScope {

@@ -1,60 +1,92 @@
 <p align="center">
-  <a href="https://thelake.softprobe.ai/">
+  <a href="https://www.softprobe.ai/thelake">
     <img src="website/assets/logos/thelake.svg" alt="thelake" width="96" height="96" />
   </a>
 </p>
 
 <h1 align="center">
-  <a href="https://thelake.softprobe.ai/">thelake</a>
+  <a href="https://www.softprobe.ai/thelake">thelake</a>
 </h1>
 
 <p align="center">
-  <a href="https://thelake.softprobe.ai/">thelake.softprobe.ai</a>
+  <a href="https://www.softprobe.ai/thelake">https://www.softprobe.ai/thelake</a>
 </p>
 
-> **A storage engine optimized for end-to-end session tracing with full payloads.**
-> thelake preserves complete production AI and application sessions, including
-> every trace, span, prompt, tool call, and HTTP body, as customer-controlled
-> Parquet data assets in DuckLake.
+> **Open Parquet storage for full-payload AI and application sessions.**
+> thelake stores every trace, span, prompt, tool call, and HTTP body as
+> Zstd Parquet on your disk, S3, or GCS.
 
-Rust storage engine for authenticated OTLP ingestion, workspace-scoped DuckLake
-storage, DuckDB queries, and telemetry search. Softprobe builds hosted
-products on thelake; this repository is the open-source runtime.
+**3.65 GB/s** across 32 writers. A full 2.5 MiB session reads in **396 ms**
+at warm p50 in the GKE and GCS benchmark.
+About **2.7x** compression, roughly **50x** lower storage cost than indexed
+APM. Column promotion makes hot keys up to **6.12x** faster to group.
 
-Traditional observability platforms optimize for sampled real-time monitoring
-over short incident windows, which forces teams to drop or truncate large
-payloads. thelake is built for **end-to-end session tracing with full
-payloads**: traces are stored in Zstd-compressed Parquet sorted by
-`session_id, timestamp, trace_id` so complete multi-turn AI and web sessions
-stay durable, fast to reconstruct, and economical to retain for evaluation,
-regression testing, and audit. Flexible attributes live in DuckLake `MAP`
-columns; workspace-scoped column promotion adds typed query paths without
-discarding the original context.
+Apache-2.0. Softprobe builds hosted products on thelake; this repository is
+the open-source engine.
+
+[Performance](#performance) · [Open Parquet](#open-parquet) · [Architecture](#architecture)
 
 Product goals: [`docs/architecture/goals.md`](docs/architecture/goals.md).
-Architecture: [`docs/architecture/overview.md`](docs/architecture/overview.md).
 Full index: [`docs/README.md`](docs/README.md).
 
 ## Performance
 
-Sustained single-workspace full-payload ingestion and session reconstruction on GKE Autopilot + GCS (`16 KiB` full payload per span = `4 KiB` request + `12 KiB` response, `160` spans / `2.50 MiB` per session, `0` errors, `100.0%` committed rows in Zstd Parquet):
+### Perfect linear horizontal scaling
+
+Doubling writers from `16W` to `32W` doubled sustained full-payload HTTP ingest from **1.83 GB/s** to **3.65 GB/s**.
+
+Sustained single-workspace full-payload ingestion and session reconstruction on GKE Autopilot + GCS (realistic LLM/API JSON, `16 KiB` full payload per span, `160` spans / `2.50 MiB` per session, `2.6x-2.9x` Zstd Parquet compression, `100.0%` committed rows, sequential `1W`-`32W` sweep with identical `30s` sustained measurement):
 
 ![TheLake Cluster Performance](docs/benchmarks/assets/writer-linear-scaling.png)
 
-| Scale | Sustained Ingest (Raw JSON) | Spans / sec | Full Sessions / sec | Parquet Written (`60s`) | Full-Session Read (`160` spans, `2.5 MiB`) p50 | PG Catalog CPU |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **1 writer** | **95.0 MB/s** | 5,666 | 35.4 | 8.05 GB | 303.8 ms | 1.6% |
-| **4 writers** | **385.4 MB/s** | 22,984 | 143.7 | 30.02 GB | 259.9 ms | 2.9% |
-| **8 writers** | **745.6 MB/s** (`98.1%` linear) | 44,470 | 277.9 | 59.87 GB | **199.5 ms** | 2.7% |
-| **16 writers** | **1.40 GB/s** (`92.4%` linear) | 83,739 | 523.4 | 118.28 GB | **240.9 ms** | 4.9% |
-| **32 writers** | **2.18 GB/s** | **130,132** | **813.3** | **196.54 GB** | **422.2 ms** | 7.8% |
+| Scale | Sustained Ingest (Raw JSON) | Committed Parquet Flush | Spans / sec | Full Sessions / sec | Parquet Written (`Zstd`) | Full-Session Read (`160` spans, `2.5 MiB`) p50 | Catalog `register_ms` / PG CPU |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **1 writer** | **99.6 MB/s** | **99.6 MB/s** | 5,333 | 33.3 | 2.82 GB (`2.62x`) | **229 ms** | 5 ms / 2.3% |
+| **4 writers** | **459.1 MB/s** | **444.4 MB/s** | 24,587 | 153.7 | 11.17 GB (`2.87x`) | **159 ms** | 6 ms / 2.4% |
+| **8 writers** | **863.7 MB/s** | **829.7 MB/s** | 46,261 | 289.1 | 37.71 GB (`2.95x`) | **283 ms** | 7 ms / 1.7% |
+| **16 writers** | **1.83 GB/s** (`114.1 MB/s/W`) | **1.77 GB/s** | 97,760 | 611.0 | 85.59 GB (`2.77x`) | **312 ms** | 8 ms / 2.8% |
+| **32 writers** | **3.65 GB/s** (`114.1 MB/s/W`) | **3.54 GB/s** (`110.5 MB/s/W`) | **195,605** | **1,222.5** | **196.37 GB** (`2.71x`) | **396 ms** | **12 ms / 5.7%** |
 
-Full methodology, `1W`-`32W` tables, S/M/L read scaling, and reproduction scripts: [`docs/benchmarks/cluster-writer-scaling.md`](docs/benchmarks/cluster-writer-scaling.md).
+### Writer sizing and delivery
+
+At 128 concurrent clients and the same 16 writer vCPU / 32 GiB budget, eight
+2 vCPU / 4 GiB writers committed **740.08 MiB/s** versus **456.87 MiB/s** for four
+4 vCPU / 8 GiB writers. At larger scale, a 32-writer layout with 2 vCPU / 8 GiB
+per writer and a separate summary worker committed **3,445.20 MiB/s** at
+768 clients, with 12.25 s ingest p95. Its final catalog count matched all
+acknowledged rows, with zero timed ingest errors. It used 68 vCPU for ingest
+and summaries. The fresh 128-vCPU reference recorded 4,620.42 MiB/s at
+1,024 clients.
+
+[Writer-sizing charts, delivery checks, and PostgreSQL results](docs/benchmarks/report.md#4-writer-sizing-and-catalog-tuning)
+
+### Workspace Column Promotion (`Promoted` vs. `VARIANT` SQL)
+
+Arbitrary span attributes land in Parquet Variant columns. Promote hot keys to typed Parquet columns when you need faster filters and grouping, up to **`6.12x` faster `GROUP BY`** and **`2.16x` faster point lookups**, with the original payload kept:
+
+![S/M/L Read Scaling and Promoted vs VARIANT SQL](docs/benchmarks/assets/sml-read-scaling.png)
+
+| Cluster Tier | Topology | Warm Read Throughput | Point Lookup (`Promoted` vs. `VARIANT`) | `GROUP BY` Aggregation (`Promoted` vs. `VARIANT`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Small** | 1W / 1R (2 vCPU) | 5.09 MB/s | 128.1 ms vs. 167.1 ms (**1.30x faster**) | 70.0 ms vs. 204.5 ms (**2.92x faster**) |
+| **Medium** | 4W / 2R (4 vCPU) | 15.82 MB/s (`3.11x`) | 290.6 ms vs. 318.8 ms (**1.10x faster**) | 90.8 ms vs. 268.2 ms (**2.95x faster**) |
+| **Large** | 8W / 4R (4 vCPU) | **32.87 MB/s** (`6.45x`) | 1,824.6 ms vs. 3,935.8 ms (**2.16x faster**) | **97.7 ms vs. 597.6 ms (6.12x faster)** |
+
+Full methodology, `1W`-`32W` tables, S/M/L read scaling, promoted-column microbenchmarks, and reproduction scripts: [`docs/benchmarks/report.md`](docs/benchmarks/report.md).
+
+## Open Parquet
+
+Committed trace files are Apache Parquet (Zstd), sorted by `session_id, timestamp, trace_id`. DuckLake records file history in PostgreSQL for hosted deployments and SQLite for local Blackbox. DuckDB is the SQL engine inside the thelake process.
+
+Parquet readers such as Spark, Trino, Polars, DataFusion, and PyArrow can open individual files. Use DuckLake when querying a table snapshot so that catalog visibility, row deletions, and inlined rows are applied. Inlined rows become available to Parquet readers after maintenance flushes them.
+
+Attributes start as Parquet Variant values. Promotion adds typed Parquet columns for hot keys and keeps the original values.
 
 ## Architecture
 
-DuckLake is the only durable telemetry backend. The catalog is PostgreSQL in
-every environment:
+DuckLake is the durable telemetry backend. Hosted deployments use PostgreSQL.
+`blackbox up` uses a SQLite catalog and local Parquet from the same TheLake
+runtime on `main`.
 
 ```text
 OTLP HTTP/gRPC
@@ -62,7 +94,7 @@ OTLP HTTP/gRPC
   -> W3C baggage extraction + bounded 2s trace session correlation
   -> Arrow + temporary Parquet
   -> DuckLake transaction
-  -> PostgreSQL DuckLake catalog
+  -> DuckLake catalog (PostgreSQL or local SQLite)
   -> inlined rows or Parquet under data_path
 ```
 
@@ -116,8 +148,8 @@ GitHub Actions (Make-only; cache under `~/.cache/thelake` via
 `.github/actions/thelake-cache`):
 
 - `.github/workflows/ci.yml` — on push/PR: `make doctor` → `setup` →
-  `check-fmt` / `lint` / `test`, plus separate DuckLake E2E and Explorer UI
-  jobs. Local pre-merge gate remains `make setup && make ci` (warm SLO ≤ 18m).
+  `check-fmt` / `lint` / `test`, plus separate DuckLake E2E and
+  candidate HTTP smoke jobs. Local pre-merge gate remains `make setup && make ci` (warm SLO ≤ 18m).
 - `.github/workflows/staging.yml` — after `CI` succeeds for a push to `main`,
   publishes the `softprobe/thelake` Docker image with a `staging-<commit SHA>` tag and calls the
   `deployment-k8s` GitOps repo to update the image pins, deploy staging, and
@@ -137,14 +169,14 @@ export ASSERTION_HMAC_SECRET=dev-assertion
 make run
 ```
 
-Open the session and trace UI at `http://127.0.0.1:8090/explorer/`. Bind a
-workspace with `POST /v1/workspaces` and the admin key, then call `/v1` data
-routes with `X-Softprobe-Assertion` for that workspace UUID.
+Bind a workspace with `POST /v1/workspaces` and the admin key. Call `/v1` data
+routes with `X-Softprobe-Assertion` for that workspace UUID. Blackbox serves
+Explorer.
 
 Defaults:
 
 - HTTP: `0.0.0.0:8090`
-- OTLP/gRPC traces: `0.0.0.0:4317`
+- OTLP/gRPC traces: `0.0.0.0:4317` (accepts gzip and uncompressed requests)
 - config file: `config.yaml`
 
 Set `SOFTPROBE_GRPC_DISABLE=1` to disable the gRPC listener.

@@ -98,13 +98,20 @@ async fn v1_provision_scope(
 
     let default_ducklake = &workspaces.config().ducklake;
     let hints = body.storage_hints.unwrap_or_default();
-    let metadata_schema = hints
-        .ducklake_metadata_schema
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&default_ducklake.metadata_schema)
-        .to_string();
+    let default_schema = default_ducklake.effective_metadata_schema();
+    let is_sqlite =
+        crate::config::extract_sqlite_catalog_path(&default_ducklake.metadata_path).is_some();
+    let metadata_schema = if is_sqlite {
+        "main".to_string()
+    } else {
+        hints
+            .ducklake_metadata_schema
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_schema)
+            .to_string()
+    };
     let data_path = hints
         .ducklake_data_path
         .as_deref()

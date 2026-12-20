@@ -40,49 +40,14 @@ pub fn insert_name_mappings_sql(quoted_schema: &str) -> String {
     render_schema(include_str!("insert_name_mappings.sql"), quoted_schema)
 }
 
-pub fn insert_snapshot_sql(quoted_schema: &str) -> String {
-    render_schema(include_str!("insert_snapshot.sql"), quoted_schema)
-}
-
-pub fn insert_snapshot_changes_sql(quoted_schema: &str) -> String {
-    render_schema(include_str!("insert_snapshot_changes.sql"), quoted_schema)
-}
-
-pub fn insert_data_file_sql(quoted_schema: &str) -> String {
-    render_schema(include_str!("insert_data_file.sql"), quoted_schema)
-}
-
-pub fn insert_file_partition_values_sql(quoted_schema: &str) -> String {
-    render_schema(
-        include_str!("insert_file_partition_values.sql"),
-        quoted_schema,
-    )
-}
-
-pub fn insert_file_column_stats_sql(quoted_schema: &str) -> String {
-    render_schema(include_str!("insert_file_column_stats.sql"), quoted_schema)
-}
-
 pub fn load_table_stats_sql(quoted_schema: &str) -> String {
     render_schema(include_str!("load_table_stats.sql"), quoted_schema)
-}
-
-pub fn update_table_stats_sql(quoted_schema: &str) -> String {
-    render_schema(include_str!("update_table_stats.sql"), quoted_schema)
-}
-
-pub fn insert_table_stats_sql(quoted_schema: &str) -> String {
-    render_schema(include_str!("insert_table_stats.sql"), quoted_schema)
 }
 
 pub fn load_table_column_stats_sql(quoted_schema: &str) -> String {
     render_schema(include_str!("load_table_column_stats.sql"), quoted_schema)
 }
 
-pub fn delete_table_column_stats_sql(quoted_schema: &str) -> String {
-    render_schema(include_str!("delete_table_column_stats.sql"), quoted_schema)
-}
-
-pub fn insert_table_column_stats_sql(quoted_schema: &str) -> String {
-    render_schema(include_str!("insert_table_column_stats.sql"), quoted_schema)
+pub fn commit_direct_register_sql(quoted_schema: &str) -> String {
+    render_schema(include_str!("commit_direct_register.sql"), quoted_schema)
 }

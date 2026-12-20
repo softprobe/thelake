@@ -139,10 +139,57 @@ pub async fn create_router_with_roles(
     control_plane: Option<ControlPlaneRuntime>,
     roles: &crate::roles::ThelakeRoleSet,
 ) -> anyhow::Result<(Router, AppState)> {
+    create_router_with_runtime_roles(config, control_plane, roles, roles).await
+}
+
+/// Construct storage lanes independently of the HTTP routes exposed to callers.
+/// Runtime roles must include every role used by the exposed routes.
+pub async fn create_router_with_runtime_roles(
+    config: Arc<Config>,
+    control_plane: Option<ControlPlaneRuntime>,
+    roles: &crate::roles::ThelakeRoleSet,
+    runtime_roles: &crate::roles::ThelakeRoleSet,
+) -> anyhow::Result<(Router, AppState)> {
+    create_router_with_runtime_roles_and_hooks(
+        config,
+        control_plane,
+        roles,
+        runtime_roles,
+        Vec::new(),
+    )
+    .await
+}
+
+/// Build a role-filtered router with extra workspace span commit hooks.
+pub async fn create_router_with_roles_and_hooks(
+    config: Arc<Config>,
+    control_plane: Option<ControlPlaneRuntime>,
+    roles: &crate::roles::ThelakeRoleSet,
+    hooks: Vec<Arc<dyn crate::ingest::SpanCommitHook>>,
+) -> anyhow::Result<(Router, AppState)> {
+    create_router_with_runtime_roles_and_hooks(config, control_plane, roles, roles, hooks).await
+}
+
+/// Build a role-filtered router with separate storage lanes and span commit hooks.
+/// Runtime roles must include every role used by the exposed routes.
+pub async fn create_router_with_runtime_roles_and_hooks(
+    config: Arc<Config>,
+    control_plane: Option<ControlPlaneRuntime>,
+    roles: &crate::roles::ThelakeRoleSet,
+    runtime_roles: &crate::roles::ThelakeRoleSet,
+    hooks: Vec<Arc<dyn crate::ingest::SpanCommitHook>>,
+) -> anyhow::Result<(Router, AppState)> {
     let shared_mode =
         config.ducklake.workspace_scope_mode == crate::workspace_scope::WorkspaceScopeMode::Shared;
-    let workspace_manager =
-        Arc::new(WorkspaceManager::connect_with_roles(config, control_plane.clone(), roles).await?);
+    let workspace_manager = Arc::new(
+        WorkspaceManager::connect_with_roles_and_hooks(
+            config,
+            control_plane.clone(),
+            runtime_roles,
+            hooks,
+        )
+        .await?,
+    );
     let state = AppState {
         workspaces: workspace_manager,
     };
@@ -152,7 +199,7 @@ pub async fn create_router_with_roles(
         .workspaces
         .provision_scope(crate::workspace::ScopeProvisioningRequest {
             scope_id: crate::workspace_scope::DEFAULT_WORKSPACE_ID.to_string(),
-            metadata_schema: ducklake.metadata_schema.clone(),
+            metadata_schema: ducklake.effective_metadata_schema().to_string(),
             data_path: ducklake.data_path.clone(),
         })
         .await
@@ -164,7 +211,7 @@ pub async fn create_router_with_roles(
             .open_configured_lake()
             .await
             .map_err(|error| anyhow::anyhow!("shared DuckLake startup gate: {error}"))?;
-        if roles.has_maintenance() {
+        if runtime_roles.has_maintenance() {
             state
                 .workspaces
                 .maintenance_engine()
@@ -226,7 +273,6 @@ pub async fn create_router_with_roles(
     let mut router = router.with_state(state.clone());
     if roles.has_query() {
         router = router
-            .merge(crate::website::explorer_routes())
             // Landing page last: explicit `/`, CSS/JS, robots/sitemap/llms, `/assets/*`
             // only — must not shadow `/v1/*`, `/health`, `/ready`, OpenAPI, or swagger.
             .merge(crate::website::routes());

@@ -63,3 +63,27 @@ pub(crate) fn traces_invalid_provenance_count_sql(qualified_table: &str) -> Stri
     include_str!("traces_invalid_provenance_count.sql")
         .replace("{{qualified_table}}", qualified_table)
 }
+
+pub(crate) fn sqlite_table_exists_sql() -> &'static str {
+    include_str!("sqlite_table_exists.sql")
+}
+
+pub(crate) fn sqlite_catalog_metadata_ensure_table_sql() -> &'static str {
+    include_str!("sqlite_catalog_metadata_ensure_table.sql")
+}
+
+pub(crate) fn sqlite_catalog_metadata_read_sql() -> &'static str {
+    include_str!("sqlite_catalog_metadata_read.sql")
+}
+
+pub(crate) fn sqlite_catalog_metadata_upsert_sql() -> &'static str {
+    include_str!("sqlite_catalog_metadata_upsert.sql")
+}
+
+pub(crate) fn sqlite_catalog_metadata_delete_sql() -> &'static str {
+    include_str!("sqlite_catalog_metadata_delete.sql")
+}
+
+pub(crate) fn sqlite_promotion_specs_all_telemetry_sql() -> &'static str {
+    include_str!("sqlite_promotion_specs_all_telemetry.sql")
+}

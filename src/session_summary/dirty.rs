@@ -1,5 +1,6 @@
 //! Ephemeral fold of one flush batch → durable dirty UPSERT (process-stateless).
 
+use crate::metadata::MetadataStore;
 use crate::models::Span;
 use crate::workspace::quote_pg_ident;
 use anyhow::{anyhow, Context, Result};
@@ -200,10 +201,16 @@ where
     out
 }
 
-/// Postgres dirty-queue writer for one tenant metadata schema.
+#[derive(Clone)]
+enum DirtyBackend {
+    Metadata(Arc<dyn MetadataStore>),
+    Postgres(Pool),
+}
+
+/// Durable dirty-queue writer for one metadata scope.
 #[derive(Clone)]
 pub struct SessionSummaryDirty {
-    pool: Pool,
+    backend: DirtyBackend,
     metadata_schema: String,
     workspace_id: String,
     workspace_scoped: bool,
@@ -217,7 +224,7 @@ impl SessionSummaryDirty {
         workspace_id: impl Into<String>,
     ) -> Self {
         Self {
-            pool,
+            backend: DirtyBackend::Postgres(pool),
             metadata_schema: metadata_schema.into(),
             workspace_id: workspace_id.into(),
             workspace_scoped: false,
@@ -231,10 +238,25 @@ impl SessionSummaryDirty {
         workspace_id: impl Into<String>,
     ) -> Self {
         Self {
-            pool,
+            backend: DirtyBackend::Postgres(pool),
             metadata_schema: metadata_schema.into(),
             workspace_id: workspace_id.into(),
             workspace_scoped: true,
+            limiter: Arc::new(DirtyHintLimiter::default()),
+        }
+    }
+
+    pub(crate) fn with_metadata(
+        metadata: Arc<dyn MetadataStore>,
+        metadata_schema: impl Into<String>,
+        workspace_id: impl Into<String>,
+        workspace_scoped: bool,
+    ) -> Self {
+        Self {
+            backend: DirtyBackend::Metadata(metadata),
+            metadata_schema: metadata_schema.into(),
+            workspace_id: workspace_id.into(),
+            workspace_scoped,
             limiter: Arc::new(DirtyHintLimiter::default()),
         }
     }
@@ -281,8 +303,29 @@ impl SessionSummaryDirty {
         if hints.is_empty() {
             return Ok(());
         }
-        let client = self
-            .pool
+        match &self.backend {
+            DirtyBackend::Metadata(metadata) => {
+                metadata
+                    .upsert_dirty(
+                        &self.metadata_schema,
+                        &self.workspace_id,
+                        self.workspace_scoped,
+                        hints,
+                    )
+                    .await
+            }
+            DirtyBackend::Postgres(_) => self.upsert_dirty_pg(hints).await,
+        }
+    }
+
+    pub(crate) async fn upsert_dirty_pg(&self, hints: &[DirtyHint]) -> Result<()> {
+        if hints.is_empty() {
+            return Ok(());
+        }
+        let DirtyBackend::Postgres(pool) = &self.backend else {
+            return Err(anyhow!("upsert_dirty_pg called on non-Postgres writer"));
+        };
+        let client = pool
             .get()
             .await
             .map_err(|e| anyhow!("session_summary dirty pool get: {e}"))?;

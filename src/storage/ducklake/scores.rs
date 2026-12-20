@@ -196,7 +196,7 @@ mod tests {
             .expect("record batch");
             let temp_path =
                 DuckLakeWriter::write_temp_parquet("scores", &[batch]).expect("temp parquet");
-            let escaped = escape_sql_literal(temp_path.to_string_lossy().as_ref());
+            let escaped = escape_sql_literal(&temp_path.0.to_string_lossy());
             let window = crate::sql::bounds::score_idempotency_window();
             let insert_sql = crate::sql::writer::insert_deduped_parquet_sql(
                 "scores",
@@ -207,7 +207,6 @@ mod tests {
                 Some(&window),
             );
             let res = crate::sql::execute_batch_for_parquet_ingest(&conn, &insert_sql);
-            let _ = std::fs::remove_file(&temp_path);
             res.expect("deduped score insert");
         }
 
@@ -267,7 +266,7 @@ mod tests {
             .expect("record batch");
             let temp_path =
                 DuckLakeWriter::write_temp_parquet("scores", &[batch]).expect("temp parquet");
-            let escaped = escape_sql_literal(temp_path.to_string_lossy().as_ref());
+            let escaped = escape_sql_literal(&temp_path.0.to_string_lossy());
             let window = crate::sql::bounds::score_idempotency_window();
             let insert_sql = crate::sql::writer::insert_deduped_parquet_sql_for_workspace(
                 "scores",
@@ -278,7 +277,6 @@ mod tests {
                 Some(&window),
             );
             let res = crate::sql::execute_batch_for_parquet_ingest(&conn, &insert_sql);
-            let _ = std::fs::remove_file(&temp_path);
             res.expect("shared deduped score insert");
         }
 

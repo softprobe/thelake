@@ -206,7 +206,7 @@ pub async fn ingest_otlp<B: PromotionContractBackend + Sync>(
                     string_kv("service.name", service_name),
                     string_kv("sp.app.id", "promotion-contract"),
                 ],
-                dropped_attributes_count: 0,
+                ..Default::default()
             }),
             scope_spans: vec![ScopeSpans {
                 scope: Some(InstrumentationScope {

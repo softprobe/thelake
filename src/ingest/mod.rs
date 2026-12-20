@@ -59,11 +59,17 @@ impl IngestEngine {
         resolver: DuckLakeScopeResolver,
         binding: WorkspaceBinding,
         pool: Arc<CatalogPool>,
+        extra_hooks: &[Arc<dyn SpanCommitHook>],
     ) -> Result<Arc<Self>> {
         let workspace_id = binding.workspace_id.clone();
         let writer = Arc::new(DuckLakeWriter::new(binding, pool)?);
-        let post_commit =
-            post_commit_hooks_for(config, &resolver, &workspace_id, writer.metadata_schema());
+        let post_commit = post_commit_hooks_for(
+            config,
+            &resolver,
+            &workspace_id,
+            writer.metadata_schema(),
+            extra_hooks,
+        );
         Ok(Arc::new(Self::from_writer(
             writer,
             resolver,
@@ -86,7 +92,7 @@ impl IngestEngine {
         let pool = CatalogSessions::new(Arc::new(config.clone()), resolver.clone())
             .pool_for(&scope)
             .await?;
-        Self::bound(config, resolver, binding, pool)
+        Self::bound(config, resolver, binding, pool, &[])
     }
 
     fn from_writer(
@@ -372,22 +378,23 @@ pub(crate) fn post_commit_hooks_for(
     resolver: &DuckLakeScopeResolver,
     workspace_id: &str,
     metadata_schema: &str,
+    extra_hooks: &[Arc<dyn SpanCommitHook>],
 ) -> PostCommitHooks {
-    let dirty = if config.ducklake.workspace_scope_mode == WorkspaceScopeMode::Shared {
-        SessionSummaryDirty::new_for_workspace(
-            resolver.pool().clone(),
-            metadata_schema,
-            workspace_id,
-        )
-    } else {
-        SessionSummaryDirty::new(resolver.pool().clone(), metadata_schema, workspace_id)
-    };
-    let tag_index = crate::tag_index::TagIndexWriter::new(
-        resolver.pool().clone(),
+    let workspace_scoped = config.ducklake.workspace_scope_mode == WorkspaceScopeMode::Shared;
+    let dirty = SessionSummaryDirty::with_metadata(
+        Arc::clone(resolver.metadata()),
         metadata_schema,
         workspace_id,
+        workspace_scoped,
     );
-    PostCommitHooks::new(vec![Arc::new(dirty), Arc::new(tag_index)])
+    let mut hooks: Vec<Arc<dyn SpanCommitHook>> = vec![Arc::new(dirty)];
+    if let Some(pool) = resolver.pg_pool() {
+        let tag_index =
+            crate::tag_index::TagIndexWriter::new(pool.clone(), metadata_schema, workspace_id);
+        hooks.push(Arc::new(tag_index));
+    }
+    hooks.extend(extra_hooks.iter().cloned());
+    PostCommitHooks::new(hooks)
 }
 
 #[cfg(test)]

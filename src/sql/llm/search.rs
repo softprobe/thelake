@@ -19,6 +19,9 @@ pub struct SpanSearchRequest {
     pub user_id: Option<String>,
     pub session_id: Option<String>,
     pub trace_id: Option<String>,
+    pub name: Option<String>,
+    pub service: Option<String>,
+    pub status: Option<String>,
     pub limit: Option<usize>,
     pub cursor: Option<String>,
 }

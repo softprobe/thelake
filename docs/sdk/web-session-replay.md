@@ -39,9 +39,8 @@ emitted on `softprobe.http.body.capture` child spans.
 | Producer | [`@softprobe/web-record`](https://github.com/softprobe/softprobe-js/tree/main/packages/web-record) | rrweb capture and OpenTelemetry browser spans → OTLP |
 | Host SPA | [`softprobe-code`](https://github.com/softprobe/softprobe-code) `web-record-boot.ts` | Boot after `ses_*` is in the URL |
 | Store / query | [`thelake`](https://github.com/softprobe/thelake) | Ingest + `GET …/recording` |
-| Player | [`sp-llm` Explorer](https://github.com/softprobe/sp-llm/tree/main/apps/explorer) | Conversation / Web replay tabs |
+| Player | [Blackbox Explorer](https://github.com/softprobe/blackbox/tree/main/explorer) | Session Replay tab |
 
-Merge order for the feature PRs: softprobe-js → thelake → softprobe-code → sp-llm.
 
 ## OTLP contract
 
@@ -60,13 +59,9 @@ Credentials and `{baseUrl}/v1/traces` come from `@softprobe/tracing/config`
 
 ## Explorer
 
-1. Run local thelake (`make e2e-up` from this repo) or point at a deployed runtime
-   that includes the recording query API.
-2. `pnpm --filter @softprobe/explorer dev` → http://127.0.0.1:5173
-3. Connection (dev defaults): empty base URL (Vite `/v1` proxy → `:8091`) + token
-   `e2e-token`. Hosted smoke defaults are rewritten in DEV when still set to
-   production thelake.
-4. Open a session → **Web replay**. Empty sessions show **No web recording**.
+1. Start the Blackbox binary with `bin/blackbox up` from an unpacked release.
+2. Open `http://127.0.0.1:8090`. Send browser OTLP to the same origin at `/v1/traces`.
+3. Open a recorded session and select **Replay**.
 
 The player scales to the pane width (and height). Recording query responses may
 set `truncated: true` when the batch limit (default 50, max 200) is hit — narrow
@@ -83,21 +78,18 @@ cd thelake
 cargo test --lib api::llm::query::tests::recording
 cargo test --test tests session_recording_query -- --test-threads=1
 
-# explorer
-cd sp-llm/apps/explorer && npm test && npm run typecheck
-
-# stack
-cd sp-llm && make e2e-up
-# softprobe-code: sibling softprobe-js required until @softprobe/web-record is published
-# export INGESTION_KEY=e2e-token OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:8091/v1/traces
+# From the Blackbox checkout
+pnpm --dir explorer install --frozen-lockfile
+pnpm --dir explorer typecheck
+pnpm --dir explorer test
+CI=true make e2e
 ```
 
 ### Browser CORS
 
 SPA exports use `Authorization: Bearer …`, which triggers a CORS OPTIONS
 preflight **without** that header. thelake skips auth for `OPTIONS /v1/*` and
-keeps CORS outermost so browser ingest works. Explorer still proxies `/v1` in
-dev and strips `Origin` for hosted thelake quirks.
+keeps CORS outermost so browser ingest works. Explorer uses Blackbox’s same-origin API and Vite proxies `/v1` to the local Blackbox API during SPA development.
 
 ## Known limitations
 
@@ -117,4 +109,4 @@ dev and strips `Origin` for hosted thelake quirks.
 
 - thelake [instrumentation guide — web session recording](../how-to/instrumentation.md#web-session-recording-rrweb)
 - [`@softprobe/web-record` README](https://github.com/softprobe/softprobe-js/blob/main/packages/web-record/README.md)
-- [Explorer app README](https://github.com/softprobe/sp-llm/blob/main/apps/explorer/README.md)
+- [Blackbox and its embedded Explorer](https://github.com/softprobe/blackbox#readme)

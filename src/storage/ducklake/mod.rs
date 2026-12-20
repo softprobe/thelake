@@ -38,5 +38,7 @@ pub use attach::{
     migrate_ducklake_catalog_from_config, open_attached_from_config, open_attached_from_warehouse,
     AttachedSession,
 };
-pub(crate) use util::{cache_httpfs_disabled_by_env, parse_postgres_kv_config, quote_pg_ident};
+pub(crate) use util::{
+    cache_httpfs_disabled_by_env, parse_postgres_catalog_config, quote_pg_ident,
+};
 pub(crate) use workspace_views::validate_shared_workspace_schema;
