@@ -1882,6 +1882,29 @@ VALUES ('legacy-disagreed-inactive', 'softprobe.promotion.v1', 'telemetry_column
         .expect("seed disagreed inactive promotion_specs row");
         open_fresh_workspace_expect_err(&config, &workspace_id, "inconsistent target metadata")
             .await;
+
+        // 6) Codex R4 NEW P1-19: Damaged/unparseable nonempty telemetry `manifest_json` on an
+        //    inactive row MUST ALSO fail cold-startup preflight (never silently return 0 columns)!
+        pg.execute(
+            &format!(
+                "DELETE FROM \"{schema}\".promotion_specs WHERE spec_id = 'legacy-disagreed-inactive'"
+            ),
+            &[],
+        )
+        .await
+        .expect("remove disagreed row");
+        let damaged_yaml = "target: {tables: [traces]}\ncolumns: [{name: ingest_provenance}";
+        pg.execute(
+            &format!(
+                r#"INSERT INTO "{schema}".promotion_specs
+  (spec_id, spec_version, target_kind, target_tables, manifest_json, manifest_hash, status)
+VALUES ('legacy-damaged-inactive', 'softprobe.promotion.v1', 'telemetry_columns', 'traces', $1, 'dmg1', 'inactive')"#
+            ),
+            &[&damaged_yaml],
+        )
+        .await
+        .expect("seed damaged inactive row");
+        open_fresh_workspace_expect_err(&config, &workspace_id, "unparseable manifest_json").await;
     }
 
     /// Codex P0-02 + P1-06 E2E (BOTH Isolated & Shared modes): Real DuckLake promoted
@@ -2826,16 +2849,23 @@ CREATE TRIGGER trg_fail_catalog_register
                     }]
                 },
                 {
-                    // Codex R3 P0-04: Duplicate same-side Events (`http.request` #1 carries
-                    // `payload.omitted_reason`, `http.request` #2 carries `SECRET_DUP_EVENT_REQ`)
-                    // AND Resource-level dedicated Target `sp_target_req`!
+                    // Codex R3/R4 P0-04: Duplicate same-side Events (`http.request` #1 carries
+                    // `payload.omitted_reason`, `http.request` #2 carries `SECRET_DUP_EVENT_REQ`),
+                    // Resource-level `sp_target_req` + `db.statement`, AND Scope/Link Targets!
                     "resource": {
                         "attributes": [
                             { "key": "service.name", "value": { "stringValue": "p04-dup-res-svc" } },
-                            { "key": "sp_target_req", "value": { "stringValue": "SECRET_RESOURCE_TARGET_REQ" } }
+                            { "key": "sp_target_req", "value": { "stringValue": "SECRET_RESOURCE_TARGET_REQ" } },
+                            { "key": "db.statement", "value": { "stringValue": "SECRET_RESOURCE_DB_STMT" } }
                         ]
                     },
                     "scopeSpans": [{
+                        "scope": {
+                            "name": "p04-scope",
+                            "attributes": [
+                                { "key": "sp_target_req", "value": { "stringValue": "SECRET_SCOPE_TARGET_REQ" } }
+                            ]
+                        },
                         "spans": [{
                             "traceId": trace_dup_res,
                             "spanId": "000000000004f001",
@@ -2846,6 +2876,13 @@ CREATE TRIGGER trg_fail_catalog_register
                             "attributes": [
                                 { "key": "session.id", "value": { "stringValue": "ses-p04-dup" } }
                             ],
+                            "links": [{
+                                "traceId": trace_ded,
+                                "spanId": "000000000004d001",
+                                "attributes": [
+                                    { "key": "sp_target_req", "value": { "stringValue": "SECRET_LINK_TARGET_REQ" } }
+                                ]
+                            }],
                             "events": [
                                 {
                                     "name": "http.request",
@@ -2859,6 +2896,13 @@ CREATE TRIGGER trg_fail_catalog_register
                                     "timeUnixNano": (now_ns + 4_200_000).to_string(),
                                     "attributes": [
                                         { "key": "http.request.body", "value": { "stringValue": "SECRET_DUP_EVENT_REQ" } }
+                                    ]
+                                },
+                                {
+                                    "name": "db.query",
+                                    "timeUnixNano": (now_ns + 4_300_000).to_string(),
+                                    "attributes": [
+                                        { "key": "payload.omitted_reason", "value": { "stringValue": "policy_suppressed" } }
                                     ]
                                 }
                             ]
@@ -2952,6 +2996,47 @@ CREATE TRIGGER trg_fail_catalog_register
             assert!(
                 !ses_body.contains("SECRET_"),
                 "/v1/sessions/{session_id} leaked suppressed Target bytes: {ses_body}"
+            );
+        }
+
+        // Codex R4 NEW P0-07 E2E: Real Tempo `/api/search` MUST return 0 matches on BOTH positive
+        // and negative HTTP request-body predicates for `trace_dup_res` (side-specific Event-level
+        // `payload.omitted_reason`), while raw DuckLake recording storage stays 100% lossless!
+        for raw_q in [
+            r#"{ span.http.request.body = "SECRET_DUP_EVENT_REQ" }"#,
+            r#"{ span.http.request.body != "other" }"#,
+        ] {
+            let encoded_q = raw_q
+                .replace('{', "%7B")
+                .replace('}', "%7D")
+                .replace(' ', "%20")
+                .replace('"', "%22")
+                .replace('!', "%21")
+                .replace('=', "%3D");
+            let mut search_req = Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/search?q={encoded_q}&start={start_s}&end={end_s}&limit=50"
+                ))
+                .body(Body::empty())
+                .unwrap();
+            search_req.extensions_mut().insert(mock_auth(&workspace_id));
+            let search_resp = router
+                .clone()
+                .oneshot(search_req)
+                .await
+                .expect("tempo search p07");
+            assert_eq!(search_resp.status(), StatusCode::OK);
+            let search_body = read_json(search_resp).await;
+            let matched_ids: Vec<&str> = search_body["traces"]
+                .as_array()
+                .expect("traces")
+                .iter()
+                .filter_map(|t| t["traceID"].as_str())
+                .collect();
+            assert!(
+                !matched_ids.contains(&trace_dup_res),
+                "Tempo /api/search {raw_q} matched Event-level omitted recording trace {trace_dup_res}: {matched_ids:?}"
             );
         }
 

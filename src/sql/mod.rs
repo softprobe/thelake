@@ -207,12 +207,51 @@ pub(crate) fn is_missing_target_table_error(err: &dyn std::fmt::Display, table_r
     false
 }
 
+/// Confirm via DuckDB catalog metadata (`duckdb_tables()` and `duckdb_views()`) that `table_ref`
+/// truly does NOT exist before downgrading a `DESCRIBE` error to "table absent" (R4 P0-06).
+///
+/// If the target relation DOES exist (e.g., a broken `main.traces` view referencing a dropped
+/// `aux.traces` backing table, whose `DESCRIBE` error literally says `Table with name traces does
+/// not exist!`), OR if catalog inspection itself fails, returns `false` so callers propagate the
+/// original `DESCRIBE` error fail-closed.
+pub(crate) fn is_confirmed_missing_relation(
+    conn: &duckdb::Connection,
+    err: &dyn std::fmt::Display,
+    table_ref: &str,
+) -> bool {
+    if !is_missing_target_table_error(err, table_ref) {
+        return false;
+    }
+    let parts: Vec<String> = table_ref
+        .split('.')
+        .map(|s| s.trim().trim_matches('"').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let (db_opt, schema_opt, rel_name): (Option<&str>, Option<&str>, &str) = match parts.as_slice()
+    {
+        [rel] => (None, None, rel.as_str()),
+        [schema, rel] => (None, Some(schema.as_str()), rel.as_str()),
+        [.., db, schema, rel] => (Some(db.as_str()), Some(schema.as_str()), rel.as_str()),
+        [] => return false,
+    };
+    const RELATION_EXISTS_SQL: &str = include_str!("ducklake/relation_exists.sql");
+    match conn.query_row(
+        RELATION_EXISTS_SQL,
+        duckdb::params![db_opt, schema_opt, rel_name],
+        |row| row.get::<_, bool>(0),
+    ) {
+        Ok(exists) => !exists,
+        Err(_) => false,
+    }
+}
+
 /// Inspect physical `traces` columns on an attached DuckDB connection to detect optional promoted
 /// replay columns (`record_replay_id`, `record_environment`).
 ///
-/// Fail-closed (R2 P0-02): ONLY a confirmed missing-table `DESCRIBE` error for `table_ref` itself
-/// maps to `ObservationVisibilityColumns::default()`. Every other catalog/metadata error is
-/// propagated so transient probe failures can NEVER silently bypass physical replay isolation.
+/// Fail-closed (R2 P0-02, R4 P0-06): ONLY a confirmed absent relation (`DESCRIBE` missing-target
+/// error AND absent from `duckdb_tables()` / `duckdb_views()`) maps to
+/// `ObservationVisibilityColumns::default()`. Every other catalog/metadata error is propagated so
+/// broken views or transient probe failures can NEVER silently bypass physical replay isolation.
 pub(crate) fn probe_traces_visibility_columns(
     conn: &duckdb::Connection,
     table_ref: &str,
@@ -222,7 +261,7 @@ pub(crate) fn probe_traces_visibility_columns(
             has_record_replay_id: cols.contains_key("record_replay_id"),
             has_record_environment: cols.contains_key("record_environment"),
         }),
-        Err(err) if is_missing_target_table_error(&err, table_ref) => {
+        Err(err) if is_confirmed_missing_relation(conn, &err, table_ref) => {
             Ok(ObservationVisibilityColumns::default())
         }
         Err(err) => Err(anyhow::anyhow!(

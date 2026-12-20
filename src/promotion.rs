@@ -966,23 +966,41 @@ pub fn validate_telemetry_column_additive(
 }
 
 /// Extract declared column names from a raw `promotion_specs.manifest_json` YAML/JSON payload
-/// even if the manifest fails newer strict validation, so clean-catalog preflight fails closed
-/// on any active OR inactive spec declaring reserved columns such as `ingest_provenance`.
-pub fn extract_manifest_column_names_raw(manifest_yaml: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    if let Ok(PromotionManifest::TelemetryColumns(spec)) = parse_promotion_manifest(manifest_yaml) {
-        return spec.columns.into_iter().map(|c| c.name).collect();
+/// even if the manifest fails newer strict validation, failing CLOSED (`Err`) whenever a non-empty
+/// manifest cannot be parsed or contains malformed `columns` declarations so damaged legacy specs
+/// can never silently bypass clean-catalog preflight (R4 P1-19).
+pub fn extract_manifest_column_names_for_preflight(
+    manifest_yaml: &str,
+) -> Result<Vec<String>, String> {
+    if manifest_yaml.trim().is_empty() {
+        return Ok(Vec::new());
     }
-    if let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(manifest_yaml) {
-        if let Some(cols) = doc.get("columns").and_then(|v| v.as_sequence()) {
-            for col in cols {
-                if let Some(name) = col.get("name").and_then(|v| v.as_str()) {
-                    names.push(name.to_string());
-                }
-            }
+    if let Ok(PromotionManifest::TelemetryColumns(spec)) = parse_promotion_manifest(manifest_yaml) {
+        return Ok(spec.columns.into_iter().map(|c| c.name).collect());
+    }
+    let doc = serde_yaml::from_str::<serde_yaml::Value>(manifest_yaml)
+        .map_err(|err| format!("invalid YAML/JSON manifest: {err}"))?;
+    if !doc.is_mapping() {
+        return Err("telemetry manifest_json must be a YAML/JSON mapping".to_string());
+    }
+    let mut names = Vec::new();
+    if let Some(cols_val) = doc.get("columns") {
+        let cols = cols_val.as_sequence().ok_or_else(|| {
+            "telemetry manifest_json `columns` field must be a sequence".to_string()
+        })?;
+        for (idx, col) in cols.iter().enumerate() {
+            let name = col
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    format!("telemetry manifest_json `columns[{idx}].name` is missing or invalid")
+                })?;
+            names.push(name.to_string());
         }
     }
-    names
+    Ok(names)
 }
 
 /// Validate that the COMPLETE set of active `telemetry_columns` manifests has zero conflicting
@@ -1248,10 +1266,19 @@ pub fn extract_telemetry_promoted_value(
 
     let raw_result: Result<Option<String>, PromotionValidationError> = match &column.source {
         PromotionSource::ResourceAttribute { key } => {
-            if row.provenance.is_observation()
-                && PayloadPolicy::is_blocked_observation_promotion_source(key)
-            {
-                Ok(None)
+            if row.provenance.is_observation() {
+                if PayloadPolicy::is_blocked_observation_promotion_source(key) {
+                    Ok(None)
+                } else if PayloadPolicy::is_legacy_payload_attribute(key) {
+                    Ok(resolve_canonical_observation_resource_payload_attr(
+                        row,
+                        key,
+                        global_suppressed,
+                        headers_disabled,
+                    ))
+                } else {
+                    Ok(row.resource_attributes.get(key).cloned())
+                }
             } else {
                 Ok(row.resource_attributes.get(key).cloned())
             }
@@ -1396,15 +1423,108 @@ fn resolve_canonical_observation_event_attr(
             return row.http_response_headers.map(str::to_owned);
         }
     }
-    let event = row.events.iter().find(|event| event.name == event_name)?;
-    if is_headers {
-        if event_has_non_empty_attr(event, status_keys::PAYLOAD_HEADERS_OMITTED_REASON) {
-            return None;
-        }
-    } else if event_has_non_empty_attr(event, status_keys::PAYLOAD_OMITTED_REASON) {
+    let any_omitted = row.events.iter().any(|ev| {
+        ev.name == event_name
+            && if is_headers {
+                event_has_non_empty_attr(ev, status_keys::PAYLOAD_HEADERS_OMITTED_REASON)
+            } else {
+                event_has_non_empty_attr(ev, status_keys::PAYLOAD_OMITTED_REASON)
+            }
+    });
+    if any_omitted {
         return None;
     }
-    event.attributes.get(key).cloned()
+    row.events
+        .iter()
+        .filter(|event| event.name == event_name)
+        .find_map(|event| event.attributes.get(key).cloned())
+}
+
+/// Apply canonical payload suppression & independent field-level omission authority to
+/// `PromotionSource::ResourceAttribute` when extracting legacy payload aliases on Observation rows
+/// (R4 P1-18).
+fn resolve_canonical_observation_resource_payload_attr(
+    row: &TelemetryPromotionRow<'_>,
+    key: &str,
+    global_suppressed: bool,
+    headers_disabled: bool,
+) -> Option<String> {
+    use crate::payload_policy::{canonical_events, status_keys, PayloadPolicy};
+    if global_suppressed {
+        return None;
+    }
+    let has_event_attr = |event_name: &str, attr_key: &str| {
+        row.events
+            .iter()
+            .any(|ev| ev.name == event_name && event_has_non_empty_attr(ev, attr_key))
+    };
+    if PayloadPolicy::HTTP_REQUEST_BODY_ALIASES.contains(&key)
+        && has_event_attr(
+            canonical_events::HTTP_REQUEST,
+            status_keys::PAYLOAD_OMITTED_REASON,
+        )
+    {
+        return None;
+    }
+    if key == canonical_events::HTTP_REQUEST_HEADERS
+        && (headers_disabled
+            || has_event_attr(
+                canonical_events::HTTP_REQUEST,
+                status_keys::PAYLOAD_HEADERS_OMITTED_REASON,
+            ))
+    {
+        return None;
+    }
+    if PayloadPolicy::HTTP_RESPONSE_BODY_ALIASES.contains(&key)
+        && has_event_attr(
+            canonical_events::HTTP_RESPONSE,
+            status_keys::PAYLOAD_OMITTED_REASON,
+        )
+    {
+        return None;
+    }
+    if key == canonical_events::HTTP_RESPONSE_HEADERS
+        && (headers_disabled
+            || has_event_attr(
+                canonical_events::HTTP_RESPONSE,
+                status_keys::PAYLOAD_HEADERS_OMITTED_REASON,
+            ))
+    {
+        return None;
+    }
+    if (key == canonical_events::DB_QUERY_TEXT || key == "db.statement")
+        && has_event_attr(
+            canonical_events::DB_QUERY,
+            status_keys::PAYLOAD_OMITTED_REASON,
+        )
+    {
+        return None;
+    }
+    if key == canonical_events::RPC_REQUEST_BODY
+        && has_event_attr(
+            canonical_events::RPC_REQUEST,
+            status_keys::PAYLOAD_OMITTED_REASON,
+        )
+    {
+        return None;
+    }
+    if key == canonical_events::RPC_RESPONSE_BODY
+        && has_event_attr(
+            canonical_events::RPC_RESPONSE,
+            status_keys::PAYLOAD_OMITTED_REASON,
+        )
+    {
+        return None;
+    }
+    if key == canonical_events::MESSAGING_MESSAGE_BODY
+        && has_event_attr(
+            canonical_events::MESSAGING_MESSAGE,
+            status_keys::PAYLOAD_OMITTED_REASON,
+        )
+    {
+        return None;
+    }
+    row.resource_attributes.get(key).cloned()
 }
 
 fn resolve_canonical_observation_payload_attr(

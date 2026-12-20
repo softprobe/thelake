@@ -62,10 +62,36 @@ const FILTER_BASE_CANDIDATE_COLUMNS: &[&str] = &[
     "attributes",
     "resource_attributes",
     "instrumentation_scope",
+    "events",
 ];
 
 const HTTP_BODY_NOT_SUPPRESSED_SQL: &str =
     "COALESCE(CAST(attributes['payload.capture'] AS VARCHAR), '') NOT IN ('disabled', 'policy_suppressed')";
+
+/// Side-specific HTTP body suppression guard evaluated ONLY when a TraceQL predicate or tag filter
+/// explicitly targets one of the 8 HTTP body aliases (`http.request.body` / `http.response.body`
+/// etc.), so ordinary metadata queries still NEVER scan `events` (R4 P0-07).
+///
+/// Guards physical HTTP body predicates against BOTH Span-level `payload.capture` suppression AND
+/// side-specific Event-level `payload.omitted_reason` across ALL same-side Events (`http.request`
+/// or `http.response`), blocking both positive (`=`/`=~`) and negative (`!=`/`!~`) matches on
+/// omitted recording payloads while preserving lossless storage.
+fn http_body_event_not_omitted_sql_for_key(key: &str) -> String {
+    let event_name =
+        if crate::payload_policy::PayloadPolicy::HTTP_REQUEST_BODY_ALIASES.contains(&key) {
+            crate::payload_policy::canonical_events::HTTP_REQUEST
+        } else {
+            crate::payload_policy::canonical_events::HTTP_RESPONSE
+        };
+    format!(
+        "(CASE WHEN NOT contains(COALESCE(CAST(events AS VARCHAR), ''), 'payload.omitted_reason') \
+         THEN TRUE ELSE len(list_filter(\
+         COALESCE(TRY_CAST(CAST(events AS JSON) AS JSON[]), CAST([] AS JSON[])), \
+         lambda _sp_ev: (COALESCE(json_extract_string(_sp_ev, '$.name'), '') = '{event_name}' \
+         AND length(trim(COALESCE(json_extract_string(json_extract(_sp_ev, '$.attributes'), '$.\"payload.omitted_reason\"'), ''))) > 0)\
+         )) = 0 END)"
+    )
+}
 
 const TRACE_START_NS_EXPR: &str = "CAST(epoch_ns(timestamp) AS BIGINT)";
 const TRACE_END_NS_EXPR: &str =
@@ -727,8 +753,9 @@ fn tag_value_sql(key: &str) -> String {
 fn tag_predicate_sql(key: &str, expected: &str) -> String {
     let actual = tag_value_sql(key);
     if crate::payload_policy::PayloadPolicy::is_http_body_alias(key) {
+        let ev_guard = http_body_event_not_omitted_sql_for_key(key);
         return format!(
-            "({HTTP_BODY_NOT_SUPPRESSED_SQL} AND {actual} IS NOT NULL AND strpos(lower(CAST(({actual}) AS VARCHAR)), lower({})) > 0)",
+            "({HTTP_BODY_NOT_SUPPRESSED_SQL} AND {actual} IS NOT NULL AND strpos(lower(CAST(({actual}) AS VARCHAR)), lower({})) > 0 AND {ev_guard})",
             sql_string_literal(expected)
         );
     }
@@ -894,13 +921,19 @@ fn predicate_sql(
             }
         }
     };
-    // §4.1.C Stage 1 suppression guard: both positive and negative (`!=` / `!~`) predicates on
-    // any of the 8 HTTP body aliases MUST evaluate FALSE when `payload.capture IN ('disabled','policy_suppressed')`.
-    if is_http_body_field {
-        format!("({HTTP_BODY_NOT_SUPPRESSED_SQL} AND ({raw_predicate}))")
-    } else {
-        raw_predicate
+    // §4.1.C Stage 1 suppression guard (R4 P0-07): both positive and negative (`!=` / `!~`)
+    // predicates on any of the 8 HTTP body aliases MUST evaluate FALSE when Span-level
+    // `payload.capture IN ('disabled','policy_suppressed')` OR when ANY same-side canonical Event
+    // (`http.request` / `http.response`) carries a non-empty `payload.omitted_reason`.
+    if let TraceField::Span(key) | TraceField::Unscoped(key) = field {
+        if crate::payload_policy::PayloadPolicy::is_http_body_alias(key) {
+            let ev_guard = http_body_event_not_omitted_sql_for_key(key);
+            return format!(
+                "({HTTP_BODY_NOT_SUPPRESSED_SQL} AND ({raw_predicate}) AND {ev_guard})"
+            );
+        }
     }
+    raw_predicate
 }
 
 #[cfg(test)]

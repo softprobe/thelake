@@ -185,14 +185,28 @@ impl DuckLakeTraceBackend {
             TracePredicate::Less(field, value) => (field, "lt", value),
             TracePredicate::LessOrEqual(field, value) => (field, "lte", value),
         };
-        // Defense-in-depth §4.1.C suppression guard for HTTP body predicates.
-        if matches!(
-            field,
-            TraceField::Span(key) | TraceField::Unscoped(key)
-                if crate::payload_policy::PayloadPolicy::is_http_body_alias(key)
-        ) && span_is_payload_suppressed(span)
-        {
-            return false;
+        // Defense-in-depth §4.1.C suppression guard for HTTP body predicates (Span-level
+        // `payload.capture` AND side-specific Event-level `payload.omitted_reason`) (R4 P0-07).
+        if let TraceField::Span(key) | TraceField::Unscoped(key) = field {
+            if crate::payload_policy::PayloadPolicy::is_http_body_alias(key) {
+                let side_event = if crate::payload_policy::PayloadPolicy::HTTP_REQUEST_BODY_ALIASES
+                    .contains(&key.as_str())
+                {
+                    crate::payload_policy::canonical_events::HTTP_REQUEST
+                } else {
+                    crate::payload_policy::canonical_events::HTTP_RESPONSE
+                };
+                let side_omitted = span.events.iter().any(|ev| {
+                    ev.name == side_event
+                        && ev.attributes.iter().any(|attr| {
+                            attr.key == crate::payload_policy::status_keys::PAYLOAD_OMITTED_REASON
+                                && !attr.value.trim().is_empty()
+                        })
+                });
+                if span_is_payload_suppressed(span) || side_omitted {
+                    return false;
+                }
+            }
         }
         let actual = field_value(field, span);
         if is_status_field(field) {
@@ -800,32 +814,45 @@ fn apply_observation_suppression_to_trace_span(span: &mut TraceSpan) {
         }
     }
 
-    // Pass 3: scrub BOTH `span.attributes` AND `span.resource_attributes` so suppressed authorized
-    // recording Targets (`sp_target_req`, `sp_target_resp`, `sp_target_request_json`, etc.) and
-    // legacy payload attributes NEVER leak through Tempo observation detail or span-set responses
-    // (R2 P0-04, R3 P0-04).
+    // Pass 3: scrub ALL exposed attribute bags — `span.attributes`, `span.resource_attributes`,
+    // `span.instrumentation_scope.attributes`, and `span.links[*].attributes` — including DB/RPC
+    // legacy payload aliases and dedicated recording Targets (`sp_target_req`, `sp_target_resp`,
+    // etc.) so suppressed bytes NEVER leak through Tempo observation responses (R2/R3/R4 P0-04).
+    let flags = crate::payload_policy::ObservationSuppressionFlags {
+        global_suppressed,
+        headers_disabled,
+        req_body_omitted,
+        req_headers_omitted,
+        resp_body_omitted,
+        resp_headers_omitted,
+        db_body_omitted,
+        rpc_req_body_omitted,
+        rpc_resp_body_omitted,
+    };
     for bag in [&mut span.attributes, &mut span.resource_attributes] {
-        if global_suppressed {
-            bag.retain(|attr| !PayloadPolicy::is_suppressed_read_payload_or_target_key(&attr.key));
-        } else {
-            if headers_disabled || req_headers_omitted {
-                bag.retain(|attr| attr.key != canonical_events::HTTP_REQUEST_HEADERS);
-            }
-            if headers_disabled || resp_headers_omitted {
-                bag.retain(|attr| attr.key != canonical_events::HTTP_RESPONSE_HEADERS);
-            }
-            if req_body_omitted {
-                bag.retain(|attr| {
-                    !PayloadPolicy::is_suppressed_request_body_or_target_key(&attr.key)
-                });
-            }
-            if resp_body_omitted {
-                bag.retain(|attr| {
-                    !PayloadPolicy::is_suppressed_response_body_or_target_key(&attr.key)
-                });
+        bag.retain(|attr| !PayloadPolicy::should_scrub_attribute_bag_key(&flags, &attr.key));
+        for attr in bag.iter_mut() {
+            if attr.key == crate::models::span::INSTRUMENTATION_SCOPE_ATTRIBUTE {
+                if let Ok(mut parsed) = serde_json::from_str::<Value>(&attr.value) {
+                    PayloadPolicy::scrub_instrumentation_scope_value(&mut parsed, &flags);
+                    if let Ok(reencoded) = serde_json::to_string(&parsed) {
+                        attr.value = reencoded;
+                    }
+                }
+            } else if attr.key == crate::models::span::LINKS_ATTRIBUTE {
+                if let Ok(mut parsed) = serde_json::from_str::<Value>(&attr.value) {
+                    PayloadPolicy::scrub_links_value(&mut parsed, &flags);
+                    if let Ok(reencoded) = serde_json::to_string(&parsed) {
+                        attr.value = reencoded;
+                    }
+                }
             }
         }
     }
+    if let Some(scope) = span.instrumentation_scope.as_mut() {
+        PayloadPolicy::scrub_instrumentation_scope_value(scope, &flags);
+    }
+    PayloadPolicy::scrub_links_slice(&mut span.links, &flags);
 }
 
 fn cell_bool(value: &Value) -> Option<bool> {

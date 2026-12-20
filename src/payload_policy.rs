@@ -39,6 +39,21 @@ pub enum IngestProvenance {
     Observation,
 }
 
+/// Aggregated two-pass observation payload suppression flags collected across Span capture
+/// attributes and ALL Span Events before scrubbing any Event or attribute bag (R4 P0-04).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ObservationSuppressionFlags {
+    pub global_suppressed: bool,
+    pub headers_disabled: bool,
+    pub req_body_omitted: bool,
+    pub req_headers_omitted: bool,
+    pub resp_body_omitted: bool,
+    pub resp_headers_omitted: bool,
+    pub db_body_omitted: bool,
+    pub rpc_req_body_omitted: bool,
+    pub rpc_resp_body_omitted: bool,
+}
+
 impl IngestProvenance {
     pub const AUTHORIZED_RECORDING_STR: &'static str = "AUTHORIZED_RECORDING";
     pub const OBSERVATION_STR: &'static str = "OBSERVATION";
@@ -293,6 +308,140 @@ impl PayloadPolicy {
     pub fn is_suppressed_response_body_or_target_key(key: &str) -> bool {
         Self::HTTP_RESPONSE_BODY_ALIASES.contains(&key)
             || Self::SUPPRESSED_RESPONSE_TARGET_KEYS.contains(&key)
+    }
+
+    pub fn is_suppressed_db_payload_key(key: &str) -> bool {
+        key == canonical_events::DB_QUERY_TEXT || key == "db.statement"
+    }
+
+    pub fn is_suppressed_rpc_request_payload_key(key: &str) -> bool {
+        key == canonical_events::RPC_REQUEST_BODY
+            || Self::SUPPRESSED_REQUEST_TARGET_KEYS.contains(&key)
+    }
+
+    pub fn is_suppressed_rpc_response_payload_key(key: &str) -> bool {
+        key == canonical_events::RPC_RESPONSE_BODY
+            || Self::SUPPRESSED_RESPONSE_TARGET_KEYS.contains(&key)
+    }
+
+    /// Aggregated two-pass observation payload suppression flags applied across ALL exposed
+    /// attribute bags (`attributes`, `resource_attributes`, `instrumentation_scope.attributes`,
+    /// `links[*].attributes`) and Events (R2/R3/R4 P0-04).
+    pub fn should_scrub_attribute_bag_key(flags: &ObservationSuppressionFlags, key: &str) -> bool {
+        if flags.global_suppressed {
+            return Self::is_suppressed_read_payload_or_target_key(key);
+        }
+        if (flags.headers_disabled || flags.req_headers_omitted)
+            && key == canonical_events::HTTP_REQUEST_HEADERS
+        {
+            return true;
+        }
+        if (flags.headers_disabled || flags.resp_headers_omitted)
+            && key == canonical_events::HTTP_RESPONSE_HEADERS
+        {
+            return true;
+        }
+        if flags.req_body_omitted && Self::is_suppressed_request_body_or_target_key(key) {
+            return true;
+        }
+        if flags.resp_body_omitted && Self::is_suppressed_response_body_or_target_key(key) {
+            return true;
+        }
+        if flags.db_body_omitted && Self::is_suppressed_db_payload_key(key) {
+            return true;
+        }
+        if flags.rpc_req_body_omitted && Self::is_suppressed_rpc_request_payload_key(key) {
+            return true;
+        }
+        if flags.rpc_resp_body_omitted && Self::is_suppressed_rpc_response_payload_key(key) {
+            return true;
+        }
+        false
+    }
+
+    /// Scrub an OTLP JSON attribute container (`Object` map, `Array` of `{"key": ...}` KeyValues,
+    /// or JSON-encoded string of either) using `flags` (R4 P0-04).
+    pub fn scrub_otlp_json_attribute_container(
+        val: &mut serde_json::Value,
+        flags: &ObservationSuppressionFlags,
+    ) {
+        match val {
+            serde_json::Value::Object(map) => {
+                map.retain(|k, _| !Self::should_scrub_attribute_bag_key(flags, k));
+            }
+            serde_json::Value::Array(items) => {
+                items.retain(|item| {
+                    item.get("key")
+                        .and_then(serde_json::Value::as_str)
+                        .is_none_or(|k| !Self::should_scrub_attribute_bag_key(flags, k))
+                });
+            }
+            serde_json::Value::String(encoded) => {
+                if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(encoded) {
+                    if parsed.is_object() || parsed.is_array() {
+                        Self::scrub_otlp_json_attribute_container(&mut parsed, flags);
+                        if let Ok(reencoded) = serde_json::to_string(&parsed) {
+                            *encoded = reencoded;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Scrub `attributes` inside an `instrumentation_scope` JSON object or JSON-encoded string (R4 P0-04).
+    pub fn scrub_instrumentation_scope_value(
+        scope: &mut serde_json::Value,
+        flags: &ObservationSuppressionFlags,
+    ) {
+        match scope {
+            serde_json::Value::Object(obj) => {
+                if let Some(attrs) = obj.get_mut("attributes") {
+                    Self::scrub_otlp_json_attribute_container(attrs, flags);
+                }
+            }
+            serde_json::Value::String(encoded) => {
+                if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(encoded) {
+                    if parsed.is_object() {
+                        Self::scrub_instrumentation_scope_value(&mut parsed, flags);
+                        if let Ok(reencoded) = serde_json::to_string(&parsed) {
+                            *encoded = reencoded;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Scrub `attributes` inside every Link element of a `links` JSON array or slice (R4 P0-04).
+    pub fn scrub_links_slice(links: &mut [serde_json::Value], flags: &ObservationSuppressionFlags) {
+        for link in links.iter_mut() {
+            if let Some(obj) = link.as_object_mut() {
+                if let Some(attrs) = obj.get_mut("attributes") {
+                    Self::scrub_otlp_json_attribute_container(attrs, flags);
+                }
+            }
+        }
+    }
+
+    /// Scrub `links` when stored as a JSON `Value` (either `Array` or JSON-encoded `String`) (R4 P0-04).
+    pub fn scrub_links_value(links: &mut serde_json::Value, flags: &ObservationSuppressionFlags) {
+        match links {
+            serde_json::Value::Array(items) => Self::scrub_links_slice(items, flags),
+            serde_json::Value::String(encoded) => {
+                if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(encoded) {
+                    if let Some(items) = parsed.as_array_mut() {
+                        Self::scrub_links_slice(items, flags);
+                        if let Ok(reencoded) = serde_json::to_string(&parsed) {
+                            *encoded = reencoded;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Recording category discriminator attribute keys stripped from `Observation` spans before

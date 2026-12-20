@@ -416,22 +416,36 @@ pub(crate) fn apply_observation_payload_suppression_to_detail(
         }
     }
 
-    // Pass 3: scrub BOTH `attributes` AND `resource_attributes`.
+    // Pass 3: scrub BOTH `attributes` AND `resource_attributes` (including DB/RPC legacy aliases
+    // and any embedded `__softprobe.instrumentation_scope` / `__softprobe.links` JSON carriers)
+    // (R2/R3/R4 P0-04).
+    let flags = crate::payload_policy::ObservationSuppressionFlags {
+        global_suppressed,
+        headers_disabled,
+        req_body_omitted,
+        req_headers_omitted,
+        resp_body_omitted,
+        resp_headers_omitted,
+        db_body_omitted,
+        rpc_req_body_omitted,
+        rpc_resp_body_omitted,
+    };
     for bag in [attributes, resource_attributes] {
-        if global_suppressed {
-            bag.retain(|k, _| !PayloadPolicy::is_suppressed_read_payload_or_target_key(k));
-        } else {
-            if headers_disabled || req_headers_omitted {
-                bag.remove(canonical_events::HTTP_REQUEST_HEADERS);
+        bag.retain(|k, _| !PayloadPolicy::should_scrub_attribute_bag_key(&flags, k));
+        if let Some(scope_raw) = bag.get_mut(crate::models::span::INSTRUMENTATION_SCOPE_ATTRIBUTE) {
+            if let Ok(mut parsed) = serde_json::from_str::<Value>(scope_raw) {
+                PayloadPolicy::scrub_instrumentation_scope_value(&mut parsed, &flags);
+                if let Ok(reencoded) = serde_json::to_string(&parsed) {
+                    *scope_raw = reencoded;
+                }
             }
-            if headers_disabled || resp_headers_omitted {
-                bag.remove(canonical_events::HTTP_RESPONSE_HEADERS);
-            }
-            if req_body_omitted {
-                bag.retain(|k, _| !PayloadPolicy::is_suppressed_request_body_or_target_key(k));
-            }
-            if resp_body_omitted {
-                bag.retain(|k, _| !PayloadPolicy::is_suppressed_response_body_or_target_key(k));
+        }
+        if let Some(links_raw) = bag.get_mut(crate::models::span::LINKS_ATTRIBUTE) {
+            if let Ok(mut parsed) = serde_json::from_str::<Value>(links_raw) {
+                PayloadPolicy::scrub_links_value(&mut parsed, &flags);
+                if let Ok(reencoded) = serde_json::to_string(&parsed) {
+                    *links_raw = reencoded;
+                }
             }
         }
     }
@@ -573,30 +587,38 @@ fn apply_observation_payload_suppression_to_span_object(object: &mut Map<String,
         }
     }
 
-    // Pass 3: scrub suppressed payload & dedicated Target attributes from BOTH `attributes` AND
-    // `resource_attributes` (R2 P0-04, R3 P0-04).
+    // Pass 3: scrub suppressed payload & dedicated Target attributes from ALL exposed attribute
+    // bags: `attributes`, `resource_attributes`, `instrumentation_scope`, and `links` (including
+    // DB/RPC legacy payload aliases and embedded Scope/Link carriers) (R2/R3/R4 P0-04).
+    let flags = crate::payload_policy::ObservationSuppressionFlags {
+        global_suppressed,
+        headers_disabled,
+        req_body_omitted,
+        req_headers_omitted,
+        resp_body_omitted,
+        resp_headers_omitted,
+        db_body_omitted,
+        rpc_req_body_omitted,
+        rpc_resp_body_omitted,
+    };
     for bag_key in ["attributes", "resource_attributes"] {
         if let Some(Value::Object(attrs)) = object.get_mut(bag_key) {
-            if global_suppressed {
-                attrs.retain(|k, _| !PayloadPolicy::is_suppressed_read_payload_or_target_key(k));
-            } else {
-                if headers_disabled || req_headers_omitted {
-                    attrs.remove(canonical_events::HTTP_REQUEST_HEADERS);
-                }
-                if headers_disabled || resp_headers_omitted {
-                    attrs.remove(canonical_events::HTTP_RESPONSE_HEADERS);
-                }
-                if req_body_omitted {
-                    attrs
-                        .retain(|k, _| !PayloadPolicy::is_suppressed_request_body_or_target_key(k));
-                }
-                if resp_body_omitted {
-                    attrs.retain(|k, _| {
-                        !PayloadPolicy::is_suppressed_response_body_or_target_key(k)
-                    });
-                }
+            attrs.retain(|k, _| !PayloadPolicy::should_scrub_attribute_bag_key(&flags, k));
+            if let Some(scope_val) =
+                attrs.get_mut(crate::models::span::INSTRUMENTATION_SCOPE_ATTRIBUTE)
+            {
+                PayloadPolicy::scrub_instrumentation_scope_value(scope_val, &flags);
+            }
+            if let Some(links_val) = attrs.get_mut(crate::models::span::LINKS_ATTRIBUTE) {
+                PayloadPolicy::scrub_links_value(links_val, &flags);
             }
         }
+    }
+    if let Some(scope_val) = object.get_mut("instrumentation_scope") {
+        PayloadPolicy::scrub_instrumentation_scope_value(scope_val, &flags);
+    }
+    if let Some(links_val) = object.get_mut("links") {
+        PayloadPolicy::scrub_links_value(links_val, &flags);
     }
 
     // Pass 4: apply 4-way independent suppression to top-level HTTP columns if projected.

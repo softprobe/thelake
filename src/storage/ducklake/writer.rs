@@ -44,6 +44,9 @@ pub(crate) enum PromotionSpecTracesTarget {
         pg_tables: Vec<String>,
         yaml_tables: Vec<String>,
     },
+    MalformedManifest {
+        reason: String,
+    },
 }
 
 pub(crate) struct DuckLakeWriter {
@@ -238,7 +241,9 @@ impl DuckLakeWriter {
                     &qualified_table,
                     &existing_cols,
                 ),
-                Err(err) if crate::sql::is_missing_target_table_error(&err, &qualified_table) => {
+                Err(err)
+                    if crate::sql::is_confirmed_missing_relation(conn, &err, &qualified_table) =>
+                {
                     Self::verify_no_reserved_traces_promotion_specs_locked(pg_tx, scope)
                 }
                 Err(err) => Err(err),
@@ -280,10 +285,24 @@ impl DuckLakeWriter {
             }
         };
         let yaml_set: Option<std::collections::BTreeSet<String>> =
-            serde_yaml::from_str::<serde_yaml::Value>(manifest_json)
-                .ok()
-                .and_then(|doc| {
-                    let target = doc.get("target")?;
+            if manifest_json.trim().is_empty() {
+                None
+            } else {
+                let doc = match serde_yaml::from_str::<serde_yaml::Value>(manifest_json) {
+                    Ok(doc) => doc,
+                    Err(err) => {
+                        return PromotionSpecTracesTarget::MalformedManifest {
+                            reason: format!("invalid YAML/JSON manifest: {err}"),
+                        };
+                    }
+                };
+                if !doc.is_mapping() {
+                    return PromotionSpecTracesTarget::MalformedManifest {
+                        reason: "telemetry promotion manifest must be a YAML/JSON mapping"
+                            .to_string(),
+                    };
+                }
+                doc.get("target").and_then(|target| {
                     if let Some(tables) = target.get("tables").and_then(|v| v.as_sequence()) {
                         let set: std::collections::BTreeSet<String> = tables
                             .iter()
@@ -306,7 +325,8 @@ impl DuckLakeWriter {
                     } else {
                         None
                     }
-                });
+                })
+            };
 
         match (pg_set, yaml_set) {
             (Some(pg), Some(yaml)) if pg != yaml => {
@@ -336,7 +356,7 @@ impl DuckLakeWriter {
                     PromotionSpecTracesTarget::OtherTablesOnly
                 }
             }
-            // Fail closed when non-empty YAML is unparseable/missing target or both are absent.
+            // Fail closed when non-empty YAML lacks a target declaration or both are absent.
             _ => PromotionSpecTracesTarget::TargetsTraces,
         }
     }
@@ -377,9 +397,33 @@ impl DuckLakeWriter {
                         yaml_tables
                     ));
                 }
+                PromotionSpecTracesTarget::MalformedManifest { reason } => {
+                    return Err(anyhow!(
+                        "clean-catalog startup preflight failed for schema '{}': promotion_specs row '{}' \
+                         (status='{}') has unparseable manifest_json ({}); \
+                         initialize a fresh v1 catalog or purge damaged legacy promotion_specs before starting",
+                        pg_schema,
+                        spec_id,
+                        status,
+                        reason
+                    ));
+                }
                 PromotionSpecTracesTarget::TargetsTraces => {}
             }
-            for col_name in crate::promotion::extract_manifest_column_names_raw(&manifest_json) {
+            let declared_columns =
+                crate::promotion::extract_manifest_column_names_for_preflight(&manifest_json)
+                    .map_err(|reason| {
+                        anyhow!(
+                            "clean-catalog startup preflight failed for schema '{}': promotion_specs row '{}' \
+                             (status='{}') has malformed column declarations ({}); \
+                             initialize a fresh v1 catalog or purge damaged legacy promotion_specs before starting",
+                            pg_schema,
+                            spec_id,
+                            status,
+                            reason
+                        )
+                    })?;
+            for col_name in declared_columns {
                 if reserved
                     .iter()
                     .any(|res| res.eq_ignore_ascii_case(&col_name))
@@ -562,7 +606,9 @@ impl DuckLakeWriter {
                     )?;
                     true
                 }
-                Err(err) if crate::sql::is_missing_target_table_error(&err, &qualified_table) => {
+                Err(err)
+                    if crate::sql::is_confirmed_missing_relation(conn, &err, &qualified_table) =>
+                {
                     Self::verify_no_reserved_traces_promotion_specs_locked(pg_tx, scope)?;
                     false
                 }
@@ -751,7 +797,11 @@ impl DuckLakeWriter {
                     }
                     Ok(_) => {}
                     Err(error)
-                        if crate::sql::is_missing_target_table_error(&error, &qualified_table) => {}
+                        if crate::sql::is_confirmed_missing_relation(
+                            conn,
+                            &error,
+                            &qualified_table,
+                        ) => {}
                     Err(error) => return Err(error),
                 }
                 if Self::ensure_table_with_conn_inner(conn, pg_tx, scope, table_name, None, false)?
