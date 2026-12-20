@@ -711,6 +711,35 @@ fn sql_is_replay_safe(sql: &str, _read_only: bool) -> bool {
         && crate::sql::validate_read_only_sql(sql).is_ok()
 }
 
+fn run_once_with_snapshot_retry<S>(
+    state: &mut S,
+    replay_safe: bool,
+    cancel_token: &QueryCancelToken,
+    retry_delay: std::time::Duration,
+    mut run_once: impl FnMut(&mut S) -> Result<QueryResult>,
+) -> Result<QueryResult> {
+    match run_once(state) {
+        Ok(result) => Ok(result),
+        Err(err) => {
+            let message = err.to_string();
+            if cancel_token.is_cancelled() || message.starts_with("Interrupt Error") {
+                Err(anyhow!(QUERY_CANCELLED_MESSAGE))
+            } else if replay_safe && message.contains("No snapshot found in DuckLake") {
+                warn!(
+                    "DuckLake snapshot not visible yet; retrying query once: {}",
+                    message
+                );
+                if !retry_delay.is_zero() {
+                    std::thread::sleep(retry_delay);
+                }
+                run_once(state)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
 fn run_with_poison_recovery<S>(
     slot: &mut S,
     replay_safe: bool,
@@ -1441,24 +1470,15 @@ impl DuckDBCore {
         };
 
         let run_start = std::time::Instant::now();
-        let result = match run_once(state) {
-            Ok(result) => Ok(result),
-            Err(err) => {
-                let message = err.to_string();
-                if cancel_token.is_cancelled() || message.starts_with("Interrupt Error") {
-                    Err(anyhow!(QUERY_CANCELLED_MESSAGE))
-                } else if message.contains("No snapshot found in DuckLake") {
-                    warn!(
-                        "DuckLake snapshot not visible yet; retrying query once: {}",
-                        message
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    run_once(state)
-                } else {
-                    Err(err)
-                }
-            }
-        };
+        let replay_safe =
+            sql_is_replay_safe(query, read_only) && sql_is_replay_safe(&query_run, read_only);
+        let result = run_once_with_snapshot_retry(
+            state,
+            replay_safe,
+            cancel_token,
+            std::time::Duration::from_millis(50),
+            run_once,
+        );
         TimedExecute {
             result,
             gate_elapsed,
@@ -2255,6 +2275,88 @@ mod tests {
         assert!(read_out.result.is_ok(), "read-only SELECT must recover");
         assert_eq!(read_execs, 2, "read-only SELECT retries once after rebuild");
         assert_eq!(read_recovers, 1, "slot rebuilt once");
+    }
+
+    #[test]
+    fn snapshot_retry_never_replays_commented_dml_ddl_or_call() {
+        let cancel = QueryCancelToken::new();
+        let snapshot_err = || anyhow!("Catalog Error: No snapshot found in DuckLake");
+
+        let insert_sql =
+            crate::sql::writer::insert_batch_sql("softprobe.softprobe.traces", "*", None, "");
+        let block_commented_dml = format!("/* comment */ {insert_sql}");
+        let line_commented_dml = format!("-- leading comment\n{insert_sql}");
+        let ddl_sql =
+            crate::sql::writer::add_column_sql("softprobe.softprobe.traces", "x", "VARCHAR");
+        let commented_ddl = format!("/* ddl */ {ddl_sql}");
+        let call_sql = "CALL ducklake_merge_adjacent_files('softprobe')".to_string();
+        let commented_call = format!("/* call */ {call_sql}");
+
+        for unsafe_sql in [
+            &block_commented_dml,
+            &line_commented_dml,
+            &ddl_sql,
+            &commented_ddl,
+            &call_sql,
+            &commented_call,
+        ] {
+            let replay_safe = sql_is_replay_safe(unsafe_sql, false);
+            assert!(
+                !replay_safe,
+                "mutating/DDL/CALL statement must not be replay-safe: {unsafe_sql}"
+            );
+            let mut exec_calls = 0usize;
+            let mut dummy_state = ();
+            let res = run_once_with_snapshot_retry(
+                &mut dummy_state,
+                replay_safe,
+                &cancel,
+                std::time::Duration::ZERO,
+                |_| {
+                    exec_calls += 1;
+                    Err(snapshot_err())
+                },
+            );
+            let Err(err) = res else {
+                panic!("unsafe statement must return original snapshot error");
+            };
+            assert!(
+                err.to_string().contains("No snapshot found in DuckLake"),
+                "unsafe statement must return original snapshot error: {err}"
+            );
+            assert_eq!(
+                exec_calls, 1,
+                "unsafe statement must execute strictly once at inner snapshot-retry boundary: {unsafe_sql}"
+            );
+        }
+
+        // Positive read-only SELECT case retries once and succeeds.
+        let read_sql = "SELECT 1";
+        assert!(sql_is_replay_safe(read_sql, true));
+        assert!(sql_is_replay_safe(read_sql, false));
+        let mut read_calls = 0usize;
+        let mut dummy_state = ();
+        let ok = run_once_with_snapshot_retry(
+            &mut dummy_state,
+            sql_is_replay_safe(read_sql, false),
+            &cancel,
+            std::time::Duration::ZERO,
+            |_| {
+                read_calls += 1;
+                if read_calls == 1 {
+                    Err(snapshot_err())
+                } else {
+                    Ok(QueryResult {
+                        columns: vec!["one".to_string()],
+                        rows: vec![vec![serde_json::json!(1)]],
+                        row_count: 1,
+                    })
+                }
+            },
+        )
+        .expect("read-only SELECT should succeed on snapshot retry");
+        assert_eq!(ok.row_count, 1);
+        assert_eq!(read_calls, 2, "read-only SELECT retries once");
     }
 
     #[test]

@@ -129,6 +129,7 @@ mod tests {
 
         let metadata_schema = config.ducklake.effective_metadata_schema().to_string();
         let data_path = config.ducklake.data_path.clone();
+        let ducklake_cfg = config.ducklake.clone();
         let manager = crate::workspace::WorkspaceManager::connect(Arc::new(config), None)
             .await
             .expect("connect sqlite WorkspaceManager");
@@ -314,12 +315,28 @@ columns:
             "persisted active manifest must contain both ws_custom_tier and ws_custom_region"
         );
 
-        // 4) Corrupt `ingest_provenance` on the persisted row and verify genuine §1.4 Fail-Closed
-        //    rejection executes strictly ONCE (0 retries, no slot rebuild, no physical or manifest mutation).
-        writer
-            .corrupt_traces_provenance_for_test(span_ts, "0102030405060708")
-            .await
-            .expect("corrupt ingest_provenance row for fail-closed check");
+        // 4) Corrupt `ingest_provenance` on the persisted row via the shared regression fixture
+        //    (using `open_attached_from_config` per `docs/architecture/ducklake-access.md`) and
+        //    verify genuine §1.4 Fail-Closed rejection executes strictly ONCE (0 retries, no slot
+        //    rebuild, no physical or manifest mutation, and previously active manifest preserved).
+        {
+            let from_sql = (span_ts - chrono::Duration::minutes(5))
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string();
+            let to_sql = (span_ts + chrono::Duration::minutes(5))
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string();
+            let corrupt_sql =
+                include_str!("../../tests/fixtures/sqlite_preflight_corrupt_provenance.sql")
+                    .replace("{{from_ts}}", &from_sql)
+                    .replace("{{to_ts}}", &to_sql)
+                    .replace("{{span_id}}", "0102030405060708");
+            let attached =
+                crate::storage::ducklake::open_attached_from_config(&ducklake_cfg, Some(0));
+            attached
+                .execute_batch(&corrupt_sql)
+                .expect("corrupt ingest_provenance row for fail-closed check");
+        }
 
         let yaml_3 = r#"
 specVersion: softprobe.promotion.v1
@@ -382,12 +399,24 @@ columns:
             .load_active_telemetry_promotions()
             .await
             .expect("load active telemetry promotions after fail-closed promotion");
+        assert_eq!(
+            active_after_3, active_after_2,
+            "rejected promotion must preserve the previously active manifest unchanged"
+        );
         assert!(
-            !active_after_3
+            active_after_3
                 .iter()
                 .flat_map(|m| m.columns.iter())
-                .any(|c| c.name == "ws_blocked_col"),
-            "rejected promotion column must not be persisted in active manifest"
+                .any(|c| c.name == "ws_custom_tier")
+                && active_after_3
+                    .iter()
+                    .flat_map(|m| m.columns.iter())
+                    .any(|c| c.name == "ws_custom_region")
+                && !active_after_3
+                    .iter()
+                    .flat_map(|m| m.columns.iter())
+                    .any(|c| c.name == "ws_blocked_col"),
+            "previously active columns must stay active and rejected column must stay absent"
         );
     }
 }

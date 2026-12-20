@@ -197,37 +197,6 @@ impl DuckLakeWriter {
             .await
     }
 
-    #[cfg(test)]
-    pub(crate) async fn corrupt_traces_provenance_for_test(
-        &self,
-        span_ts: chrono::DateTime<chrono::Utc>,
-        span_id: &str,
-    ) -> Result<()> {
-        let qt = ducklake_qualified_table_name(self.physical_scope(), "traces");
-        let corrupt_tpl = include_str!(
-            "../../../tests/fixtures/sqlite_preflight_corrupt_qualified_provenance.sql"
-        );
-        let from_ts = (span_ts - chrono::Duration::minutes(5))
-            .format("%Y-%m-%d %H:%M:%S")
-            .to_string();
-        let to_ts = (span_ts + chrono::Duration::minutes(5))
-            .format("%Y-%m-%d %H:%M:%S")
-            .to_string();
-        let corrupt_sql = corrupt_tpl
-            .replace("{{table}}", &qt)
-            .replace("{{from_ts}}", &from_ts)
-            .replace("{{to_ts}}", &to_ts)
-            .replace("{{span_id}}", span_id);
-        self.pool
-            .with_writer(move |conn| {
-                conn.execute_batch("BEGIN TRANSACTION;")?;
-                conn.execute_batch(&corrupt_sql)?;
-                conn.execute_batch("COMMIT;")?;
-                Ok(())
-            })
-            .await
-    }
-
     pub(super) fn shared_workspace_id(&self) -> Result<Option<&str>> {
         if self.workspace_scope_mode() != WorkspaceScopeMode::Shared {
             return Ok(None);

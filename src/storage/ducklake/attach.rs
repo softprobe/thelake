@@ -901,12 +901,21 @@ fn is_ddl_transaction_conflict(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         if let Some(ddb) = cause.downcast_ref::<duckdb::Error>() {
             let msg = ddb.to_string();
-            let head = msg.trim_start().lines().next().unwrap_or("");
-            return head.contains("Transaction conflict")
-                || head.contains("write-write conflict")
-                || (head.starts_with("TransactionContext Error:")
-                    && (msg.contains("Transaction conflict")
-                        || msg.contains("write-write conflict")));
+            let mut diag_lines = msg.trim_start().lines().map(str::trim).take_while(|line| {
+                !line.starts_with("LINE ") && !line.starts_with("QUERY:") && !line.starts_with('^')
+            });
+            let Some(head) = diag_lines.next() else {
+                return false;
+            };
+            if !head.starts_with("TransactionContext Error:")
+                && !head.starts_with("Transaction Error:")
+            {
+                return false;
+            }
+            let has_conflict = |line: &str| {
+                line.contains("Transaction conflict") || line.contains("write-write conflict")
+            };
+            return has_conflict(head) || diag_lines.any(has_conflict);
         }
         if let Some(pg) = cause.downcast_ref::<tokio_postgres::Error>() {
             return matches!(pg.code().map(|c| c.code()), Some("40001") | Some("40P01"));
@@ -1784,5 +1793,38 @@ mod tests {
             )
             .expect("read sqlite ducklake table");
         assert_eq!(label, "hello");
+    }
+
+    #[test]
+    fn ddl_transaction_conflict_classifier_anchors_prefix_and_ignores_sql_echoes() {
+        let ddb = |msg: &str| {
+            anyhow::Error::new(duckdb::Error::DuckDBFailure(
+                duckdb::ffi::Error {
+                    code: duckdb::ffi::ErrorCode::Unknown,
+                    extended_code: 1,
+                },
+                Some(msg.to_string()),
+            ))
+        };
+
+        assert!(is_ddl_transaction_conflict(&ddb(
+            "TransactionContext Error: Failed to commit: Transaction conflict - write-write conflict"
+        )));
+        assert!(is_ddl_transaction_conflict(&ddb(
+            "Transaction Error: write-write conflict on catalog metadata"
+        )));
+        assert!(
+            !is_ddl_transaction_conflict(&ddb(
+                "Binder Error: column \"Transaction conflict\" not found"
+            )),
+            "non-transaction error prefix must not classify as DDL conflict"
+        );
+        assert!(
+            !is_ddl_transaction_conflict(&ddb(
+                "TransactionContext Error: cannot commit - no transaction is active\n\
+                 LINE 1: ... 'write-write conflict'"
+            )),
+            "echoed SQL after LINE marker must not classify as DDL conflict"
+        );
     }
 }
