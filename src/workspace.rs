@@ -1071,8 +1071,21 @@ WHERE status = 'active' AND target_kind = 'business_table';"#
         metadata_schema: &str,
         manifest_yaml: &str,
         activation: &PromotionSpecActivation,
+        superseded_spec_ids: &[String],
     ) -> Result<String> {
         let schema = metadata_schema.replace('"', "\"\"");
+        if !superseded_spec_ids.is_empty() {
+            tx.execute(
+                &include_str!("sql/schema/promotion_specs_deactivate_by_ids.sql")
+                    .replace("{{schema}}", &schema),
+                &[
+                    &activation.target_kind,
+                    &superseded_spec_ids,
+                    &activation.spec_id,
+                ],
+            )
+            .await?;
+        }
         tx.execute(
             &include_str!("sql/schema/promotion_specs_deactivate.sql")
                 .replace("{{schema}}", &schema),
@@ -1158,8 +1171,38 @@ LIMIT 1;"#
         let tx = client.transaction().await?;
         Self::lock_promotion_tx(&tx, metadata_schema, "telemetry_columns").await?;
         let activation = telemetry_spec_activation(manifest_yaml, target_tables);
-        let spec_id =
-            Self::activate_spec_tx(&tx, metadata_schema, manifest_yaml, &activation).await?;
+        let existing_rows = Self::load_active_telemetry_manifests_tx(&tx, metadata_schema).await?;
+        let superseded_spec_ids =
+            if let Ok(crate::promotion::PromotionManifest::TelemetryColumns(incoming)) =
+                crate::promotion::parse_promotion_manifest(manifest_yaml)
+            {
+                let target_family =
+                    crate::promotion::canonicalize_telemetry_tables(&incoming.target.tables);
+                existing_rows
+                    .iter()
+                    .filter(|(sid, m)| {
+                        sid != &activation.spec_id
+                            && crate::promotion::canonicalize_telemetry_tables(&m.target.tables)
+                                == target_family
+                    })
+                    .map(|(sid, _)| sid.clone())
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+        let spec_id = Self::activate_spec_tx(
+            &tx,
+            metadata_schema,
+            manifest_yaml,
+            &activation,
+            &superseded_spec_ids,
+        )
+        .await?;
+        let final_rows = Self::load_active_telemetry_manifests_tx(&tx, metadata_schema).await?;
+        let final_manifests: Vec<TelemetryColumnsManifest> =
+            final_rows.into_iter().map(|(_, m)| m).collect();
+        crate::promotion::validate_active_telemetry_manifests_consistent(&final_manifests)
+            .map_err(anyhow::Error::new)?;
         tx.commit().await?;
         Ok(spec_id)
     }
@@ -1167,7 +1210,7 @@ LIMIT 1;"#
     async fn load_active_telemetry_manifests_tx(
         tx: &deadpool_postgres::Transaction<'_>,
         metadata_schema: &str,
-    ) -> Result<Vec<TelemetryColumnsManifest>> {
+    ) -> Result<Vec<(String, TelemetryColumnsManifest)>> {
         let schema = metadata_schema.replace('"', "\"\"");
         let rows = tx
             .query(
@@ -1184,7 +1227,7 @@ LIMIT 1;"#
                 crate::promotion::telemetry_manifest_from_row(&spec_id, &manifest_json)
                     .map_err(map_spec_load_error)?
             {
-                manifests.push(manifest);
+                manifests.push((spec_id, manifest));
             }
         }
         Ok(manifests)
@@ -1253,7 +1296,12 @@ LIMIT 1;"#
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
         Self::lock_promotion_tx(&tx, metadata_schema, "telemetry_columns").await?;
-        let existing = Self::load_active_telemetry_manifests_tx(&tx, metadata_schema).await?;
+        let existing_rows = Self::load_active_telemetry_manifests_tx(&tx, metadata_schema).await?;
+        let existing: Vec<TelemetryColumnsManifest> =
+            existing_rows.iter().map(|(_, m)| m.clone()).collect();
+        // Validate the original live active set under lock BEFORE merging (R3 P1-09).
+        crate::promotion::validate_active_telemetry_manifests_consistent(&existing)
+            .map_err(anyhow::Error::new)?;
         let merged = if strict_delta {
             crate::promotion::merge_telemetry_promotion_delta(&existing, spec)
                 .map_err(anyhow::Error::new)?
@@ -1263,14 +1311,42 @@ LIMIT 1;"#
         };
         let merged_yaml = crate::promotion::telemetry_columns_manifest_to_yaml(&merged);
         let activation = telemetry_spec_activation(&merged_yaml, target_tables);
+        // Resolve superseded row `spec_id`s using the EXACT SAME canonical parsed YAML table-family
+        // identity used by merge so legacy active rows with blank or uncanonical PG `target_tables`
+        // are cleanly deactivated instead of surviving as conflicting active rows (R3 P1-09).
+        let canonical_merged_family =
+            crate::promotion::canonicalize_telemetry_tables(&merged.target.tables);
+        let superseded_spec_ids: Vec<String> = existing_rows
+            .iter()
+            .filter(|(sid, m)| {
+                sid != &activation.spec_id
+                    && crate::promotion::canonicalize_telemetry_tables(&m.target.tables)
+                        == canonical_merged_family
+            })
+            .map(|(sid, _)| sid.clone())
+            .collect();
         let merged_for_ddl = merged.clone();
         let spec_id = run_telemetry_apply(
             || apply_ddl(merged_for_ddl),
             || async {
-                Self::activate_spec_tx(&tx, metadata_schema, &merged_yaml, &activation).await
+                Self::activate_spec_tx(
+                    &tx,
+                    metadata_schema,
+                    &merged_yaml,
+                    &activation,
+                    &superseded_spec_ids,
+                )
+                .await
             },
         )
         .await?;
+        // Re-load and validate the ACTUAL resulting active manifest set inside `tx` before COMMIT
+        // so conflicting active manifests can never be committed (R3 P1-09).
+        let final_rows = Self::load_active_telemetry_manifests_tx(&tx, metadata_schema).await?;
+        let final_manifests: Vec<TelemetryColumnsManifest> =
+            final_rows.into_iter().map(|(_, m)| m).collect();
+        crate::promotion::validate_active_telemetry_manifests_consistent(&final_manifests)
+            .map_err(anyhow::Error::new)?;
         tx.commit().await?;
         Ok(spec_id)
     }
@@ -1303,7 +1379,7 @@ LIMIT 1;"#
             || async { Self::load_business_manifest_tx(&tx, metadata_schema, table_name).await },
             apply_ddl,
             || async {
-                Self::activate_spec_tx(&tx, metadata_schema, manifest_yaml, &activation).await
+                Self::activate_spec_tx(&tx, metadata_schema, manifest_yaml, &activation, &[]).await
             },
         )
         .await?;

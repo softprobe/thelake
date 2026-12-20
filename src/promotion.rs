@@ -1067,6 +1067,9 @@ fn merge_telemetry_promotion_inner(
     incoming: &TelemetryColumnsManifest,
     allow_same_family_source_update: bool,
 ) -> Result<TelemetryColumnsManifest, PromotionValidationError> {
+    // Validate the ORIGINAL active manifest set first so incompatible legacy same-family or
+    // overlapping rows are rejected instead of silently deduplicated (R3 P1-09).
+    validate_active_telemetry_manifests_consistent(existing)?;
     validate_telemetry_column_additive(incoming)?;
     let canonical_incoming_tables = canonicalize_telemetry_tables(&incoming.target.tables);
     let incoming_tables: HashSet<&'static str> = canonical_incoming_tables

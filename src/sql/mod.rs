@@ -176,41 +176,58 @@ pub(crate) fn sql_contains_observation_visibility_predicate(sql: &str) -> bool {
         || sql.contains(&observation_visible_sql_qualified("traces."))
 }
 
+/// Shared fail-closed classifier identifying ONLY a genuine missing target table `DESCRIBE` error
+/// for `table_ref` itself — never matching broken views whose backing relation is missing
+/// (`Table with name upstream does not exist!`) or unrelated catalog errors (R2 P0-02, R3 P0-06).
+pub(crate) fn is_missing_target_table_error(err: &dyn std::fmt::Display, table_ref: &str) -> bool {
+    let parts: Vec<String> = table_ref
+        .split('.')
+        .map(|s| s.trim().trim_matches('"').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let Some(bare_table) = parts.last() else {
+        return false;
+    };
+    let lower = err.to_string().to_ascii_lowercase();
+    if lower.contains(&format!("table with name {bare_table} does not exist"))
+        || lower.contains(&format!("table with name \"{bare_table}\" does not exist"))
+    {
+        return true;
+    }
+    if parts.len() >= 2 {
+        let schema_table = format!("{}.{}", parts[parts.len() - 2], bare_table);
+        if lower.contains(&format!("table with name {schema_table} does not exist"))
+            || lower.contains(&format!(
+                "table with name \"{schema_table}\" does not exist"
+            ))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Inspect physical `traces` columns on an attached DuckDB connection to detect optional promoted
 /// replay columns (`record_replay_id`, `record_environment`).
 ///
-/// Fail-closed (R2 P0-02): ONLY a confirmed missing-table `DESCRIBE` error (`does not exist`)
+/// Fail-closed (R2 P0-02): ONLY a confirmed missing-table `DESCRIBE` error for `table_ref` itself
 /// maps to `ObservationVisibilityColumns::default()`. Every other catalog/metadata error is
 /// propagated so transient probe failures can NEVER silently bypass physical replay isolation.
 pub(crate) fn probe_traces_visibility_columns(
     conn: &duckdb::Connection,
     table_ref: &str,
 ) -> anyhow::Result<ObservationVisibilityColumns> {
-    let bare_table = table_ref
-        .rsplit('.')
-        .next()
-        .unwrap_or(table_ref)
-        .trim()
-        .trim_matches('"')
-        .to_ascii_lowercase();
     match crate::storage::schema::describe_table_columns(conn, table_ref) {
         Ok(cols) => Ok(ObservationVisibilityColumns {
             has_record_replay_id: cols.contains_key("record_replay_id"),
             has_record_environment: cols.contains_key("record_environment"),
         }),
-        Err(err) => {
-            let lower = err.to_string().to_ascii_lowercase();
-            let exact_missing_target = !bare_table.is_empty()
-                && (lower.contains(&format!("table with name {bare_table} does not exist"))
-                    || lower.contains(&format!("table with name \"{bare_table}\" does not exist")));
-            if exact_missing_target {
-                Ok(ObservationVisibilityColumns::default())
-            } else {
-                Err(anyhow::anyhow!(
-                    "failed probing traces visibility columns on {table_ref}: {err}"
-                ))
-            }
+        Err(err) if is_missing_target_table_error(&err, table_ref) => {
+            Ok(ObservationVisibilityColumns::default())
         }
+        Err(err) => Err(anyhow::anyhow!(
+            "failed probing traces visibility columns on {table_ref}: {err}"
+        )),
     }
 }
 

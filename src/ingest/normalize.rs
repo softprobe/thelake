@@ -915,17 +915,13 @@ fn normalize_mq_events(
         .enumerate()
     {
         if idx < budgets::NORMALIZED_MAX_MQ_EVENTS {
-            if had_body
-                && !ev
-                    .attributes
-                    .contains_key(canonical_events::MESSAGING_MESSAGE_BODY)
-            {
-                // Inbound body was stripped due to per-event `payload.omitted_reason`.
-                newly_removed_present_bodies = newly_removed_present_bodies.saturating_add(1);
-            }
+            // Retained MQ Events are NOT discarded; per v3.1 lines 243-248, Branch B's
+            // `newly_removed_present_bodies` counts ONLY discarded body-bearing Events (while
+            // receiver budget stripping on retained Events is tracked separately in
+            // `newly_omitted_retained_bodies`) (R3 P1-05).
             retained.push(ev);
         } else if had_body {
-            // Inbound body was dropped by the 64-event MQ cardinality cap.
+            // Inbound body was dropped because this Event was discarded by the 64-event MQ cap.
             newly_removed_present_bodies = newly_removed_present_bodies.saturating_add(1);
         }
     }
@@ -1062,6 +1058,10 @@ fn enforce_single_body_event_cap(ev: &mut SpanEvent, body_key: &str) {
 
 /// Trim an event's body attribute by enough bytes to absorb `excess` PLUS the cost of adding
 /// `payload.truncated = "true"` if not yet present (P1-03 hard upper bound).
+///
+/// Never inflates an Event whose body is shorter than or equal to the net truncation-flag cost
+/// (`plain.len() <= flag_cost`), preventing aggregate trimming from pushing an already-full HTTP
+/// Event above its 544 KiB hard cap (R3 P1-03).
 fn trim_event_body_accounting_for_status(ev: &mut SpanEvent, body_key: &str, excess: usize) {
     if excess == 0 {
         return;
@@ -1074,8 +1074,13 @@ fn trim_event_body_accounting_for_status(ev: &mut SpanEvent, body_key: &str, exc
     } else {
         TRUNCATED_FLAG_BYTES
     };
-    let needed = excess.saturating_add(flag_cost);
     let plain = crate::models::decode_stored_text(&body);
+    if plain.len() <= flag_cost {
+        // Truncating this body would save at most `flag_cost` bytes while inserting
+        // `payload.truncated="true"`, yielding zero or negative net reduction.
+        return;
+    }
+    let needed = excess.saturating_add(flag_cost);
     let target_len = plain.len().saturating_sub(needed);
     let (trimmed_plain, was_truncated) = truncate_utf8_bytes(plain, target_len);
     if was_truncated {
@@ -1116,14 +1121,16 @@ fn trim_canonical_event_extra_metadata(
         let Some(val) = ev.attributes.get(&key).cloned() else {
             continue;
         };
-        if val.len() > excess {
-            let new_len = val.len() - excess;
+        let plain_len = crate::models::decode_stored_text(&val).len();
+        if plain_len > excess {
+            let new_len = plain_len - excess;
             let (bounded, _) = truncate_stored_attr_value(&val, new_len);
-            let saved = val.len().saturating_sub(bounded.len());
+            let new_plain = crate::models::decode_stored_text(&bounded).len();
+            let saved = plain_len.saturating_sub(new_plain);
             ev.attributes.insert(key, bounded);
             excess = excess.saturating_sub(saved);
         } else {
-            let saved = key.len().saturating_add(val.len());
+            let saved = key.len().saturating_add(plain_len);
             ev.attributes.remove(&key);
             excess = excess.saturating_sub(saved);
         }
@@ -1469,6 +1476,56 @@ fn enforce_span_aggregate_payload_budget(
     force_trim_stage!(http_resp);
     force_trim_stage!(http_req);
 
+    // 6) Release-mode final per-HTTP-Event hard cap enforcement AFTER aggregate trimming (R3 P1-03):
+    //    any status flag added during aggregate header/body shrinking can NEVER leave either HTTP
+    //    Event above `NORMALIZED_HTTP_EVENT_MAX_BYTES` (557,056 B). `force_trim_any_event_attributes`
+    //    is strictly monotonic downward (never inserts keys), preserving `total_bytes <= cap` too.
+    let http_cap = budgets::NORMALIZED_HTTP_EVENT_MAX_BYTES;
+    if let Some(ev) = http_resp.as_deref_mut() {
+        if event_payload_bytes(ev) > http_cap {
+            let excess = event_payload_bytes(ev) - http_cap;
+            trim_canonical_event_extra_metadata(
+                ev,
+                &[
+                    canonical_events::HTTP_RESPONSE_BODY,
+                    canonical_events::HTTP_RESPONSE_HEADERS,
+                ],
+                excess,
+            );
+        }
+        if event_payload_bytes(ev) > http_cap {
+            force_trim_any_event_attributes(ev, event_payload_bytes(ev) - http_cap);
+        }
+    }
+    if let Some(ev) = http_req.as_deref_mut() {
+        if event_payload_bytes(ev) > http_cap {
+            let excess = event_payload_bytes(ev) - http_cap;
+            trim_canonical_event_extra_metadata(
+                ev,
+                &[
+                    canonical_events::HTTP_REQUEST_BODY,
+                    canonical_events::HTTP_REQUEST_HEADERS,
+                ],
+                excess,
+            );
+        }
+        if event_payload_bytes(ev) > http_cap {
+            force_trim_any_event_attributes(ev, event_payload_bytes(ev) - http_cap);
+        }
+    }
+
+    debug_assert!(
+        http_req
+            .as_deref()
+            .is_none_or(|ev| event_payload_bytes(ev) <= http_cap),
+        "HTTP request event exceeded hard 544 KiB cap after aggregate pass"
+    );
+    debug_assert!(
+        http_resp
+            .as_deref()
+            .is_none_or(|ev| event_payload_bytes(ev) <= http_cap),
+        "HTTP response event exceeded hard 544 KiB cap after aggregate pass"
+    );
     debug_assert!(
         total_bytes(&http_req, &http_resp, &db_query, &rpc_req, &rpc_resp, mq_events) <= cap,
         "span aggregate payload exceeded hard cap {cap}"

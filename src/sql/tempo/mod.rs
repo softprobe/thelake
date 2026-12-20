@@ -143,16 +143,20 @@ pub(crate) fn tag_names_map_keys_sql(
 ) -> Result<TrustedSql, String> {
     let (start_ns, end_ns) = resolve_tempo_scan_window(start_ns, end_ns)?;
     let window = query_window_from_exclusive_ns(start_ns, end_ns)?;
-    let limit = limit.max(1);
+    let limit_str = limit.max(1).to_string();
     let sql = window
         .scan_with_timestamp_filter("", |bound| {
-            TAG_NAMES_MAP_KEYS_SQL
-                .replace("{{timestamp_filter}}", bound)
-                .replace(
-                    "{{obs_isolation_filter}}",
-                    crate::sql::tempo_obs_isolation_filter_sql(),
-                )
-                .replace("{{limit}}", &limit.to_string())
+            render_template_single_pass(
+                TAG_NAMES_MAP_KEYS_SQL,
+                &[
+                    ("timestamp_filter", bound),
+                    (
+                        "obs_isolation_filter",
+                        crate::sql::tempo_obs_isolation_filter_sql(),
+                    ),
+                    ("limit", &limit_str),
+                ],
+            )
         })
         .into_sql();
     approved_query(sql).map_err(|error| error.to_string())
@@ -165,16 +169,20 @@ pub(crate) fn tag_event_link_rows_sql(
 ) -> Result<TrustedSql, String> {
     let (start_ns, end_ns) = resolve_tempo_scan_window(start_ns, end_ns)?;
     let window = query_window_from_exclusive_ns(start_ns, end_ns)?;
-    let limit = limit.max(1);
+    let limit_str = limit.max(1).to_string();
     let sql = window
         .scan_with_timestamp_filter("", |bound| {
-            TAG_EVENT_LINK_ROWS_SQL
-                .replace("{{timestamp_filter}}", bound)
-                .replace(
-                    "{{obs_isolation_filter}}",
-                    crate::sql::tempo_obs_isolation_filter_sql(),
-                )
-                .replace("{{limit}}", &limit.to_string())
+            render_template_single_pass(
+                TAG_EVENT_LINK_ROWS_SQL,
+                &[
+                    ("timestamp_filter", bound),
+                    (
+                        "obs_isolation_filter",
+                        crate::sql::tempo_obs_isolation_filter_sql(),
+                    ),
+                    ("limit", &limit_str),
+                ],
+            )
         })
         .into_sql();
     approved_query(sql).map_err(|error| error.to_string())
@@ -188,18 +196,22 @@ pub(crate) fn tag_values_sql(
 ) -> Result<TrustedSql, String> {
     let (start_ns, end_ns) = resolve_tempo_scan_window(start_ns, end_ns)?;
     let window = query_window_from_exclusive_ns(start_ns, end_ns)?;
-    let limit = limit.max(1);
+    let limit_str = limit.max(1).to_string();
     let tag_expr = tag_value_sql(tag);
     let sql = window
         .scan_with_timestamp_filter("", |bound| {
-            TAG_VALUES_SQL
-                .replace("{{timestamp_filter}}", bound)
-                .replace(
-                    "{{obs_isolation_filter}}",
-                    crate::sql::tempo_obs_isolation_filter_sql(),
-                )
-                .replace("{{tag_expr}}", &tag_expr)
-                .replace("{{limit}}", &limit.to_string())
+            render_template_single_pass(
+                TAG_VALUES_SQL,
+                &[
+                    ("timestamp_filter", bound),
+                    (
+                        "obs_isolation_filter",
+                        crate::sql::tempo_obs_isolation_filter_sql(),
+                    ),
+                    ("tag_expr", &tag_expr),
+                    ("limit", &limit_str),
+                ],
+            )
         })
         .into_sql();
     approved_query(sql).map_err(|error| error.to_string())
@@ -298,30 +310,62 @@ fn compile_trace_scan_sql(
     Ok(window
         .scan_with_timestamp_filter("", |bound| {
             let trace_id_prefix = match trace_id.as_deref() {
-                Some(id) => TRACE_ID_FILTER_SQL.replace("{{trace_id}}", &sql_string_literal(id)),
+                Some(id) => render_template_single_pass(
+                    TRACE_ID_FILTER_SQL,
+                    &[("trace_id", &sql_string_literal(id))],
+                ),
                 None => String::new(),
             };
-            template
-                .replace("{{trace_id_prefix}}", &trace_id_prefix)
-                .replace("{{timestamp_filter}}", bound)
-                .replace(
-                    "{{obs_isolation_filter}}",
-                    crate::sql::tempo_obs_isolation_filter_sql(),
-                )
-                .replace("{{default_observation_filter}}", default_observation_filter)
-                .replace("{{filter_extra_columns}}", &filter_extra_columns)
-                .replace("{{row_predicate}}", &row_predicate)
-                .replace("{{outer_row_predicate}}", &outer_row_predicate)
-                .replace("{{duration_predicate}}", &duration_predicate)
-                .replace("{{trace_limit}}", &trace_limit.to_string())
-                .replace("{{cap}}", &cap.to_string())
-                .replace("{{trimmed_attributes}}", &trimmed_attributes)
-                .replace(
-                    "{{trimmed_resource_attributes}}",
-                    &trimmed_resource_attributes,
-                )
+            let trace_limit_str = trace_limit.to_string();
+            let cap_str = cap.to_string();
+            render_template_single_pass(
+                template,
+                &[
+                    ("trace_id_prefix", &trace_id_prefix),
+                    ("timestamp_filter", bound),
+                    (
+                        "obs_isolation_filter",
+                        crate::sql::tempo_obs_isolation_filter_sql(),
+                    ),
+                    ("default_observation_filter", default_observation_filter),
+                    ("filter_extra_columns", &filter_extra_columns),
+                    ("row_predicate", &row_predicate),
+                    ("outer_row_predicate", &outer_row_predicate),
+                    ("duration_predicate", &duration_predicate),
+                    ("trace_limit", &trace_limit_str),
+                    ("cap", &cap_str),
+                    ("trimmed_attributes", &trimmed_attributes),
+                    ("trimmed_resource_attributes", &trimmed_resource_attributes),
+                ],
+            )
         })
         .into_sql())
+}
+
+/// Single-pass `{{placeholder}}` renderer scanning ONLY the original SQL template so substituted
+/// user literals containing `{{cap}}`, `{{trace_limit}}`, etc. are NEVER re-interpreted as
+/// template placeholders (R3 P1-17).
+fn render_template_single_pass(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len() + 256);
+    let mut rest = template;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        if let Some(close) = after_open.find("}}") {
+            let key = &after_open[..close];
+            if let Some((_, val)) = vars.iter().find(|(k, _)| *k == key) {
+                out.push_str(val);
+            } else {
+                out.push_str(&rest[open..open + 2 + close + 2]);
+            }
+            rest = &after_open[close + 2..];
+        } else {
+            out.push_str(&rest[open..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn collect_selector_keys(selector: &TraceSelector, keys: &mut std::collections::BTreeSet<String>) {

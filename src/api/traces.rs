@@ -216,16 +216,18 @@ pub(crate) fn map_span_summary(columns: &[String], row: &[Value]) -> Option<Span
 pub(crate) fn map_span_detail(columns: &[String], row: &[Value]) -> Option<SpanDetail> {
     let summary = map_span_summary(columns, row)?;
     let mut attributes = map_string_map(column_value(columns, row, "attributes"));
+    let mut resource_attributes = map_string_map(column_value(columns, row, "resource_attributes"));
     let mut events = map_events(column_value(columns, row, "events"));
     crate::api::mapping::apply_observation_payload_suppression_to_detail(
         &mut attributes,
+        &mut resource_attributes,
         &mut events,
     );
     Some(SpanDetail {
         summary,
         app_id: optional_string(columns, row, "app_id"),
         attributes,
-        resource_attributes: map_string_map(column_value(columns, row, "resource_attributes")),
+        resource_attributes,
         events,
         scores: Vec::new(),
     })

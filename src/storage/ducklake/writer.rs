@@ -36,6 +36,16 @@ impl Drop for TempParquetGuard {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PromotionSpecTracesTarget {
+    TargetsTraces,
+    OtherTablesOnly,
+    InconsistentMetadata {
+        pg_tables: Vec<String>,
+        yaml_tables: Vec<String>,
+    },
+}
+
 pub(crate) struct DuckLakeWriter {
     /// Single write-path identity token (workspace + physical scope + mode).
     pub(super) binding: WorkspaceBinding,
@@ -228,7 +238,7 @@ impl DuckLakeWriter {
                     &qualified_table,
                     &existing_cols,
                 ),
-                Err(err) if err.to_string().contains("does not exist") => {
+                Err(err) if crate::sql::is_missing_target_table_error(&err, &qualified_table) => {
                     Self::verify_no_reserved_traces_promotion_specs_locked(pg_tx, scope)
                 }
                 Err(err) => Err(err),
@@ -247,33 +257,96 @@ impl DuckLakeWriter {
         )
     }
 
-    /// Structurally determine whether a `promotion_specs` row targets the `traces` table (R2 P1-14).
+    /// Structurally classify a `promotion_specs` row's target tables by parsing BOTH PostgreSQL
+    /// `target_tables` metadata AND structured YAML `target.tables`/`target.table` (R2 P1-14, R3 P0-05).
     ///
-    /// Uses exact comma-separated token matching when `target_tables` is present, and falls back
-    /// to structured YAML `target.tables`/`target.table` inspection only when `target_tables` is
-    /// empty (legacy rows). Never performs raw substring matching on `manifest_json` so valid
-    /// logs-only promotions referencing `traces.*` source keys cannot block catalog startup.
-    pub(crate) fn promotion_spec_targets_traces(target_tables: &str, manifest_json: &str) -> bool {
-        if !target_tables.trim().is_empty() {
-            return target_tables
+    /// - Rejects disagreement between PG metadata and YAML target declarations (fail-closed!).
+    /// - Preserves valid logs-only promotions whose `source.key` mentions `traces.*`.
+    /// - Fails closed when non-empty YAML cannot be structurally parsed.
+    pub(crate) fn classify_promotion_spec_traces_target(
+        target_tables: &str,
+        manifest_json: &str,
+    ) -> PromotionSpecTracesTarget {
+        let pg_set: Option<std::collections::BTreeSet<String>> = {
+            let set: std::collections::BTreeSet<String> = target_tables
                 .split(',')
-                .any(|t| t.trim().eq_ignore_ascii_case("traces"));
-        }
-        if let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(manifest_json) {
-            if let Some(target) = doc.get("target") {
-                if let Some(tables) = target.get("tables").and_then(|v| v.as_sequence()) {
-                    return tables.iter().any(|item| {
-                        item.as_str()
-                            .is_some_and(|s| s.trim().eq_ignore_ascii_case("traces"))
-                    });
-                }
-                if let Some(table) = target.get("table").and_then(|v| v.as_str()) {
-                    return table.trim().eq_ignore_ascii_case("traces");
+                .map(|t| t.trim().to_ascii_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect();
+            if set.is_empty() {
+                None
+            } else {
+                Some(set)
+            }
+        };
+        let yaml_set: Option<std::collections::BTreeSet<String>> =
+            serde_yaml::from_str::<serde_yaml::Value>(manifest_json)
+                .ok()
+                .and_then(|doc| {
+                    let target = doc.get("target")?;
+                    if let Some(tables) = target.get("tables").and_then(|v| v.as_sequence()) {
+                        let set: std::collections::BTreeSet<String> = tables
+                            .iter()
+                            .filter_map(|item| item.as_str())
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if set.is_empty() {
+                            None
+                        } else {
+                            Some(set)
+                        }
+                    } else if let Some(table) = target.get("table").and_then(|v| v.as_str()) {
+                        let trimmed = table.trim().to_ascii_lowercase();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(std::collections::BTreeSet::from([trimmed]))
+                        }
+                    } else {
+                        None
+                    }
+                });
+
+        match (pg_set, yaml_set) {
+            (Some(pg), Some(yaml)) if pg != yaml => {
+                PromotionSpecTracesTarget::InconsistentMetadata {
+                    pg_tables: pg.into_iter().collect(),
+                    yaml_tables: yaml.into_iter().collect(),
                 }
             }
+            (Some(pg), Some(_)) => {
+                if pg.contains("traces") {
+                    PromotionSpecTracesTarget::TargetsTraces
+                } else {
+                    PromotionSpecTracesTarget::OtherTablesOnly
+                }
+            }
+            (None, Some(yaml)) => {
+                if yaml.contains("traces") {
+                    PromotionSpecTracesTarget::TargetsTraces
+                } else {
+                    PromotionSpecTracesTarget::OtherTablesOnly
+                }
+            }
+            (Some(pg), None) if manifest_json.trim().is_empty() => {
+                if pg.contains("traces") {
+                    PromotionSpecTracesTarget::TargetsTraces
+                } else {
+                    PromotionSpecTracesTarget::OtherTablesOnly
+                }
+            }
+            // Fail closed when non-empty YAML is unparseable/missing target or both are absent.
+            _ => PromotionSpecTracesTarget::TargetsTraces,
         }
-        // Fail closed only when both `target_tables` and structured YAML target are absent/unparseable.
-        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn promotion_spec_targets_traces(target_tables: &str, manifest_json: &str) -> bool {
+        !matches!(
+            Self::classify_promotion_spec_traces_target(target_tables, manifest_json),
+            PromotionSpecTracesTarget::OtherTablesOnly
+        )
     }
 
     fn verify_no_reserved_traces_promotion_specs_locked(
@@ -287,8 +360,24 @@ impl DuckLakeWriter {
         let reserved = crate::promotion::reserved_telemetry_column_names(&TelemetryTable::Traces);
         let rows = pg_tx.list_telemetry_promotion_specs(pg_schema)?;
         for (spec_id, status, target_tables, manifest_json) in rows {
-            if !Self::promotion_spec_targets_traces(&target_tables, &manifest_json) {
-                continue;
+            match Self::classify_promotion_spec_traces_target(&target_tables, &manifest_json) {
+                PromotionSpecTracesTarget::OtherTablesOnly => continue,
+                PromotionSpecTracesTarget::InconsistentMetadata {
+                    pg_tables,
+                    yaml_tables,
+                } => {
+                    return Err(anyhow!(
+                        "clean-catalog startup preflight failed for schema '{}': promotion_specs row '{}' \
+                         (status='{}') has inconsistent target metadata (target_tables={:?} vs manifest target={:?}); \
+                         initialize a fresh v1 catalog or reconcile legacy promotion_specs before starting",
+                        pg_schema,
+                        spec_id,
+                        status,
+                        pg_tables,
+                        yaml_tables
+                    ));
+                }
+                PromotionSpecTracesTarget::TargetsTraces => {}
             }
             for col_name in crate::promotion::extract_manifest_column_names_raw(&manifest_json) {
                 if reserved
@@ -473,7 +562,7 @@ impl DuckLakeWriter {
                     )?;
                     true
                 }
-                Err(err) if err.to_string().contains("does not exist") => {
+                Err(err) if crate::sql::is_missing_target_table_error(&err, &qualified_table) => {
                     Self::verify_no_reserved_traces_promotion_specs_locked(pg_tx, scope)?;
                     false
                 }
@@ -661,7 +750,8 @@ impl DuckLakeWriter {
                         ));
                     }
                     Ok(_) => {}
-                    Err(error) if error.to_string().contains("does not exist") => {}
+                    Err(error)
+                        if crate::sql::is_missing_target_table_error(&error, &qualified_table) => {}
                     Err(error) => return Err(error),
                 }
                 if Self::ensure_table_with_conn_inner(conn, pg_tx, scope, table_name, None, false)?

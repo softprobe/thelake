@@ -28,6 +28,8 @@ pub(crate) use physical_scope::{
     WorkspaceScopeMode,
 };
 pub(crate) use writer::DuckLakeWriter;
+#[cfg(test)]
+pub(crate) use writer::PromotionSpecTracesTarget;
 
 pub(crate) use attach::{
     ducklake_qualified_table_name, DuckLakeSessionFactory, DuckLakeSessionKind,

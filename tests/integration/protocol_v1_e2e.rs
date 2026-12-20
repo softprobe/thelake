@@ -1769,6 +1769,119 @@ columns:
             "overlapping family with conflicting source must return 409 Conflict: {body}"
         );
         assert_eq!(body["error"]["code"], "merge_conflicting_duplicate_column");
+
+        // 4) Codex R3 P1-09: Legacy active row with BLANK PG `target_tables = ''` and YAML
+        //    targeting `tables: [traces]` MUST be deactivated by `spec_id` when a guarded update
+        //    changes `col_legacy` from `leg.v1` -> `leg.v2` (never leaving conflicting active rows)!
+        let legacy_yaml = r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [traces]
+columns:
+  - name: col_legacy
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: leg.v1
+"#;
+        pg.execute(
+            &format!(
+                r#"INSERT INTO "{schema}".promotion_specs
+  (spec_id, spec_version, target_kind, target_tables, manifest_json, manifest_hash, status)
+VALUES ('legacy-blank-target-spec', 'softprobe.promotion.v1', 'telemetry_columns', '', $1, 'legacyhash1', 'active')"#
+            ),
+            &[&legacy_yaml],
+        )
+        .await
+        .expect("seed legacy blank target_tables active row");
+
+        let update_legacy_yaml = r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [traces]
+columns:
+  - name: col_legacy
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: leg.v2
+"#;
+        let (st, body) = apply_yaml(
+            router.clone(),
+            workspace_id.clone(),
+            update_legacy_yaml.to_string(),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "guarded apply replacing blank-target_tables legacy manifest must succeed: {body}"
+        );
+        let legacy_status: String = pg
+            .query_one(
+                &format!(
+                    "SELECT status FROM \"{schema}\".promotion_specs WHERE spec_id = 'legacy-blank-target-spec'"
+                ),
+                &[],
+            )
+            .await
+            .expect("query legacy row status")
+            .get(0);
+        assert_eq!(
+            legacy_status, "inactive",
+            "legacy blank-target_tables row MUST be deactivated by spec_id!"
+        );
+        let active_after = state
+            .workspace_for_id(&workspace_id)
+            .await
+            .unwrap()
+            .admin()
+            .load_active_telemetry_promotions()
+            .await
+            .expect("loading active promotions after legacy replacement must succeed cleanly");
+        let col_leg = active_after
+            .iter()
+            .flat_map(|m| m.columns.iter())
+            .find(|c| c.name == "col_legacy")
+            .expect("col_legacy active");
+        assert_eq!(
+            col_leg.source,
+            softprobe_runtime::promotion::PromotionSource::Attribute {
+                key: "leg.v2".to_string()
+            }
+        );
+
+        // 5) Codex R3 NEW P0-05: Inactive row with PG `target_tables='logs'` and YAML
+        //    `tables: [traces]` declaring `ingest_provenance` MUST fail cold-startup preflight!
+        let bad_inactive_yaml = r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [traces]
+columns:
+  - name: ingest_provenance
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: legacy.src
+"#;
+        pg.execute(
+            &format!(
+                r#"INSERT INTO "{schema}".promotion_specs
+  (spec_id, spec_version, target_kind, target_tables, manifest_json, manifest_hash, status)
+VALUES ('legacy-disagreed-inactive', 'softprobe.promotion.v1', 'telemetry_columns', 'logs', $1, 'badhash1', 'inactive')"#
+            ),
+            &[&bad_inactive_yaml],
+        )
+        .await
+        .expect("seed disagreed inactive promotion_specs row");
+        open_fresh_workspace_expect_err(&config, &workspace_id, "inconsistent target metadata")
+            .await;
     }
 
     /// Codex P0-02 + P1-06 E2E (BOTH Isolated & Shared modes): Real DuckLake promoted
@@ -2660,56 +2773,99 @@ CREATE TRIGGER trg_fail_catalog_register
 
         let trace_ded = "0000000000000000000000000004d001";
         let trace_ev = "0000000000000000000000000004e001";
+        let trace_dup_res = "0000000000000000000000000004f001";
         let otlp = json!({
-            "resourceSpans": [{
-                "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "p04-rec-svc" } }] },
-                "scopeSpans": [{
-                    "spans": [
-                        {
-                            "traceId": trace_ded,
-                            "spanId": "000000000004d001",
-                            "name": "POST /dedicated-rec",
+            "resourceSpans": [
+                {
+                    "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "p04-rec-svc" } }] },
+                    "scopeSpans": [{
+                        "spans": [
+                            {
+                                "traceId": trace_ded,
+                                "spanId": "000000000004d001",
+                                "name": "POST /dedicated-rec",
+                                "kind": 2,
+                                "startTimeUnixNano": now_ns.to_string(),
+                                "endTimeUnixNano": (now_ns + 1_000_000).to_string(),
+                                "attributes": [
+                                    { "key": "session.id", "value": { "stringValue": "ses-p04-ded" } },
+                                    { "key": "payload.capture", "value": { "stringValue": "policy_suppressed" } },
+                                    { "key": "sp_target_req", "value": { "stringValue": "SECRET_DEDICATED_REQ" } },
+                                    { "key": "sp_target_resp", "value": { "stringValue": "SECRET_DEDICATED_RESP" } }
+                                ]
+                            },
+                            {
+                                "traceId": trace_ev,
+                                "spanId": "000000000004e001",
+                                "name": "POST /event-rec",
+                                "kind": 2,
+                                "startTimeUnixNano": (now_ns + 2_000_000).to_string(),
+                                "endTimeUnixNano": (now_ns + 3_000_000).to_string(),
+                                "attributes": [
+                                    { "key": "session.id", "value": { "stringValue": "ses-p04-ev" } },
+                                    { "key": "payload.capture", "value": { "stringValue": "policy_suppressed" } }
+                                ],
+                                "events": [
+                                    {
+                                        "name": "http.request",
+                                        "timeUnixNano": (now_ns + 2_100_000).to_string(),
+                                        "attributes": [
+                                            { "key": "http.request.body", "value": { "stringValue": "SECRET_EVENT_REQ" } }
+                                        ]
+                                    },
+                                    {
+                                        "name": "http.response",
+                                        "timeUnixNano": (now_ns + 2_200_000).to_string(),
+                                        "attributes": [
+                                            { "key": "http.response.body", "value": { "stringValue": "SECRET_EVENT_RESP" } }
+                                        ]
+                                    }
+                                ]
+                            }
+                        ]
+                    }]
+                },
+                {
+                    // Codex R3 P0-04: Duplicate same-side Events (`http.request` #1 carries
+                    // `payload.omitted_reason`, `http.request` #2 carries `SECRET_DUP_EVENT_REQ`)
+                    // AND Resource-level dedicated Target `sp_target_req`!
+                    "resource": {
+                        "attributes": [
+                            { "key": "service.name", "value": { "stringValue": "p04-dup-res-svc" } },
+                            { "key": "sp_target_req", "value": { "stringValue": "SECRET_RESOURCE_TARGET_REQ" } }
+                        ]
+                    },
+                    "scopeSpans": [{
+                        "spans": [{
+                            "traceId": trace_dup_res,
+                            "spanId": "000000000004f001",
+                            "name": "POST /dup-and-res-rec",
                             "kind": 2,
-                            "startTimeUnixNano": now_ns.to_string(),
-                            "endTimeUnixNano": (now_ns + 1_000_000).to_string(),
+                            "startTimeUnixNano": (now_ns + 4_000_000).to_string(),
+                            "endTimeUnixNano": (now_ns + 5_000_000).to_string(),
                             "attributes": [
-                                { "key": "session.id", "value": { "stringValue": "ses-p04-ded" } },
-                                { "key": "payload.capture", "value": { "stringValue": "policy_suppressed" } },
-                                { "key": "sp_target_req", "value": { "stringValue": "SECRET_DEDICATED_REQ" } },
-                                { "key": "sp_target_resp", "value": { "stringValue": "SECRET_DEDICATED_RESP" } }
-                            ]
-                        },
-                        {
-                            "traceId": trace_ev,
-                            "spanId": "000000000004e001",
-                            "name": "POST /event-rec",
-                            "kind": 2,
-                            "startTimeUnixNano": (now_ns + 2_000_000).to_string(),
-                            "endTimeUnixNano": (now_ns + 3_000_000).to_string(),
-                            "attributes": [
-                                { "key": "session.id", "value": { "stringValue": "ses-p04-ev" } },
-                                { "key": "payload.capture", "value": { "stringValue": "policy_suppressed" } }
+                                { "key": "session.id", "value": { "stringValue": "ses-p04-dup" } }
                             ],
                             "events": [
                                 {
                                     "name": "http.request",
-                                    "timeUnixNano": (now_ns + 2_100_000).to_string(),
+                                    "timeUnixNano": (now_ns + 4_100_000).to_string(),
                                     "attributes": [
-                                        { "key": "http.request.body", "value": { "stringValue": "SECRET_EVENT_REQ" } }
+                                        { "key": "payload.omitted_reason", "value": { "stringValue": "policy_suppressed" } }
                                     ]
                                 },
                                 {
-                                    "name": "http.response",
-                                    "timeUnixNano": (now_ns + 2_200_000).to_string(),
+                                    "name": "http.request",
+                                    "timeUnixNano": (now_ns + 4_200_000).to_string(),
                                     "attributes": [
-                                        { "key": "http.response.body", "value": { "stringValue": "SECRET_EVENT_RESP" } }
+                                        { "key": "http.request.body", "value": { "stringValue": "SECRET_DUP_EVENT_REQ" } }
                                     ]
                                 }
                             ]
-                        }
-                    ]
-                }]
-            }]
+                        }]
+                    }]
+                }
+            ]
         });
         let req = decode_otlp_traces_json(&serde_json::to_vec(&otlp).unwrap()).unwrap();
         let (spans, _) = decode_and_normalize_otlp_traces(
@@ -2729,7 +2885,11 @@ CREATE TRIGGER trg_fail_catalog_register
         let from_iso = (now - ChronoDuration::minutes(5)).to_rfc3339();
         let to_iso = (now + ChronoDuration::minutes(5)).to_rfc3339();
 
-        for trace_id in [trace_ded, trace_ev] {
+        for (trace_id, session_id) in [
+            (trace_ded, "ses-p04-ded"),
+            (trace_ev, "ses-p04-ev"),
+            (trace_dup_res, "ses-p04-dup"),
+        ] {
             let mut tempo_req = Request::builder()
                 .method("GET")
                 .uri(format!(
@@ -2771,6 +2931,28 @@ CREATE TRIGGER trg_fail_catalog_register
                 !api_body.contains("SECRET_"),
                 "/v1/traces/{trace_id} leaked suppressed Target bytes: {api_body}"
             );
+
+            let mut ses_req = Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/v1/sessions/{session_id}?from={}&to={}",
+                    from_iso.replace('+', "%2B"),
+                    to_iso.replace('+', "%2B")
+                ))
+                .body(Body::empty())
+                .unwrap();
+            ses_req.extensions_mut().insert(mock_auth(&workspace_id));
+            let ses_resp = router
+                .clone()
+                .oneshot(ses_req)
+                .await
+                .expect("v1 session detail");
+            assert_eq!(ses_resp.status(), StatusCode::OK);
+            let ses_body = read_json(ses_resp).await.to_string();
+            assert!(
+                !ses_body.contains("SECRET_"),
+                "/v1/sessions/{session_id} leaked suppressed Target bytes: {ses_body}"
+            );
         }
 
         // Raw DuckLake storage STILL preserves 100% lossless recording bytes for Backend!
@@ -2793,6 +2975,15 @@ CREATE TRIGGER trg_fail_catalog_register
                 )
                 .expect("raw event req");
             assert_eq!(ev_req, "SECRET_EVENT_REQ");
+            let dup_res_req: (String, String) = conn
+                .query_row(
+                    "SELECT CAST(resource_attributes['sp_target_req'] AS VARCHAR), http_request_body FROM traces WHERE span_id = '000000000004f001'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .expect("raw dup/res req");
+            assert_eq!(dup_res_req.0, "SECRET_RESOURCE_TARGET_REQ");
+            assert_eq!(dup_res_req.1, "SECRET_DUP_EVENT_REQ");
         }
     }
 

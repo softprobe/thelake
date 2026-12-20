@@ -289,14 +289,14 @@ pub fn rows_to_objects(columns: &[String], rows: &[Vec<Value>]) -> Vec<Value> {
         .collect()
 }
 
-/// Read-side observation payload suppression & compact status projection (§4.1.B, §5.2.4, R2 P0-04).
+/// Read-side observation payload suppression & compact status projection (§4.1.B, §5.2.4, R2/R3 P0-04).
 ///
-/// Guarantees observation detail endpoints never leak suppressed/omitted HTTP bodies, headers, or
-/// dedicated recording Target attributes (`sp_target_req`, `sp_target_resp`, etc.) — including
-/// `AuthorizedRecording` rows carrying `payload.capture="policy_suppressed"` or `payload.omitted_reason` —
-/// while preserving raw stored recording bytes for authorized recording consumers (`mocker_by_*`).
+/// Uses a two-pass algorithm: Pass 1 aggregates side-specific omission decisions across ALL Events
+/// BEFORE Pass 2 scrubs every Event (closing duplicate same-side Event exposure) and Pass 3 scrubs
+/// BOTH `attributes` AND `resource_attributes` (while leaving stored recording bytes untouched).
 pub(crate) fn apply_observation_payload_suppression_to_detail(
     attributes: &mut HashMap<String, String>,
+    resource_attributes: &mut HashMap<String, String>,
     events: &mut [Value],
 ) {
     use crate::payload_policy::{canonical_events, status_keys, PayloadPolicy};
@@ -308,11 +308,48 @@ pub(crate) fn apply_observation_payload_suppression_to_detail(
         .get(status_keys::PAYLOAD_HEADERS_CAPTURE)
         .is_some_and(|v| PayloadPolicy::is_headers_capture_disabled_value(v));
 
+    // Pass 1: aggregate side-specific suppression decisions across ALL Events first.
     let mut req_body_omitted = false;
     let mut req_headers_omitted = false;
     let mut resp_body_omitted = false;
     let mut resp_headers_omitted = false;
+    let mut db_body_omitted = false;
+    let mut rpc_req_body_omitted = false;
+    let mut rpc_resp_body_omitted = false;
 
+    for ev in events.iter() {
+        let Some(ev_obj) = ev.as_object() else {
+            continue;
+        };
+        let ev_name = ev_obj.get("name").and_then(Value::as_str).unwrap_or("");
+        let Some(ev_attrs) = ev_obj.get("attributes").and_then(Value::as_object) else {
+            continue;
+        };
+        let body_omitted = ev_attrs
+            .get(status_keys::PAYLOAD_OMITTED_REASON)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let hdr_omitted = ev_attrs
+            .get(status_keys::PAYLOAD_HEADERS_OMITTED_REASON)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        match ev_name {
+            canonical_events::HTTP_REQUEST => {
+                req_body_omitted |= body_omitted;
+                req_headers_omitted |= hdr_omitted;
+            }
+            canonical_events::HTTP_RESPONSE => {
+                resp_body_omitted |= body_omitted;
+                resp_headers_omitted |= hdr_omitted;
+            }
+            canonical_events::DB_QUERY => db_body_omitted |= body_omitted,
+            canonical_events::RPC_REQUEST => rpc_req_body_omitted |= body_omitted,
+            canonical_events::RPC_RESPONSE => rpc_resp_body_omitted |= body_omitted,
+            _ => {}
+        }
+    }
+
+    // Pass 2: scrub EVERY Event using global, local, AND aggregated side-specific decisions.
     for ev in events.iter_mut() {
         let Some(ev_obj) = ev.as_object_mut() else {
             continue;
@@ -325,32 +362,27 @@ pub(crate) fn apply_observation_payload_suppression_to_detail(
         let Some(ev_attrs) = ev_obj.get_mut("attributes").and_then(Value::as_object_mut) else {
             continue;
         };
-
-        let body_omitted = ev_attrs
+        let local_body_omitted = ev_attrs
             .get(status_keys::PAYLOAD_OMITTED_REASON)
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
-        let hdr_omitted = ev_attrs
+        let local_hdr_omitted = ev_attrs
             .get(status_keys::PAYLOAD_HEADERS_OMITTED_REASON)
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
 
-        if ev_name == canonical_events::HTTP_REQUEST {
-            req_body_omitted |= body_omitted;
-            req_headers_omitted |= hdr_omitted;
-        } else if ev_name == canonical_events::HTTP_RESPONSE {
-            resp_body_omitted |= body_omitted;
-            resp_headers_omitted |= hdr_omitted;
-        }
-
         if global_suppressed {
             ev_attrs.retain(|k, _| !PayloadPolicy::is_suppressed_read_payload_or_target_key(k));
         } else {
-            if headers_disabled || hdr_omitted {
+            let scrub_headers = headers_disabled
+                || local_hdr_omitted
+                || (ev_name == canonical_events::HTTP_REQUEST && req_headers_omitted)
+                || (ev_name == canonical_events::HTTP_RESPONSE && resp_headers_omitted);
+            if scrub_headers {
                 ev_attrs.remove(canonical_events::HTTP_REQUEST_HEADERS);
                 ev_attrs.remove(canonical_events::HTTP_RESPONSE_HEADERS);
             }
-            if body_omitted {
+            if local_body_omitted {
                 ev_attrs.retain(|k, _| {
                     !PayloadPolicy::is_suppressed_request_body_or_target_key(k)
                         && !PayloadPolicy::is_suppressed_response_body_or_target_key(k)
@@ -361,23 +393,46 @@ pub(crate) fn apply_observation_payload_suppression_to_detail(
                         && k != canonical_events::MESSAGING_MESSAGE_BODY
                 });
             }
+            if ev_name == canonical_events::HTTP_REQUEST && req_body_omitted {
+                ev_attrs.retain(|k, _| !PayloadPolicy::is_suppressed_request_body_or_target_key(k));
+            }
+            if ev_name == canonical_events::HTTP_RESPONSE && resp_body_omitted {
+                ev_attrs
+                    .retain(|k, _| !PayloadPolicy::is_suppressed_response_body_or_target_key(k));
+            }
+            if ev_name == canonical_events::DB_QUERY && db_body_omitted {
+                ev_attrs.remove(canonical_events::DB_QUERY_TEXT);
+                ev_attrs.remove("db.statement");
+            }
+            if ev_name == canonical_events::RPC_REQUEST && rpc_req_body_omitted {
+                ev_attrs.remove(canonical_events::RPC_REQUEST_BODY);
+                ev_attrs.retain(|k, _| !PayloadPolicy::is_suppressed_request_body_or_target_key(k));
+            }
+            if ev_name == canonical_events::RPC_RESPONSE && rpc_resp_body_omitted {
+                ev_attrs.remove(canonical_events::RPC_RESPONSE_BODY);
+                ev_attrs
+                    .retain(|k, _| !PayloadPolicy::is_suppressed_response_body_or_target_key(k));
+            }
         }
     }
 
-    if global_suppressed {
-        attributes.retain(|k, _| !PayloadPolicy::is_suppressed_read_payload_or_target_key(k));
-    } else {
-        if headers_disabled || req_headers_omitted {
-            attributes.remove(canonical_events::HTTP_REQUEST_HEADERS);
-        }
-        if headers_disabled || resp_headers_omitted {
-            attributes.remove(canonical_events::HTTP_RESPONSE_HEADERS);
-        }
-        if req_body_omitted {
-            attributes.retain(|k, _| !PayloadPolicy::is_suppressed_request_body_or_target_key(k));
-        }
-        if resp_body_omitted {
-            attributes.retain(|k, _| !PayloadPolicy::is_suppressed_response_body_or_target_key(k));
+    // Pass 3: scrub BOTH `attributes` AND `resource_attributes`.
+    for bag in [attributes, resource_attributes] {
+        if global_suppressed {
+            bag.retain(|k, _| !PayloadPolicy::is_suppressed_read_payload_or_target_key(k));
+        } else {
+            if headers_disabled || req_headers_omitted {
+                bag.remove(canonical_events::HTTP_REQUEST_HEADERS);
+            }
+            if headers_disabled || resp_headers_omitted {
+                bag.remove(canonical_events::HTTP_RESPONSE_HEADERS);
+            }
+            if req_body_omitted {
+                bag.retain(|k, _| !PayloadPolicy::is_suppressed_request_body_or_target_key(k));
+            }
+            if resp_body_omitted {
+                bag.retain(|k, _| !PayloadPolicy::is_suppressed_response_body_or_target_key(k));
+            }
         }
     }
 }
@@ -402,11 +457,50 @@ fn apply_observation_payload_suppression_to_span_object(object: &mut Map<String,
         .as_deref()
         .is_some_and(PayloadPolicy::is_headers_capture_disabled_value);
 
-    let mut req_body_omitted: Option<String> = None;
-    let mut req_headers_omitted: Option<String> = None;
-    let mut resp_body_omitted: Option<String> = None;
-    let mut resp_headers_omitted: Option<String> = None;
+    // Pass 1: aggregate side-specific omission decisions across ALL Events first (R3 P0-04).
+    let mut req_body_omitted = false;
+    let mut req_headers_omitted = false;
+    let mut resp_body_omitted = false;
+    let mut resp_headers_omitted = false;
+    let mut db_body_omitted = false;
+    let mut rpc_req_body_omitted = false;
+    let mut rpc_resp_body_omitted = false;
 
+    if let Some(Value::Array(events)) = object.get("events") {
+        for ev in events.iter() {
+            let Some(ev_obj) = ev.as_object() else {
+                continue;
+            };
+            let ev_name = ev_obj.get("name").and_then(Value::as_str).unwrap_or("");
+            let Some(ev_attrs) = ev_obj.get("attributes").and_then(Value::as_object) else {
+                continue;
+            };
+            let body_omitted = ev_attrs
+                .get(status_keys::PAYLOAD_OMITTED_REASON)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let hdr_omitted = ev_attrs
+                .get(status_keys::PAYLOAD_HEADERS_OMITTED_REASON)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            match ev_name {
+                canonical_events::HTTP_REQUEST => {
+                    req_body_omitted |= body_omitted;
+                    req_headers_omitted |= hdr_omitted;
+                }
+                canonical_events::HTTP_RESPONSE => {
+                    resp_body_omitted |= body_omitted;
+                    resp_headers_omitted |= hdr_omitted;
+                }
+                canonical_events::DB_QUERY => db_body_omitted |= body_omitted,
+                canonical_events::RPC_REQUEST => rpc_req_body_omitted |= body_omitted,
+                canonical_events::RPC_RESPONSE => rpc_resp_body_omitted |= body_omitted,
+                _ => {}
+            }
+        }
+    }
+
+    // Pass 2: scrub EVERY Event using global, local, AND aggregated side-specific decisions.
     if let Some(Value::Array(events)) = object.get_mut("events") {
         for ev in events.iter_mut() {
             let Some(ev_obj) = ev.as_object_mut() else {
@@ -420,42 +514,27 @@ fn apply_observation_payload_suppression_to_span_object(object: &mut Map<String,
             let Some(ev_attrs) = ev_obj.get_mut("attributes").and_then(Value::as_object_mut) else {
                 continue;
             };
-
-            let body_omitted = ev_attrs
+            let local_body_omitted = ev_attrs
                 .get(status_keys::PAYLOAD_OMITTED_REASON)
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned);
-            let hdr_omitted = ev_attrs
+                .is_some_and(|s| !s.trim().is_empty());
+            let local_hdr_omitted = ev_attrs
                 .get(status_keys::PAYLOAD_HEADERS_OMITTED_REASON)
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned);
-
-            if ev_name == canonical_events::HTTP_REQUEST {
-                if req_body_omitted.is_none() {
-                    req_body_omitted = body_omitted.clone();
-                }
-                if req_headers_omitted.is_none() {
-                    req_headers_omitted = hdr_omitted.clone();
-                }
-            } else if ev_name == canonical_events::HTTP_RESPONSE {
-                if resp_body_omitted.is_none() {
-                    resp_body_omitted = body_omitted.clone();
-                }
-                if resp_headers_omitted.is_none() {
-                    resp_headers_omitted = hdr_omitted.clone();
-                }
-            }
+                .is_some_and(|s| !s.trim().is_empty());
 
             if global_suppressed {
                 ev_attrs.retain(|k, _| !PayloadPolicy::is_suppressed_read_payload_or_target_key(k));
             } else {
-                if headers_disabled || hdr_omitted.is_some() {
+                let scrub_headers = headers_disabled
+                    || local_hdr_omitted
+                    || (ev_name == canonical_events::HTTP_REQUEST && req_headers_omitted)
+                    || (ev_name == canonical_events::HTTP_RESPONSE && resp_headers_omitted);
+                if scrub_headers {
                     ev_attrs.remove(canonical_events::HTTP_REQUEST_HEADERS);
                     ev_attrs.remove(canonical_events::HTTP_RESPONSE_HEADERS);
                 }
-                if body_omitted.is_some() {
+                if local_body_omitted {
                     ev_attrs.retain(|k, _| {
                         !PayloadPolicy::is_suppressed_request_body_or_target_key(k)
                             && !PayloadPolicy::is_suppressed_response_body_or_target_key(k)
@@ -466,46 +545,73 @@ fn apply_observation_payload_suppression_to_span_object(object: &mut Map<String,
                             && k != canonical_events::MESSAGING_MESSAGE_BODY
                     });
                 }
+                if ev_name == canonical_events::HTTP_REQUEST && req_body_omitted {
+                    ev_attrs
+                        .retain(|k, _| !PayloadPolicy::is_suppressed_request_body_or_target_key(k));
+                }
+                if ev_name == canonical_events::HTTP_RESPONSE && resp_body_omitted {
+                    ev_attrs.retain(|k, _| {
+                        !PayloadPolicy::is_suppressed_response_body_or_target_key(k)
+                    });
+                }
+                if ev_name == canonical_events::DB_QUERY && db_body_omitted {
+                    ev_attrs.remove(canonical_events::DB_QUERY_TEXT);
+                    ev_attrs.remove("db.statement");
+                }
+                if ev_name == canonical_events::RPC_REQUEST && rpc_req_body_omitted {
+                    ev_attrs.remove(canonical_events::RPC_REQUEST_BODY);
+                    ev_attrs
+                        .retain(|k, _| !PayloadPolicy::is_suppressed_request_body_or_target_key(k));
+                }
+                if ev_name == canonical_events::RPC_RESPONSE && rpc_resp_body_omitted {
+                    ev_attrs.remove(canonical_events::RPC_RESPONSE_BODY);
+                    ev_attrs.retain(|k, _| {
+                        !PayloadPolicy::is_suppressed_response_body_or_target_key(k)
+                    });
+                }
             }
         }
     }
 
-    // Scrub suppressed payload & dedicated Target attributes from top-level `attributes` too (R2 P0-04).
-    if let Some(Value::Object(attrs)) = object.get_mut("attributes") {
-        if global_suppressed {
-            attrs.retain(|k, _| !PayloadPolicy::is_suppressed_read_payload_or_target_key(k));
-        } else {
-            if headers_disabled || req_headers_omitted.is_some() {
-                attrs.remove(canonical_events::HTTP_REQUEST_HEADERS);
-            }
-            if headers_disabled || resp_headers_omitted.is_some() {
-                attrs.remove(canonical_events::HTTP_RESPONSE_HEADERS);
-            }
-            if req_body_omitted.is_some() {
-                attrs.retain(|k, _| !PayloadPolicy::is_suppressed_request_body_or_target_key(k));
-            }
-            if resp_body_omitted.is_some() {
-                attrs.retain(|k, _| !PayloadPolicy::is_suppressed_response_body_or_target_key(k));
+    // Pass 3: scrub suppressed payload & dedicated Target attributes from BOTH `attributes` AND
+    // `resource_attributes` (R2 P0-04, R3 P0-04).
+    for bag_key in ["attributes", "resource_attributes"] {
+        if let Some(Value::Object(attrs)) = object.get_mut(bag_key) {
+            if global_suppressed {
+                attrs.retain(|k, _| !PayloadPolicy::is_suppressed_read_payload_or_target_key(k));
+            } else {
+                if headers_disabled || req_headers_omitted {
+                    attrs.remove(canonical_events::HTTP_REQUEST_HEADERS);
+                }
+                if headers_disabled || resp_headers_omitted {
+                    attrs.remove(canonical_events::HTTP_RESPONSE_HEADERS);
+                }
+                if req_body_omitted {
+                    attrs
+                        .retain(|k, _| !PayloadPolicy::is_suppressed_request_body_or_target_key(k));
+                }
+                if resp_body_omitted {
+                    attrs.retain(|k, _| {
+                        !PayloadPolicy::is_suppressed_response_body_or_target_key(k)
+                    });
+                }
             }
         }
     }
 
-    // Apply 4-way independent suppression to top-level HTTP columns if projected.
-    if (global_suppressed || req_body_omitted.is_some()) && object.contains_key("http_request_body")
-    {
+    // Pass 4: apply 4-way independent suppression to top-level HTTP columns if projected.
+    if (global_suppressed || req_body_omitted) && object.contains_key("http_request_body") {
         object.insert("http_request_body".to_string(), Value::Null);
     }
-    if (global_suppressed || headers_disabled || req_headers_omitted.is_some())
+    if (global_suppressed || headers_disabled || req_headers_omitted)
         && object.contains_key("http_request_headers")
     {
         object.insert("http_request_headers".to_string(), Value::Null);
     }
-    if (global_suppressed || resp_body_omitted.is_some())
-        && object.contains_key("http_response_body")
-    {
+    if (global_suppressed || resp_body_omitted) && object.contains_key("http_response_body") {
         object.insert("http_response_body".to_string(), Value::Null);
     }
-    if (global_suppressed || headers_disabled || resp_headers_omitted.is_some())
+    if (global_suppressed || headers_disabled || resp_headers_omitted)
         && object.contains_key("http_response_headers")
     {
         object.insert("http_response_headers".to_string(), Value::Null);

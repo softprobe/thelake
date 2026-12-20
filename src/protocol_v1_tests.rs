@@ -3273,6 +3273,7 @@ columns:
     /// and MQ IDs (3 × 524 KB `messaging.message.id`) MUST NEVER exceed hard event/aggregate caps.
     #[test]
     fn codex_r2_p1_03_adversarial_status_and_mq_id_metadata_cannot_exceed_hard_caps() {
+        let _diag_lock = crate::self_monitoring::global_diag_counter_test_lock();
         // Counterexample 1: 700,000-byte `payload.omitted_reason` on an HTTP Event.
         let mut s_http = span_at("adv-status-700k", 1_764_790_000);
         s_http.events.push(SpanEvent {
@@ -3485,7 +3486,9 @@ columns:
             "Branch B immutable inbound snapshot MUST yield max(1, 0) + 2 = 3"
         );
 
-        // Unsuppressed case: same 2 events, global suppression=false -> max(1, 0) + 1 = 2.
+        // Unsuppressed case (R3 P1-05): per frozen v3.1 lines 243-248, Branch B's
+        // `newly_removed_present_bodies` counts ONLY discarded body-bearing Events (NOT retained
+        // Events whose body was stripped via `payload.omitted_reason`) -> max(1, 0) + 0 = 1!
         let mut s_unsup = span_at("mq-r2-b-unsup", 1_764_790_000);
         s_unsup.attributes.insert(
             canonical_events::MESSAGING_BATCH_OMITTED_BODY_COUNT.to_string(),
@@ -3499,8 +3502,28 @@ columns:
                 .attributes
                 .get(canonical_events::MESSAGING_BATCH_OMITTED_BODY_COUNT)
                 .map(String::as_str),
+            Some("1"),
+            "Branch B unsuppressed MUST yield max(1, 0) + 0 = 1 (retained Events are not discarded)"
+        );
+
+        // Discarded-event case (65 body-bearing Events -> Event #65 discarded by 64-event cap):
+        // max(1, 0) + 1 = 2!
+        let mut s_discard = span_at("mq-r3-b-discard", 1_764_790_000);
+        s_discard.attributes.insert(
+            canonical_events::MESSAGING_BATCH_OMITTED_BODY_COUNT.to_string(),
+            "1".to_string(),
+        );
+        for i in 0..65 {
+            s_discard.events.push(make_mq_event(Some(i), Some("b")));
+        }
+        normalize_observation_span(&mut s_discard, &HashSet::new());
+        assert_eq!(
+            s_discard
+                .attributes
+                .get(canonical_events::MESSAGING_BATCH_OMITTED_BODY_COUNT)
+                .map(String::as_str),
             Some("2"),
-            "Branch B unsuppressed MUST yield max(1, 0) + 1 = 2"
+            "Branch B with 1 discarded body-bearing Event MUST yield max(1, 0) + 1 = 2"
         );
     }
 
@@ -3836,5 +3859,387 @@ columns:
         let err = crate::promotion::merge_telemetry_promotion_delta(&[latest], &conflicting_x)
             .expect_err("delta conflicting with existing source must be rejected");
         assert_eq!(err.code(), "merge_conflicting_duplicate_column");
+    }
+
+    /// Codex R3 P0-04: Two-pass Event suppression (closing duplicate same-side Event exposure) AND
+    /// `resource_attributes` Target scrubbing across `map_span_detail`, `rows_to_objects`, and
+    /// Tempo `TraceData` encoding!
+    #[test]
+    fn codex_r3_p0_04_duplicate_same_side_events_and_resource_targets_scrubbed() {
+        let cols = vec![
+            "trace_id".to_string(),
+            "span_id".to_string(),
+            "name".to_string(),
+            "start_time".to_string(),
+            "attributes".to_string(),
+            "resource_attributes".to_string(),
+            "events".to_string(),
+        ];
+        // Duplicate same-side Events (`http.request` #1 carries `payload.omitted_reason`,
+        // `http.request` #2 carries `http.request.body="SECRET_DUP_REQ"`) + Resource Target!
+        let row_dup = vec![
+            Value::String("00000000000000000000000000040001".to_string()),
+            Value::String("0000000000040001".to_string()),
+            Value::String("POST /dup".to_string()),
+            Value::String("2026-12-20T12:00:00Z".to_string()),
+            serde_json::json!({ "http.request.method": "POST" }),
+            serde_json::json!({
+                "service.name": "r3-p04-svc",
+                "sp_target_req": "SECRET_RES_REQ_TARGET",
+                "sp_target_resp": "VISIBLE_RES_RESP"
+            }),
+            serde_json::json!([
+                {
+                    "name": "http.request",
+                    "attributes": { "payload.omitted_reason": "policy_suppressed" }
+                },
+                {
+                    "name": "http.request",
+                    "attributes": { "http.request.body": "SECRET_DUP_EVENT_REQ" }
+                },
+                {
+                    "name": "http.response",
+                    "attributes": { "http.response.body": "VISIBLE_EV_RESP" }
+                }
+            ]),
+        ];
+        let detail = crate::api::traces::map_span_detail(&cols, &row_dup).expect("detail");
+        let detail_json = serde_json::to_string(&detail).unwrap();
+        assert!(
+            !detail_json.contains("SECRET_"),
+            "map_span_detail leaked duplicate same-side Event or Resource Target: {detail_json}"
+        );
+        assert!(detail_json.contains("VISIBLE_EV_RESP"));
+        assert!(detail_json.contains("VISIBLE_RES_RESP"));
+
+        // `rows_to_objects` (`/v1/telemetry/details`) with global suppression & Resource Target
+        let obj_cols = vec![
+            "attributes".to_string(),
+            "resource_attributes".to_string(),
+            "events".to_string(),
+            "http_request_body".to_string(),
+        ];
+        let obj_rows = vec![
+            vec![
+                serde_json::json!({ "payload.capture": "policy_suppressed" }),
+                serde_json::json!({
+                    "service.name": "r3-p04-svc",
+                    "sp_target_req": "SECRET_GLOBAL_RES_REQ",
+                    "sp_target_resp": "SECRET_GLOBAL_RES_RESP"
+                }),
+                serde_json::json!([
+                    { "name": "http.request", "attributes": { "http.request.body": "SECRET_G_EV" } }
+                ]),
+                Value::String("SECRET_COL".to_string()),
+            ],
+            vec![
+                serde_json::json!({}),
+                serde_json::json!({ "sp_target_req": "SECRET_DUP_RES_REQ" }),
+                serde_json::json!([
+                    { "name": "http.request", "attributes": { "payload.omitted_reason": "policy" } },
+                    { "name": "http.request", "attributes": { "http.request.body": "SECRET_DUP_OBJ" } }
+                ]),
+                Value::String("SECRET_DUP_COL".to_string()),
+            ],
+        ];
+        let mapped = rows_to_objects(&obj_cols, &obj_rows);
+        for (i, obj) in mapped.iter().enumerate() {
+            let s = serde_json::to_string(obj).unwrap();
+            assert!(
+                !s.contains("SECRET_"),
+                "rows_to_objects row {i} leaked suppressed Target/dup Event: {s}"
+            );
+            assert!(obj["http_request_body"].is_null());
+        }
+    }
+
+    /// Codex R3 NEW P0-05: Inconsistent PG `target_tables='logs'` vs YAML `tables: [traces]` on
+    /// an inactive row declaring `ingest_provenance` MUST be detected & rejected by preflight,
+    /// while valid logs-only rows referencing `traces.kind` remain permitted!
+    #[test]
+    fn codex_r3_p0_05_inconsistent_pg_and_yaml_target_tables_rejected_in_preflight() {
+        let inconsistent_yaml = r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [traces]
+columns:
+  - name: ingest_provenance
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: legacy.source
+"#;
+        let classification =
+            DuckLakeWriter::classify_promotion_spec_traces_target("logs", inconsistent_yaml);
+        assert_eq!(
+            classification,
+            crate::storage::ducklake::PromotionSpecTracesTarget::InconsistentMetadata {
+                pg_tables: vec!["logs".to_string()],
+                yaml_tables: vec!["traces".to_string()],
+            },
+            "disagreement between PG target_tables='logs' and YAML tables=[traces] MUST classify as InconsistentMetadata"
+        );
+        assert!(
+            DuckLakeWriter::promotion_spec_targets_traces("logs", inconsistent_yaml),
+            "inconsistent metadata must fail closed"
+        );
+
+        let valid_logs_yaml = r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [logs]
+columns:
+  - name: message_type
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: traces.kind
+"#;
+        assert_eq!(
+            DuckLakeWriter::classify_promotion_spec_traces_target("logs", valid_logs_yaml),
+            crate::storage::ducklake::PromotionSpecTracesTarget::OtherTablesOnly
+        );
+    }
+
+    /// Codex R3 NEW P0-06: Shared `is_missing_target_table_error` MUST reject broken views whose
+    /// backing relation is missing (`Table with name upstream does not exist!`), preventing
+    /// startup/init from treating a broken `traces` relation as absent!
+    #[test]
+    fn codex_r3_p0_06_broken_traces_view_missing_upstream_fails_closed() {
+        let conn = Connection::open_in_memory().expect("duckdb");
+        conn.execute_batch(
+            "CREATE TABLE upstream (x INT);
+             CREATE VIEW traces AS SELECT x FROM upstream;
+             DROP TABLE upstream;",
+        )
+        .expect("create broken traces view");
+
+        let desc_err = crate::storage::schema::describe_table_column_details(&conn, "traces")
+            .expect_err("DESCRIBE on broken view must fail");
+        assert!(
+            desc_err.to_string().contains("does not exist"),
+            "expected upstream does-not-exist error, got: {desc_err}"
+        );
+        assert!(
+            !crate::sql::is_missing_target_table_error(&desc_err, "traces"),
+            "missing upstream relation MUST NOT be classified as missing `traces` table: {desc_err}"
+        );
+        assert!(
+            crate::sql::probe_traces_visibility_columns(&conn, "traces").is_err(),
+            "probe_traces_visibility_columns must fail closed on broken traces view"
+        );
+
+        // Positive control: genuinely absent `traces` table IS classified as missing target!
+        let conn_empty = Connection::open_in_memory().expect("duckdb");
+        let missing_err =
+            crate::storage::schema::describe_table_column_details(&conn_empty, "traces")
+                .expect_err("absent traces must error");
+        assert!(crate::sql::is_missing_target_table_error(
+            &missing_err,
+            "traces"
+        ));
+    }
+
+    /// Codex R3 P1-03: Exact arithmetic counterexample (`http_req = 557,056` + `http_resp = 557,056`
+    /// with 1-byte body + `mq = 24 B` = `1,114,136 B`): aggregate trimming MUST NEVER leave either
+    /// HTTP Event above `557,056 B` OR aggregate above `1,114,112 B`!
+    #[test]
+    fn codex_r3_p1_03_aggregate_trim_preserves_per_http_event_hard_cap() {
+        let _diag_lock = crate::self_monitoring::global_diag_counter_test_lock();
+        let mut s = span_at("r3-p103-exact", 1_764_790_000);
+
+        // Build `http.request` totaling EXACTLY 557,056 B:
+        // body key "http.request.body" (17 B) + 524,288 B body = 524,305 B
+        // pad key "p" (1 B) + 32,750 B = 32,751 B -> 524,305 + 32,751 = 557,056 B!
+        let req_ev = SpanEvent {
+            name: canonical_events::HTTP_REQUEST.to_string(),
+            timestamp: s.timestamp,
+            attributes: HashMap::from([
+                (
+                    canonical_events::HTTP_REQUEST_BODY.to_string(),
+                    "a".repeat(524_288),
+                ),
+                ("p".to_string(), "r".repeat(32_750)),
+            ]),
+        };
+        assert_eq!(
+            crate::ingest::normalize::event_payload_bytes(&req_ev),
+            budgets::NORMALIZED_HTTP_EVENT_MAX_BYTES
+        );
+
+        // Build `http.response` totaling EXACTLY 557,056 B with a 1-byte body:
+        // body key "http.response.body" (18 B) + 1 B body = 19 B
+        // p1 (2 B) + 524,288 B = 524,290 B
+        // p2 (2 B) + 32,745 B = 32,747 B -> 19 + 524,290 + 32,747 = 557,056 B!
+        let resp_ev = SpanEvent {
+            name: canonical_events::HTTP_RESPONSE.to_string(),
+            timestamp: s.timestamp,
+            attributes: HashMap::from([
+                (canonical_events::HTTP_RESPONSE_BODY.to_string(), "x".into()),
+                ("p1".to_string(), "y".repeat(524_288)),
+                ("p2".to_string(), "z".repeat(32_745)),
+            ]),
+        };
+        assert_eq!(
+            crate::ingest::normalize::event_payload_bytes(&resp_ev),
+            budgets::NORMALIZED_HTTP_EVENT_MAX_BYTES
+        );
+
+        // MQ metadata-only Event with index "0" -> "messaging.message.index" (23 B) + "0" (1 B) = 24 B!
+        let mq_ev = make_mq_event(Some(0), None);
+        assert_eq!(crate::ingest::normalize::event_payload_bytes(&mq_ev), 24);
+
+        s.events.push(req_ev);
+        s.events.push(resp_ev);
+        s.events.push(mq_ev);
+        normalize_observation_span(&mut s, &HashSet::new());
+
+        let mut total = 0usize;
+        for ev in &s.events {
+            let bytes = crate::ingest::normalize::event_payload_bytes(ev);
+            total += bytes;
+            if ev.name == canonical_events::HTTP_REQUEST
+                || ev.name == canonical_events::HTTP_RESPONSE
+            {
+                assert!(
+                    bytes <= budgets::NORMALIZED_HTTP_EVENT_MAX_BYTES,
+                    "HTTP event {} exceeded hard 544 KiB cap after aggregate pass: {bytes} > {}",
+                    ev.name,
+                    budgets::NORMALIZED_HTTP_EVENT_MAX_BYTES
+                );
+            }
+        }
+        assert!(
+            total <= budgets::NORMALIZED_SPAN_AGGREGATE_MAX_BYTES,
+            "aggregate bytes {total} exceeded hard cap {}",
+            budgets::NORMALIZED_SPAN_AGGREGATE_MAX_BYTES
+        );
+    }
+
+    /// Codex R3 P1-09: `merge_telemetry_promotion_preserving_custom` MUST validate the original
+    /// active set first and reject conflicting legacy same-family rows instead of silently
+    /// deduplicating them!
+    #[test]
+    fn codex_r3_p1_09_merge_rejects_conflicting_original_legacy_same_family_rows() {
+        let crate::promotion::PromotionManifest::TelemetryColumns(m1) =
+            crate::promotion::parse_promotion_manifest(
+                "specVersion: softprobe.promotion.v1\ntarget: { kind: telemetry_columns, tables: [traces, logs] }\ncolumns:\n  - name: col_a\n    type: string\n    nullable: true\n    source: { from: attribute, key: a.v1 }\n",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        let crate::promotion::PromotionManifest::TelemetryColumns(m2) =
+            crate::promotion::parse_promotion_manifest(
+                "specVersion: softprobe.promotion.v1\ntarget: { kind: telemetry_columns, tables: [logs, traces] }\ncolumns:\n  - name: col_a\n    type: string\n    nullable: true\n    source: { from: attribute, key: a.v2 }\n",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        let crate::promotion::PromotionManifest::TelemetryColumns(incoming) =
+            crate::promotion::parse_promotion_manifest(
+                "specVersion: softprobe.promotion.v1\ntarget: { kind: telemetry_columns, tables: [traces, logs] }\ncolumns:\n  - name: col_b\n    type: string\n    nullable: true\n    source: { from: attribute, key: b.v1 }\n",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        let err = crate::promotion::merge_telemetry_promotion_preserving_custom(&[m1, m2], &incoming)
+            .expect_err("conflicting same-family legacy active manifests must be rejected, never silently deduplicated");
+        assert_eq!(err.code(), "merge_conflicting_duplicate_column");
+    }
+
+    /// Codex R3 NEW P1-17: Single-pass TraceQL template placeholder rendering MUST preserve literal
+    /// template placeholders like `"{{cap}}"`, `"{{trace_limit}}"`, and `"{{duration_predicate}}"`
+    /// in BOTH summary and full-scan templates!
+    #[test]
+    fn codex_r3_p1_17_traceql_literal_template_placeholders_preserved() {
+        let conn = Connection::open_in_memory().expect("duckdb");
+        conn.execute_batch(crate::sql::schema::TRACES_DDL)
+            .expect("traces ddl");
+        let base_ts = 1_764_790_000i64;
+        for (idx, literal) in ["{{cap}}", "{{trace_limit}}", "{{duration_predicate}}"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut s = span_at(&format!("tpl-lit-{idx}"), base_ts);
+            s.trace_id = format!("0000000000000000000000000017000{idx}");
+            s.span_id = format!("000000000017000{idx}");
+            s.http_request_body = Some(literal.to_string());
+            insert_span_into_duckdb(&conn, &s);
+            conn.execute_batch(
+                "UPDATE traces SET instrumentation_scope = JSON '{\"name\":\"otel-rust\"}'::VARIANT;",
+            )
+            .expect("set scope");
+
+            let tql = format!("{{ span.http.request.body = \"{literal}\" }}");
+            let selector = crate::compat::tempo::traceql::parse_traceql(&tql).expect("parse tql");
+            let start_ns = Some((base_ts - 60) * 1_000_000_000);
+            let end_ns = Some((base_ts + 60) * 1_000_000_000);
+
+            // 1) Summary template (`TRACE_SEARCH_SUMMARY_SCAN_SQL`)
+            let summary_sql = trace_scan_sql(
+                TraceScanParams {
+                    tags: &BTreeMap::new(),
+                    selector: Some(&selector),
+                    min_duration_ns: None,
+                    max_duration_ns: None,
+                    start_ns,
+                    end_ns,
+                    limit: 10,
+                },
+                None,
+            )
+            .expect("compile summary sql");
+            let summary_cnt: i64 = conn
+                .query_row(
+                    &format!("SELECT count(*) FROM ({}) sub", summary_sql.as_str()),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|e| panic!("summary sql failed for {literal}: {e}"));
+            assert_eq!(
+                summary_cnt, 1,
+                "summary template corrupted literal {literal}!"
+            );
+
+            // 2) Full-scan template (`TRACE_SCAN_SQL`)
+            let full_tql = format!(
+                "{{ span.http.request.body = \"{literal}\" && instrumentation.name = \"otel-rust\" }}"
+            );
+            let full_sel = crate::compat::tempo::traceql::parse_traceql(&full_tql).expect("full");
+            let full_sql = trace_scan_sql(
+                TraceScanParams {
+                    tags: &BTreeMap::new(),
+                    selector: Some(&full_sel),
+                    min_duration_ns: None,
+                    max_duration_ns: None,
+                    start_ns,
+                    end_ns,
+                    limit: 10,
+                },
+                None,
+            )
+            .expect("compile full sql");
+            let full_cnt: i64 = conn
+                .query_row(
+                    &format!(
+                        "SELECT count(*) FROM ({}) sub WHERE sql_matched_filter = TRUE",
+                        full_sql.as_str()
+                    ),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|e| panic!("full sql failed for {literal}: {e}"));
+            assert_eq!(
+                full_cnt, 1,
+                "full-scan template corrupted literal {literal}!"
+            );
+        }
     }
 }

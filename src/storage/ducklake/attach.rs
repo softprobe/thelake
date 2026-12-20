@@ -1140,4 +1140,76 @@ mod tests {
         // After commit: independent backend can acquire lock again.
         assert!(probe_try_lock(&dsn, &lock_key));
     }
+
+    /// Codex R3 P0-03: Two equivalent PostgreSQL DSNs with differently ordered connection
+    /// parameters MUST produce the exact same database-local `catalog_lock_key()` and serialize on
+    /// the exact same PostgreSQL `pg_advisory_xact_lock`!
+    #[test]
+    fn codex_r3_p0_03_equivalent_differently_ordered_dsns_share_same_advisory_lock() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let suffix = uuid::Uuid::new_v4().to_string().replace('-', "_");
+        let schema = format!("thelake_dsn_order_{suffix}");
+        let data_path = dir.path().join("data").to_string_lossy().into_owned();
+
+        let dsn_a = "host=localhost port=5432 dbname=ducklake user=ducklake password=ducklake";
+        let dsn_b = "password=ducklake user=ducklake dbname=ducklake port=5432 host=localhost";
+
+        let scope_a = PhysicalScope::new(dsn_a, &data_path, "softprobe_a", &schema);
+        let scope_b = PhysicalScope::new(dsn_b, &data_path, "softprobe_b", &schema);
+
+        assert_eq!(
+            scope_a.catalog_lock_key(),
+            scope_b.catalog_lock_key(),
+            "equivalent DSNs with different parameter order/alias MUST share one database-local lock key"
+        );
+        assert!(
+            !scope_a.catalog_lock_key().contains("password")
+                && !scope_a.catalog_lock_key().contains("localhost"),
+            "catalog_lock_key must never embed raw DSN strings or credentials"
+        );
+
+        let try_lock_on_dsn = |dsn: &str, key: &str| -> bool {
+            let cfg = build_postgres_config(dsn).expect("pg cfg");
+            let key = key.to_string();
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let (mut client, connection) =
+                        cfg.connect(tokio_postgres::NoTls).await.expect("connect");
+                    let driver = tokio::spawn(async move {
+                        let _ = connection.await;
+                    });
+                    let tx = client.transaction().await.expect("begin tx");
+                    let acquired: bool = tx
+                        .query_one(
+                            "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
+                            &[&key],
+                        )
+                        .await
+                        .expect("try lock")
+                        .get(0);
+                    let _ = tx.rollback().await;
+                    driver.abort();
+                    acquired
+                })
+            })
+            .join()
+            .expect("join")
+        };
+
+        let key_b = scope_b.catalog_lock_key();
+        assert!(try_lock_on_dsn(dsn_b, &key_b));
+        with_scope_ddl_lock(&scope_a, |_pg_tx| {
+            assert!(
+                !try_lock_on_dsn(dsn_b, &key_b),
+                "backend connecting with differently-ordered DSN MUST block on scope_a's advisory lock!"
+            );
+            Ok(())
+        })
+        .expect("with_scope_ddl_lock");
+        assert!(try_lock_on_dsn(dsn_b, &key_b));
+    }
 }

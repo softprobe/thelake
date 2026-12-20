@@ -240,11 +240,13 @@ impl PhysicalScope {
         format!("{}.{}", self.catalog_prefix(), bare_table)
     }
 
-    /// Cross-process and in-process catalog serialization key scoped strictly by the physical
-    /// catalog namespace (`metadata_path | metadata_schema`) so concurrent callers attaching the
-    /// same catalog under different aliases serialize on the exact same advisory lock (R2 P0-03).
+    /// Cross-process and in-process catalog serialization key scoped strictly by the database-local
+    /// physical catalog schema namespace (`metadata_schema`), NEVER embedding raw DSN strings,
+    /// connection-parameter ordering, or credentials. PostgreSQL `pg_advisory_xact_lock` is
+    /// inherently database-scoped, so equivalent DSNs (differently ordered parameters, rotated
+    /// credentials, or different DuckDB aliases) always acquire the exact same lock (R3 P0-03).
     pub(crate) fn catalog_lock_key(&self) -> String {
-        format!("{}|{}", self.metadata_path, self.metadata_schema)
+        format!("thelake_catalog_init:{}", self.metadata_schema)
     }
 
     pub(crate) fn attach_serialization_key(&self) -> String {
