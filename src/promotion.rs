@@ -1461,6 +1461,52 @@ fn is_canonical_payload_key_omitted(
     false
 }
 
+fn parse_mq_i64_attr(attrs: &HashMap<String, String>, key: &str) -> Option<i64> {
+    attrs.get(key).and_then(|raw| {
+        crate::models::decode_stored_text(raw)
+            .trim()
+            .parse::<i64>()
+            .ok()
+    })
+}
+
+/// Select the authoritative first message (`index == 0`) for MQ promotion (§3.1, R5/R6 P1-20):
+/// - If any `messaging.message` Event carries `messaging.message.index` or the span declares a
+///   multi-message batch (`messaging.batch.message_count > 1`), select ONLY the Event with
+///   explicit `messaging.message.index == 0` (returning `None` for sparse batches lacking index 0).
+/// - Otherwise (unindexed Branch 0 single-message Event), select that single Event.
+fn select_first_mq_event<'a>(
+    row: &'a TelemetryPromotionRow<'a>,
+) -> Option<&'a TelemetryPromotionEvent> {
+    use crate::payload_policy::canonical_events;
+    let mq_events: Vec<&TelemetryPromotionEvent> = row
+        .events
+        .iter()
+        .filter(|event| event.name == canonical_events::MESSAGING_MESSAGE)
+        .collect();
+    if mq_events.is_empty() {
+        return None;
+    }
+    let any_indexed = mq_events.iter().any(|event| {
+        event
+            .attributes
+            .contains_key(canonical_events::MESSAGING_MESSAGE_INDEX)
+    });
+    let batch_declared = parse_mq_i64_attr(
+        row.attributes,
+        canonical_events::MESSAGING_BATCH_MESSAGE_COUNT,
+    )
+    .is_some_and(|n| n > 1);
+    if any_indexed || batch_declared {
+        mq_events.into_iter().find(|event| {
+            parse_mq_i64_attr(&event.attributes, canonical_events::MESSAGING_MESSAGE_INDEX)
+                == Some(0)
+        })
+    } else {
+        mq_events.into_iter().next()
+    }
+}
+
 fn resolve_canonical_observation_event_attr(
     row: &TelemetryPromotionRow<'_>,
     event_name: &str,
@@ -1477,20 +1523,16 @@ fn resolve_canonical_observation_event_attr(
     if is_headers && headers_disabled {
         return None;
     }
-    // R5 P1-20: Independently indexed MQ messages (`messaging.message`) strictly follow frozen
-    // first-message (`index=0`) semantics — select the FIRST `messaging.message` Event and check
-    // omission ONLY on that selected Event (never letting index=1 omission blank index=0, and
-    // never falling through from metadata-only index=0 to index=1!).
-    if event_name == canonical_events::MESSAGING_MESSAGE {
-        let first = row
-            .events
-            .iter()
-            .find(|event| event.name == canonical_events::MESSAGING_MESSAGE)?;
-        if is_headers {
-            if event_has_non_empty_attr(first, status_keys::PAYLOAD_HEADERS_OMITTED_REASON) {
-                return None;
-            }
-        } else if event_has_non_empty_attr(first, status_keys::PAYLOAD_OMITTED_REASON) {
+    // R5/R6 P1-20 & P1-22: Strictly scope first-message (`index == 0`) MQ exception to the
+    // canonical `(messaging.message, messaging.message.body)` pair so:
+    //  1) Sparse indexed batches missing index 0 return None instead of promoting index 1;
+    //  2) Cross-protocol keys on `messaging.message` (e.g. `key: http.request.body`) fall
+    //     through to `is_canonical_payload_key_omitted` and obey authoritative HTTP omission!
+    if event_name == canonical_events::MESSAGING_MESSAGE
+        && key == canonical_events::MESSAGING_MESSAGE_BODY
+    {
+        let first = select_first_mq_event(row)?;
+        if event_has_non_empty_attr(first, status_keys::PAYLOAD_OMITTED_REASON) {
             return None;
         }
         return first.attributes.get(key).cloned();

@@ -68,59 +68,72 @@ const HTTP_BODY_NOT_SUPPRESSED_SQL: &str =
     "COALESCE(CAST(attributes['payload.capture'] AS VARCHAR), '') NOT IN ('disabled', 'policy_suppressed')";
 
 /// ZERO-`events`-scan suppression guard for ALL payload and dedicated Target fields across Span,
-/// Unscoped, Resource, and Instrumentation TraceQL/tag predicates (§1.1, R5 P0-07, R5 P1-21).
+/// Unscoped, Resource, and Instrumentation TraceQL/tag predicates (§1.1, R5/R6 P0-07, R5 P1-21).
 ///
-/// Checks ONLY Span-level `attributes['payload.capture']`, `attributes['payload.headers.capture']`,
-/// and trusted ingest-stamped `attributes['__softprobe.omitted.*']` flags so explicit HTTP body
-/// search and mixed Resource/Span `OR` selectors NEVER project or scan `events` while blocking
-/// both positive (`=`/`=~`) and negative (`!=`/`!~`) matches on suppressed/omitted payloads.
+/// Mirrors `PayloadPolicy::should_scrub_attribute_bag_key` 1:1 using ONLY Span-level
+/// `attributes['payload.capture']`, `attributes['payload.headers.capture']`, and trusted
+/// ingest-stamped `attributes['__softprobe.omitted.*']` flags so explicit HTTP body search and
+/// mixed Resource/Span `OR` selectors NEVER project or scan `events` while blocking both positive
+/// (`=`/`=~`) and negative (`!=`/`!~`) matches on suppressed/omitted payloads. Dedicated request
+/// Target aliases (`sp_target_req`, `sp.target.req`, etc.) require BOTH HTTP and RPC request
+/// flags clear; response Target aliases require BOTH HTTP and RPC response flags clear; HTTP-only
+/// and RPC-only body keys remain mutually independent.
 fn payload_or_target_not_suppressed_sql_for_key(key: &str) -> Option<String> {
     use crate::models::span::*;
     use crate::payload_policy::{canonical_events, PayloadPolicy};
+    if !PayloadPolicy::is_suppressed_read_payload_or_target_key(key) {
+        return None;
+    }
+    let mut clauses = vec![HTTP_BODY_NOT_SUPPRESSED_SQL.to_string()];
     if PayloadPolicy::is_suppressed_request_body_or_target_key(key) {
-        return Some(format!(
-            "({HTTP_BODY_NOT_SUPPRESSED_SQL} AND COALESCE(CAST(attributes['{OMITTED_HTTP_REQ_BODY_ATTRIBUTE}'] AS VARCHAR), '') <> 'true')"
+        clauses.push(format!(
+            "COALESCE(CAST(attributes['{OMITTED_HTTP_REQ_BODY_ATTRIBUTE}'] AS VARCHAR), '') <> 'true'"
         ));
     }
     if PayloadPolicy::is_suppressed_response_body_or_target_key(key) {
-        return Some(format!(
-            "({HTTP_BODY_NOT_SUPPRESSED_SQL} AND COALESCE(CAST(attributes['{OMITTED_HTTP_RESP_BODY_ATTRIBUTE}'] AS VARCHAR), '') <> 'true')"
+        clauses.push(format!(
+            "COALESCE(CAST(attributes['{OMITTED_HTTP_RESP_BODY_ATTRIBUTE}'] AS VARCHAR), '') <> 'true'"
         ));
     }
     if key == canonical_events::HTTP_REQUEST_HEADERS {
-        return Some(format!(
-            "({HTTP_BODY_NOT_SUPPRESSED_SQL} AND COALESCE(CAST(attributes['payload.headers.capture'] AS VARCHAR), '') <> 'disabled' AND COALESCE(CAST(attributes['{OMITTED_HTTP_REQ_HEADERS_ATTRIBUTE}'] AS VARCHAR), '') <> 'true')"
+        clauses.push(
+            "COALESCE(CAST(attributes['payload.headers.capture'] AS VARCHAR), '') <> 'disabled'"
+                .to_string(),
+        );
+        clauses.push(format!(
+            "COALESCE(CAST(attributes['{OMITTED_HTTP_REQ_HEADERS_ATTRIBUTE}'] AS VARCHAR), '') <> 'true'"
         ));
     }
     if key == canonical_events::HTTP_RESPONSE_HEADERS {
-        return Some(format!(
-            "({HTTP_BODY_NOT_SUPPRESSED_SQL} AND COALESCE(CAST(attributes['payload.headers.capture'] AS VARCHAR), '') <> 'disabled' AND COALESCE(CAST(attributes['{OMITTED_HTTP_RESP_HEADERS_ATTRIBUTE}'] AS VARCHAR), '') <> 'true')"
+        clauses.push(
+            "COALESCE(CAST(attributes['payload.headers.capture'] AS VARCHAR), '') <> 'disabled'"
+                .to_string(),
+        );
+        clauses.push(format!(
+            "COALESCE(CAST(attributes['{OMITTED_HTTP_RESP_HEADERS_ATTRIBUTE}'] AS VARCHAR), '') <> 'true'"
         ));
     }
     if PayloadPolicy::is_suppressed_db_payload_key(key) {
-        return Some(format!(
-            "({HTTP_BODY_NOT_SUPPRESSED_SQL} AND COALESCE(CAST(attributes['{OMITTED_DB_BODY_ATTRIBUTE}'] AS VARCHAR), '') <> 'true')"
+        clauses.push(format!(
+            "COALESCE(CAST(attributes['{OMITTED_DB_BODY_ATTRIBUTE}'] AS VARCHAR), '') <> 'true'"
         ));
     }
-    if key == canonical_events::RPC_REQUEST_BODY {
-        return Some(format!(
-            "({HTTP_BODY_NOT_SUPPRESSED_SQL} AND COALESCE(CAST(attributes['{OMITTED_RPC_REQ_BODY_ATTRIBUTE}'] AS VARCHAR), '') <> 'true')"
+    if PayloadPolicy::is_suppressed_rpc_request_payload_key(key) {
+        clauses.push(format!(
+            "COALESCE(CAST(attributes['{OMITTED_RPC_REQ_BODY_ATTRIBUTE}'] AS VARCHAR), '') <> 'true'"
         ));
     }
-    if key == canonical_events::RPC_RESPONSE_BODY {
-        return Some(format!(
-            "({HTTP_BODY_NOT_SUPPRESSED_SQL} AND COALESCE(CAST(attributes['{OMITTED_RPC_RESP_BODY_ATTRIBUTE}'] AS VARCHAR), '') <> 'true')"
+    if PayloadPolicy::is_suppressed_rpc_response_payload_key(key) {
+        clauses.push(format!(
+            "COALESCE(CAST(attributes['{OMITTED_RPC_RESP_BODY_ATTRIBUTE}'] AS VARCHAR), '') <> 'true'"
         ));
     }
     if key == canonical_events::MESSAGING_MESSAGE_BODY {
-        return Some(format!(
-            "({HTTP_BODY_NOT_SUPPRESSED_SQL} AND COALESCE(CAST(attributes['{OMITTED_MQ_BODY_ATTRIBUTE}'] AS VARCHAR), '') <> 'true')"
+        clauses.push(format!(
+            "COALESCE(CAST(attributes['{OMITTED_MQ_BODY_ATTRIBUTE}'] AS VARCHAR), '') <> 'true'"
         ));
     }
-    if PayloadPolicy::is_suppressed_read_payload_or_target_key(key) {
-        return Some(format!("({HTTP_BODY_NOT_SUPPRESSED_SQL})"));
-    }
-    None
+    Some(format!("({})", clauses.join(" AND ")))
 }
 
 const TRACE_START_NS_EXPR: &str = "CAST(epoch_ns(timestamp) AS BIGINT)";

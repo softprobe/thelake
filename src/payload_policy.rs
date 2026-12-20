@@ -351,8 +351,12 @@ impl PayloadPolicy {
 
     /// Aggregated two-pass observation payload suppression flags applied across ALL exposed
     /// attribute bags (`attributes`, `resource_attributes`, `instrumentation_scope.attributes`,
-    /// `links[*].attributes`) and Events (R2/R3/R4 P0-04).
+    /// `links[*].attributes`) and Events (R2/R3/R4/R6 P0-04, P2-05).
+    /// Always removes the internal `__softprobe.omitted.*` namespace from every exposed container.
     pub fn should_scrub_attribute_bag_key(flags: &ObservationSuppressionFlags, key: &str) -> bool {
+        if crate::models::span::is_persisted_omission_attribute(key) {
+            return true;
+        }
         if flags.global_suppressed {
             return Self::is_suppressed_read_payload_or_target_key(key);
         }

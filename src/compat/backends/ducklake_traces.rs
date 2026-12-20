@@ -298,20 +298,20 @@ impl DuckLakeTraceBackend {
             match operation {
                 "eq" => actual_kind.is_some() && actual_kind == expected_kind,
                 "ne" => actual_kind.is_some() && actual_kind != expected_kind,
-                "regex" | "not_regex" => {
-                    let matched = actual_kind
-                        .as_deref()
-                        .and_then(|value| {
-                            regex::Regex::new(expected.as_str())
-                                .ok()
-                                .map(|re| re.is_match(value))
-                        })
+                "regex" => actual_kind
+                    .as_deref()
+                    .and_then(|value| {
+                        regex::Regex::new(expected.as_str())
+                            .ok()
+                            .map(|re| re.is_match(value))
+                    })
+                    .unwrap_or(false),
+                "not_regex" => {
+                    let matched = regex::Regex::new(expected.as_str())
+                        .ok()
+                        .map(|re| re.is_match(actual_kind.as_deref().unwrap_or("")))
                         .unwrap_or(false);
-                    if operation == "regex" {
-                        matched
-                    } else {
-                        !matched
-                    }
+                    !matched
                 }
                 _ => false,
             }
@@ -321,18 +321,37 @@ impl DuckLakeTraceBackend {
                 "ne" => actual
                     .as_deref()
                     .is_some_and(|value| value != expected.as_str()),
-                "regex" | "not_regex" => {
-                    let matched = actual
-                        .as_deref()
-                        .and_then(|value| {
+                "regex" => actual
+                    .as_deref()
+                    .and_then(|value| {
+                        regex::Regex::new(expected.as_str())
+                            .ok()
+                            .map(|re| re.is_match(value))
+                    })
+                    .unwrap_or(false),
+                // Align Stage 3 `!~` missing-attribute semantics 1:1 with SQL
+                // (`src/sql/tempo/mod.rs:921-931`, R6 P1-23):
+                // - Physical HTTP body aliases on Span/Unscoped require a non-null body (`IS NOT NULL`).
+                // - All other attributes (including Resource/Instrumentation/Span metadata) coerce
+                //   missing values to `""` (`COALESCE(CAST(actual AS VARCHAR), '')`), so `!~ "^$"`
+                //   is `false` on missing values while `!~ ".+"` / `!~ "foo"` is `true`.
+                "not_regex" => {
+                    let is_http_body_field = matches!(
+                        field,
+                        TraceField::Span(key) | TraceField::Unscoped(key)
+                            if crate::payload_policy::PayloadPolicy::is_http_body_alias(key)
+                    );
+                    if is_http_body_field {
+                        actual.as_deref().is_some_and(|value| {
                             regex::Regex::new(expected.as_str())
                                 .ok()
-                                .map(|re| re.is_match(value))
+                                .is_some_and(|re| !re.is_match(value))
                         })
-                        .unwrap_or(false);
-                    if operation == "regex" {
-                        matched
                     } else {
+                        let matched = regex::Regex::new(expected.as_str())
+                            .ok()
+                            .map(|re| re.is_match(actual.as_deref().unwrap_or("")))
+                            .unwrap_or(false);
                         !matched
                     }
                 }
@@ -2493,5 +2512,135 @@ mod tests {
             !DuckLakeTraceBackend::matches_selector_with_flags(&probe_internal, &span, &flags),
             "Stage 3 MUST block internal __softprobe.* probes"
         );
+    }
+
+    #[test]
+    fn stage3_not_regex_missing_value_matches_sql_semantics_and_strips_nested_omission_keys() {
+        let trace_id = "00000000000000000000000000630001";
+        let span_a = TraceSpan {
+            trace_id: trace_id.into(),
+            span_id: "0000000000630001".into(),
+            parent_span_id: None,
+            name: "GET /with-res".into(),
+            kind: None,
+            service_name: Some("svc".into()),
+            start_time_unix_nano: 1_700_000_000_000_000_000,
+            end_time_unix_nano: Some(1_700_000_001_000_000_000),
+            status_code: None,
+            status_message: None,
+            attributes: Vec::new(),
+            resource_attributes: vec![TraceAttribute {
+                key: "http.request.body".into(),
+                value: "X".into(),
+            }],
+            instrumentation_scope: None,
+            events: Vec::new(),
+            links: Vec::new(),
+        };
+        let mut span_b = TraceSpan {
+            trace_id: trace_id.into(),
+            span_id: "0000000000630002".into(),
+            parent_span_id: Some("0000000000630001".into()),
+            name: "GET /missing-res".into(),
+            kind: None,
+            service_name: Some("svc".into()),
+            start_time_unix_nano: 1_700_000_000_100_000_000,
+            end_time_unix_nano: Some(1_700_000_000_500_000_000),
+            status_code: None,
+            status_message: None,
+            attributes: Vec::new(),
+            resource_attributes: Vec::new(),
+            instrumentation_scope: Some(serde_json::json!({
+                "name": "scope-p205",
+                "attributes": {
+                    "__softprobe.omitted.http_req_body": "true",
+                    "keep.scope": "1"
+                }
+            })),
+            events: vec![TraceEvent {
+                name: "diagnostic".into(),
+                timestamp_unix_nano: 1_700_000_000_200_000_000,
+                attributes: vec![
+                    TraceAttribute {
+                        key: crate::models::span::OMITTED_HTTP_REQ_BODY_ATTRIBUTE.into(),
+                        value: "true".into(),
+                    },
+                    TraceAttribute {
+                        key: "keep.diag".into(),
+                        value: "1".into(),
+                    },
+                ],
+            }],
+            links: vec![serde_json::json!({
+                "traceId": trace_id,
+                "spanId": "0000000000630001",
+                "attributes": {
+                    "__softprobe.omitted.db_body": "true",
+                    "keep.link": "1"
+                }
+            })],
+        };
+
+        // P2-05: nested caller-supplied `__softprobe.omitted.*` in Event/Scope/Link stripped by Tempo mapper!
+        let flags_b = compute_trace_span_suppression_flags(&span_b);
+        apply_observation_suppression_to_trace_span_with_flags(&mut span_b, &flags_b);
+        let b_debug = format!("{span_b:?}");
+        assert!(
+            !b_debug.contains("__softprobe.omitted"),
+            "Tempo mapper leaked nested __softprobe.omitted.*: {b_debug}"
+        );
+        assert!(
+            b_debug.contains("keep.scope")
+                && b_debug.contains("keep.diag")
+                && b_debug.contains("keep.link")
+        );
+
+        // P1-23: Same-trace two-span `{ resource.http.request.body !~ "^$" }` matches ONLY Span A (count == 1)!
+        let sel_nonempty = crate::compat::tempo::traceql::parse_traceql(
+            r#"{ resource.http.request.body !~ "^$" }"#,
+        )
+        .unwrap();
+        let matched_nonempty: Vec<&TraceSpan> = [&span_a, &span_b]
+            .into_iter()
+            .filter(|s| {
+                let flags = compute_trace_span_suppression_flags(s);
+                DuckLakeTraceBackend::matches_selector_with_flags(&sel_nonempty, s, &flags)
+            })
+            .collect();
+        assert_eq!(matched_nonempty.len(), 1);
+        assert_eq!(matched_nonempty[0].span_id, "0000000000630001");
+        let span_set = build_span_set(&matched_nonempty, Some(&span_a), None);
+        assert_eq!(span_set.matched, 1);
+
+        // Missing unsuppressed Resource attribute matches `!~ "foo"` (matching SQL `COALESCE(..., '')`)!
+        let sel_not_foo = crate::compat::tempo::traceql::parse_traceql(
+            r#"{ resource.http.request.body !~ "foo" }"#,
+        )
+        .unwrap();
+        assert!(DuckLakeTraceBackend::matches_selector(
+            &sel_not_foo,
+            &span_a
+        ));
+        assert!(DuckLakeTraceBackend::matches_selector(
+            &sel_not_foo,
+            &span_b
+        ));
+
+        // Missing Resource attribute does NOT match `!= "X"` (matching SQL `IS NOT NULL`)!
+        let sel_ne = crate::compat::tempo::traceql::parse_traceql(
+            r#"{ resource.http.request.body != "X" }"#,
+        )
+        .unwrap();
+        assert!(!DuckLakeTraceBackend::matches_selector(&sel_ne, &span_a));
+        assert!(!DuckLakeTraceBackend::matches_selector(&sel_ne, &span_b));
+
+        // Missing physical Span HTTP body does NOT match `!~ "foo"` (matching SQL `IS NOT NULL`)!
+        let sel_span_body =
+            crate::compat::tempo::traceql::parse_traceql(r#"{ span.http.request.body !~ "foo" }"#)
+                .unwrap();
+        assert!(!DuckLakeTraceBackend::matches_selector(
+            &sel_span_body,
+            &span_b
+        ));
     }
 }

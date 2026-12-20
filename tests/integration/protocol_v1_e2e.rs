@@ -2797,6 +2797,8 @@ CREATE TRIGGER trg_fail_catalog_register
         let trace_ded = "0000000000000000000000000004d001";
         let trace_ev = "0000000000000000000000000004e001";
         let trace_dup_res = "0000000000000000000000000004f001";
+        let trace_rpc_only = "0000000000000000000000000004f101";
+        let trace_p1_23 = "0000000000000000000000000004f201";
         let otlp = json!({
             "resourceSpans": [
                 {
@@ -2909,9 +2911,94 @@ CREATE TRIGGER trg_fail_catalog_register
                                     "name": "diagnostic",
                                     "timeUnixNano": (now_ns + 4_400_000).to_string(),
                                     "attributes": [
-                                        { "key": "http.request.body", "value": { "stringValue": "SECRET_DIAG_EVENT_REQ" } }
+                                        { "key": "http.request.body", "value": { "stringValue": "SECRET_DIAG_EVENT_REQ" } },
+                                        { "key": "__softprobe.omitted.http_req_body", "value": { "stringValue": "true" } }
                                     ]
                                 }
+                            ]
+                        }]
+                    }]
+                },
+                {
+                    // Codex R6 P0-07: RPC-only omitted span with Resource Target + visible HTTP Resource body!
+                    "resource": {
+                        "attributes": [
+                            { "key": "service.name", "value": { "stringValue": "p07-rpc-only-svc" } },
+                            { "key": "sp_target_req", "value": { "stringValue": "SECRET_RPC_ONLY_TARGET_REQ" } },
+                            { "key": "sp_target_resp", "value": { "stringValue": "SECRET_RPC_ONLY_TARGET_RESP" } },
+                            { "key": "http.request.body", "value": { "stringValue": "VISIBLE_HTTP_ON_RPC_OMIT" } }
+                        ]
+                    },
+                    "scopeSpans": [{
+                        "spans": [{
+                            "traceId": trace_rpc_only,
+                            "spanId": "000000000004f101",
+                            "name": "RPC /secret-call",
+                            "kind": 2,
+                            "startTimeUnixNano": (now_ns + 6_000_000).to_string(),
+                            "endTimeUnixNano": (now_ns + 7_000_000).to_string(),
+                            "attributes": [
+                                { "key": "session.id", "value": { "stringValue": "ses-p07-rpc" } }
+                            ],
+                            "events": [
+                                {
+                                    "name": "rpc.request",
+                                    "timeUnixNano": (now_ns + 6_100_000).to_string(),
+                                    "attributes": [
+                                        { "key": "payload.omitted_reason", "value": { "stringValue": "policy_suppressed" } }
+                                    ]
+                                },
+                                {
+                                    "name": "rpc.response",
+                                    "timeUnixNano": (now_ns + 6_200_000).to_string(),
+                                    "attributes": [
+                                        { "key": "payload.omitted_reason", "value": { "stringValue": "policy_suppressed" } }
+                                    ]
+                                }
+                            ]
+                        }]
+                    }]
+                },
+                {
+                    // Codex R6 P1-23: Same-trace two-span negative-regex parity (Span A has Resource
+                    // `http.request.body = "X"`, Span B has NO Resource `http.request.body`).
+                    "resource": {
+                        "attributes": [
+                            { "key": "service.name", "value": { "stringValue": "p123-svc" } },
+                            { "key": "http.request.body", "value": { "stringValue": "X" } }
+                        ]
+                    },
+                    "scopeSpans": [{
+                        "spans": [{
+                            "traceId": trace_p1_23,
+                            "spanId": "000000000004f201",
+                            "name": "GET /with-res-body",
+                            "kind": 2,
+                            "startTimeUnixNano": (now_ns + 8_000_000).to_string(),
+                            "endTimeUnixNano": (now_ns + 9_000_000).to_string(),
+                            "attributes": [
+                                { "key": "session.id", "value": { "stringValue": "ses-p123" } }
+                            ]
+                        }]
+                    }]
+                },
+                {
+                    "resource": {
+                        "attributes": [
+                            { "key": "service.name", "value": { "stringValue": "p123-svc" } }
+                        ]
+                    },
+                    "scopeSpans": [{
+                        "spans": [{
+                            "traceId": trace_p1_23,
+                            "spanId": "000000000004f202",
+                            "parentSpanId": "000000000004f201",
+                            "name": "GET /missing-res-body",
+                            "kind": 2,
+                            "startTimeUnixNano": (now_ns + 8_200_000).to_string(),
+                            "endTimeUnixNano": (now_ns + 8_800_000).to_string(),
+                            "attributes": [
+                                { "key": "session.id", "value": { "stringValue": "ses-p123" } }
                             ]
                         }]
                     }]
@@ -3048,6 +3135,118 @@ CREATE TRIGGER trg_fail_catalog_register
                 !matched_ids.contains(&trace_dup_res),
                 "Tempo /api/search {raw_q} matched Event-level omitted recording trace {trace_dup_res}: {matched_ids:?}"
             );
+        }
+
+        // Codex R6 P0-07 E2E: RPC-only omitted `trace_rpc_only` MUST NOT match mixed Target
+        // selectors (Request or Response), while independent Resource HTTP body stays visible!
+        for raw_q in [
+            r#"{ resource.sp_target_req = "SECRET_RPC_ONLY_TARGET_REQ" || span.http.request.body = "absent" }"#,
+            r#"{ resource.sp_target_resp = "SECRET_RPC_ONLY_TARGET_RESP" || span.http.response.body = "absent" }"#,
+        ] {
+            let encoded_q = raw_q
+                .replace('{', "%7B")
+                .replace('}', "%7D")
+                .replace(' ', "%20")
+                .replace('"', "%22")
+                .replace('=', "%3D")
+                .replace('|', "%7C");
+            let mut search_req = Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/search?q={encoded_q}&start={start_s}&end={end_s}&limit=50"
+                ))
+                .body(Body::empty())
+                .unwrap();
+            search_req.extensions_mut().insert(mock_auth(&workspace_id));
+            let search_resp = router.clone().oneshot(search_req).await.expect("rpc p07");
+            assert_eq!(search_resp.status(), StatusCode::OK);
+            let search_body = read_json(search_resp).await;
+            let matched_ids: Vec<&str> = search_body["traces"]
+                .as_array()
+                .expect("traces")
+                .iter()
+                .filter_map(|t| t["traceID"].as_str())
+                .collect();
+            assert!(
+                !matched_ids.contains(&trace_rpc_only),
+                "RPC-only omitted Target trace {trace_rpc_only} leaked via {raw_q}: {matched_ids:?}"
+            );
+        }
+        {
+            let encoded_q = r#"{ resource.http.request.body = "VISIBLE_HTTP_ON_RPC_OMIT" }"#
+                .replace('{', "%7B")
+                .replace('}', "%7D")
+                .replace(' ', "%20")
+                .replace('"', "%22")
+                .replace('=', "%3D");
+            let mut search_req = Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/search?q={encoded_q}&start={start_s}&end={end_s}&limit=50"
+                ))
+                .body(Body::empty())
+                .unwrap();
+            search_req.extensions_mut().insert(mock_auth(&workspace_id));
+            let search_resp = router.clone().oneshot(search_req).await.expect("http vis");
+            assert_eq!(search_resp.status(), StatusCode::OK);
+            let search_body = read_json(search_resp).await;
+            let matched_ids: Vec<&str> = search_body["traces"]
+                .as_array()
+                .expect("traces")
+                .iter()
+                .filter_map(|t| t["traceID"].as_str())
+                .collect();
+            assert!(
+                matched_ids.contains(&trace_rpc_only),
+                "HTTP Resource body MUST stay visible when only RPC is omitted: {matched_ids:?}"
+            );
+        }
+
+        // Codex R6 P1-23 E2E: Same-trace two-span `{ resource.http.request.body !~ "^$" }` MUST
+        // match ONLY Span A (`matched == 1`), while `!~ "foo"` matches BOTH Span A & Span B (`matched == 2`)!
+        for (raw_q, expected_matched) in [
+            (r#"{ resource.http.request.body !~ "^$" }"#, 1usize),
+            (r#"{ resource.http.request.body !~ "foo" }"#, 2usize),
+        ] {
+            let encoded_q = raw_q
+                .replace('{', "%7B")
+                .replace('}', "%7D")
+                .replace(' ', "%20")
+                .replace('"', "%22")
+                .replace('!', "%21")
+                .replace('~', "%7E")
+                .replace('^', "%5E")
+                .replace('$', "%24");
+            let mut search_req = Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/search?q={encoded_q}&start={start_s}&end={end_s}&limit=50"
+                ))
+                .body(Body::empty())
+                .unwrap();
+            search_req.extensions_mut().insert(mock_auth(&workspace_id));
+            let search_resp = router.clone().oneshot(search_req).await.expect("p123");
+            assert_eq!(search_resp.status(), StatusCode::OK);
+            let search_body = read_json(search_resp).await;
+            let hit = search_body["traces"]
+                .as_array()
+                .expect("traces")
+                .iter()
+                .find(|t| t["traceID"].as_str() == Some(trace_p1_23))
+                .unwrap_or_else(|| {
+                    panic!("missing trace {trace_p1_23} for {raw_q}: {search_body}")
+                });
+            let matched_count =
+                hit["spanSet"]["matched"].as_u64().expect("spanSet.matched") as usize;
+            let spans_len = hit["spanSet"]["spans"]
+                .as_array()
+                .expect("spanSet.spans")
+                .len();
+            assert_eq!(
+                matched_count, expected_matched,
+                "SQL & Stage 3 Rust MUST agree on matched span count for {raw_q}: {hit}"
+            );
+            assert_eq!(spans_len, expected_matched);
         }
 
         // Raw DuckLake storage STILL preserves 100% lossless recording bytes for Backend!
