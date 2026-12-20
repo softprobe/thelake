@@ -913,7 +913,7 @@ fn predicate_sql(
         "regex" => {
             if is_status {
                 format!(
-                    "{missing_guard} AND (regexp_matches(CAST({actual} AS VARCHAR), {}) OR regexp_matches(CASE {actual_numeric} WHEN 0 THEN 'unset' WHEN 1 THEN 'ok' WHEN 2 THEN 'error' ELSE '' END, {}))",
+                    "{missing_guard} AND (regexp_matches(CAST({actual} AS VARCHAR), {}) OR regexp_matches(CASE {actual_numeric} WHEN 0 THEN 'unset' WHEN 1 THEN 'ok' WHEN 2 THEN 'error' ELSE CAST({actual} AS VARCHAR) END, {}))",
                     sql_string_literal(expected.as_str()),
                     sql_string_literal(expected.as_str())
                 )
@@ -926,8 +926,12 @@ fn predicate_sql(
         }
         "not_regex" => {
             if is_status {
+                // R7 P1-23: Align missing-status `!~` semantics 1:1 with all other non-HTTP-body
+                // fields AND Stage 3 Rust (`COALESCE(..., '')`), so `!~ "^$"` evaluates FALSE on
+                // missing status while `!~ "error"` / `!~ ".+"` evaluates TRUE, and adding
+                // `|| span.http.request.body = "absent"` never changes `spanSet.matched`.
                 format!(
-                    "NOT ({missing_guard} AND (regexp_matches(CAST({actual} AS VARCHAR), {}) OR regexp_matches(CASE {actual_numeric} WHEN 0 THEN 'unset' WHEN 1 THEN 'ok' WHEN 2 THEN 'error' ELSE '' END, {})))",
+                    "NOT (regexp_matches(COALESCE(CAST({actual} AS VARCHAR), ''), {}) OR regexp_matches(CASE {actual_numeric} WHEN 0 THEN 'unset' WHEN 1 THEN 'ok' WHEN 2 THEN 'error' ELSE COALESCE(CAST({actual} AS VARCHAR), '') END, {}))",
                     sql_string_literal(expected.as_str()),
                     sql_string_literal(expected.as_str())
                 )

@@ -1313,6 +1313,13 @@ pub fn extract_telemetry_promoted_value(
                         global_suppressed,
                         headers_disabled,
                     ))
+                } else if event_name == crate::payload_policy::canonical_events::MESSAGING_MESSAGE {
+                    // R7 P1-20: Apply strict `index == 0` selection to ALL `messaging.message`
+                    // attributes (including `messaging.message.id`, `messaging.message.index`, etc.)
+                    // so sparse indexed batches lacking index 0 never promote index 1 metadata.
+                    Ok(select_first_mq_event(row)
+                        .and_then(|event| event.attributes.get(key))
+                        .cloned())
                 } else {
                     Ok(row
                         .events
@@ -1321,6 +1328,10 @@ pub fn extract_telemetry_promoted_value(
                         .and_then(|event| event.attributes.get(key))
                         .cloned())
                 }
+            } else if event_name == crate::payload_policy::canonical_events::MESSAGING_MESSAGE {
+                Ok(select_first_mq_event(row)
+                    .and_then(|event| event.attributes.get(key))
+                    .cloned())
             } else {
                 Ok(row
                     .events
@@ -1470,17 +1481,14 @@ fn parse_mq_i64_attr(attrs: &HashMap<String, String>, key: &str) -> Option<i64> 
     })
 }
 
-/// Select the authoritative first message (`index == 0`) for MQ promotion (§3.1, R5/R6 P1-20):
-/// - If any `messaging.message` Event carries `messaging.message.index` or the span declares a
-///   multi-message batch (`messaging.batch.message_count > 1`), select ONLY the Event with
-///   explicit `messaging.message.index == 0` (returning `None` for sparse batches lacking index 0).
-/// - Otherwise (unindexed Branch 0 single-message Event), select that single Event.
-fn select_first_mq_event<'a>(
-    row: &'a TelemetryPromotionRow<'a>,
+/// Generic strict first-message (`index == 0`) selector shared across telemetry & business MQ
+/// promotion lookups (§3.1, R5/R6/R7 P1-20).
+fn select_first_mq_event_slice<'a>(
+    span_attrs: &HashMap<String, String>,
+    events: &'a [TelemetryPromotionEvent],
 ) -> Option<&'a TelemetryPromotionEvent> {
     use crate::payload_policy::canonical_events;
-    let mq_events: Vec<&TelemetryPromotionEvent> = row
-        .events
+    let mq_events: Vec<&TelemetryPromotionEvent> = events
         .iter()
         .filter(|event| event.name == canonical_events::MESSAGING_MESSAGE)
         .collect();
@@ -1492,11 +1500,9 @@ fn select_first_mq_event<'a>(
             .attributes
             .contains_key(canonical_events::MESSAGING_MESSAGE_INDEX)
     });
-    let batch_declared = parse_mq_i64_attr(
-        row.attributes,
-        canonical_events::MESSAGING_BATCH_MESSAGE_COUNT,
-    )
-    .is_some_and(|n| n > 1);
+    let batch_declared =
+        parse_mq_i64_attr(span_attrs, canonical_events::MESSAGING_BATCH_MESSAGE_COUNT)
+            .is_some_and(|n| n > 1);
     if any_indexed || batch_declared {
         mq_events.into_iter().find(|event| {
             parse_mq_i64_attr(&event.attributes, canonical_events::MESSAGING_MESSAGE_INDEX)
@@ -1505,6 +1511,17 @@ fn select_first_mq_event<'a>(
     } else {
         mq_events.into_iter().next()
     }
+}
+
+/// Select the authoritative first message (`index == 0`) for MQ promotion (§3.1, R5/R6/R7 P1-20):
+/// - If any `messaging.message` Event carries `messaging.message.index` or the span declares a
+///   multi-message batch (`messaging.batch.message_count > 1`), select ONLY the Event with
+///   explicit `messaging.message.index == 0` (returning `None` for sparse batches lacking index 0).
+/// - Otherwise (unindexed Branch 0 single-message Event), select that single Event.
+fn select_first_mq_event<'a>(
+    row: &'a TelemetryPromotionRow<'a>,
+) -> Option<&'a TelemetryPromotionEvent> {
+    select_first_mq_event_slice(row.attributes, row.events)
 }
 
 fn resolve_canonical_observation_event_attr(
@@ -1553,11 +1570,26 @@ fn resolve_canonical_observation_event_attr(
             return row.http_response_headers.map(str::to_owned);
         }
     }
-    // R5 P1-22: Enforce authoritative canonical Event omission BEFORE consulting any custom or
-    // diagnostic `event_name` (e.g. `event_name: diagnostic, key: http.request.body` MUST return
-    // None whenever canonical `http.request` carries `payload.omitted_reason`).
+    // R5/R6 P1-22: Enforce authoritative canonical Event omission BEFORE consulting any custom,
+    // diagnostic, or cross-protocol MQ `event_name` (e.g. `event_name: messaging.message,
+    // key: http.request.body` MUST return None whenever canonical `http.request` is omitted).
     if is_canonical_payload_key_omitted(row, key, global_suppressed, headers_disabled) {
         return None;
+    }
+    // R7 P1-20: For cross-protocol payload keys sourced from `messaging.message`, STILL select
+    // strictly the authoritative `index == 0` MQ Event — NEVER fall back across later MQ Events
+    // (e.g. index 1) when index 0 lacks the requested attribute!
+    if event_name == canonical_events::MESSAGING_MESSAGE {
+        let first = select_first_mq_event(row)?;
+        let omitted = if is_headers {
+            event_has_non_empty_attr(first, status_keys::PAYLOAD_HEADERS_OMITTED_REASON)
+        } else {
+            event_has_non_empty_attr(first, status_keys::PAYLOAD_OMITTED_REASON)
+        };
+        if omitted {
+            return None;
+        }
+        return first.attributes.get(key).cloned();
     }
     let any_omitted = row.events.iter().any(|ev| {
         ev.name == event_name
@@ -1732,12 +1764,20 @@ fn extract_business_column_value(
         PromotionSource::ResourceAttribute { key } | PromotionSource::Attribute { key } => {
             Ok(input.attributes.get(key).cloned())
         }
-        PromotionSource::EventAttribute { event_name, key } => Ok(input
-            .events
-            .iter()
-            .find(|event| event.name == *event_name)
-            .and_then(|event| event.attributes.get(key))
-            .cloned()),
+        PromotionSource::EventAttribute { event_name, key } => {
+            if event_name == crate::payload_policy::canonical_events::MESSAGING_MESSAGE {
+                Ok(select_first_mq_event_slice(input.attributes, input.events)
+                    .and_then(|event| event.attributes.get(key))
+                    .cloned())
+            } else {
+                Ok(input
+                    .events
+                    .iter()
+                    .find(|event| event.name == *event_name)
+                    .and_then(|event| event.attributes.get(key))
+                    .cloned())
+            }
+        }
         PromotionSource::HttpRequestBody { json_path } => {
             extract_json_path_string(input.http_request_body, json_path, &column.name, false)
         }

@@ -5757,4 +5757,284 @@ columns:
         assert!(obj_json.contains("scope.col.keep"));
         assert!(obj_json.contains("link.col.keep"));
     }
+
+    /// Codex R7 P1-20: Strict `index == 0` selection applies to ALL `event_name == messaging.message`
+    /// promotion sources — body, metadata (`messaging.message.id`, `messaging.message.index`),
+    /// cross-protocol payload keys (NO fallback from index 0 to index 1), AuthorizedRecording, AND
+    /// business table promotions!
+    #[test]
+    fn codex_r7_p1_20_sparse_mq_batch_blocks_metadata_and_cross_message_fallback() {
+        let yaml = r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [traces]
+columns:
+  - name: mq_body
+    type: string
+    nullable: true
+    source:
+      from: event_attribute
+      event_name: messaging.message
+      key: messaging.message.body
+  - name: mq_id
+    type: string
+    nullable: true
+    source:
+      from: event_attribute
+      event_name: messaging.message
+      key: messaging.message.id
+  - name: mq_index
+    type: string
+    nullable: true
+    source:
+      from: event_attribute
+      event_name: messaging.message
+      key: messaging.message.index
+  - name: mq_cross_http
+    type: string
+    nullable: true
+    source:
+      from: event_attribute
+      event_name: messaging.message
+      key: http.request.body
+"#;
+        let crate::promotion::PromotionManifest::TelemetryColumns(manifest) =
+            crate::promotion::parse_promotion_manifest(yaml).expect("parse")
+        else {
+            panic!();
+        };
+        let empty = HashMap::new();
+        let batch_attrs = HashMap::from([(
+            canonical_events::MESSAGING_BATCH_MESSAGE_COUNT.to_string(),
+            "2".to_string(),
+        )]);
+
+        // 1) Sparse batch (`total=2`, ONLY `index=1`): body, id, index, cross-protocol ALL -> None
+        //    across BOTH Observation AND AuthorizedRecording!
+        let sparse_events = vec![crate::promotion::TelemetryPromotionEvent {
+            name: canonical_events::MESSAGING_MESSAGE.to_string(),
+            attributes: HashMap::from([
+                (
+                    canonical_events::MESSAGING_MESSAGE_INDEX.to_string(),
+                    "1".to_string(),
+                ),
+                ("messaging.message.id".to_string(), "ID_B".to_string()),
+                (
+                    canonical_events::MESSAGING_MESSAGE_BODY.to_string(),
+                    "B".to_string(),
+                ),
+                ("http.request.body".to_string(), "CROSS_B".to_string()),
+            ]),
+        }];
+        for prov in [
+            IngestProvenance::Observation,
+            IngestProvenance::AuthorizedRecording,
+        ] {
+            let row = crate::promotion::TelemetryPromotionRow {
+                provenance: prov,
+                attributes: &batch_attrs,
+                resource_attributes: &empty,
+                events: &sparse_events,
+                http_request_body: None,
+                http_request_headers: None,
+                http_response_body: None,
+                http_response_headers: None,
+            };
+            for col in &manifest.columns {
+                assert_eq!(
+                    crate::promotion::extract_telemetry_promoted_value(&row, col).unwrap(),
+                    None,
+                    "sparse batch missing index 0 MUST return NULL for {} ({prov:?})",
+                    col.name
+                );
+            }
+        }
+
+        // 2) Cross-message fallback: index 0 lacks `http.request.body`, index 1 has `"B"` ->
+        //    `mq_cross_http` MUST return `None`, while `mq_id` returns `Some("ID_A")` and `mq_index` returns `Some("0")`!
+        let cross_events = vec![
+            crate::promotion::TelemetryPromotionEvent {
+                name: canonical_events::MESSAGING_MESSAGE.to_string(),
+                attributes: HashMap::from([
+                    (
+                        canonical_events::MESSAGING_MESSAGE_INDEX.to_string(),
+                        "0".to_string(),
+                    ),
+                    ("messaging.message.id".to_string(), "ID_A".to_string()),
+                ]),
+            },
+            crate::promotion::TelemetryPromotionEvent {
+                name: canonical_events::MESSAGING_MESSAGE.to_string(),
+                attributes: HashMap::from([
+                    (
+                        canonical_events::MESSAGING_MESSAGE_INDEX.to_string(),
+                        "1".to_string(),
+                    ),
+                    ("messaging.message.id".to_string(), "ID_B".to_string()),
+                    ("http.request.body".to_string(), "B".to_string()),
+                ]),
+            },
+        ];
+        let row_cross = crate::promotion::TelemetryPromotionRow {
+            provenance: IngestProvenance::Observation,
+            attributes: &batch_attrs,
+            resource_attributes: &empty,
+            events: &cross_events,
+            http_request_body: None,
+            http_request_headers: None,
+            http_response_body: None,
+            http_response_headers: None,
+        };
+        assert_eq!(
+            crate::promotion::extract_telemetry_promoted_value(&row_cross, &manifest.columns[1])
+                .unwrap(),
+            Some("ID_A".to_string())
+        );
+        assert_eq!(
+            crate::promotion::extract_telemetry_promoted_value(&row_cross, &manifest.columns[2])
+                .unwrap(),
+            Some("0".to_string())
+        );
+        assert_eq!(
+            crate::promotion::extract_telemetry_promoted_value(&row_cross, &manifest.columns[3])
+                .unwrap(),
+            None,
+            "index 0 missing http.request.body MUST NOT fall back to index 1"
+        );
+
+        // 3) Out-of-order `[index=1 ID_B, index=0 ID_A]` explicitly selects index 0 (`ID_A`)!
+        let reordered = vec![cross_events[1].clone(), cross_events[0].clone()];
+        let row_reordered = crate::promotion::TelemetryPromotionRow {
+            provenance: IngestProvenance::Observation,
+            attributes: &batch_attrs,
+            resource_attributes: &empty,
+            events: &reordered,
+            http_request_body: None,
+            http_request_headers: None,
+            http_response_body: None,
+            http_response_headers: None,
+        };
+        assert_eq!(
+            crate::promotion::extract_telemetry_promoted_value(
+                &row_reordered,
+                &manifest.columns[1]
+            )
+            .unwrap(),
+            Some("ID_A".to_string())
+        );
+
+        // 4) Unindexed single-message Event (Branch 0) keeps promoting metadata cleanly!
+        let single_unindexed = vec![crate::promotion::TelemetryPromotionEvent {
+            name: canonical_events::MESSAGING_MESSAGE.to_string(),
+            attributes: HashMap::from([(
+                "messaging.message.id".to_string(),
+                "ID_SINGLE".to_string(),
+            )]),
+        }];
+        let row_single = crate::promotion::TelemetryPromotionRow {
+            provenance: IngestProvenance::Observation,
+            attributes: &empty,
+            resource_attributes: &empty,
+            events: &single_unindexed,
+            http_request_body: None,
+            http_request_headers: None,
+            http_response_body: None,
+            http_response_headers: None,
+        };
+        assert_eq!(
+            crate::promotion::extract_telemetry_promoted_value(&row_single, &manifest.columns[1])
+                .unwrap(),
+            Some("ID_SINGLE".to_string())
+        );
+    }
+
+    /// Codex R7 P1-23: Exhaustive DuckDB SQL parity test for missing `status_code` / `status` /
+    /// `kind` / custom numeric status `"500"` — pure selectors and mixed `|| span.http.request.body
+    /// = "absent"` selectors produce 100% identical matched Span sets!
+    #[test]
+    fn codex_r7_p1_23_sql_missing_status_and_kind_match_stage3_rust_parity() {
+        let conn = Connection::open_in_memory().expect("duckdb");
+        conn.execute_batch(crate::sql::schema::TRACES_DDL)
+            .expect("traces ddl");
+        let base_ts = 1_764_794_000i64;
+        let trace_id = "00000000000000000000000000730001";
+
+        // Span A: status_code = "OK", span_kind = "SERVER"
+        let mut span_a = span_at("ses-r7-p123", base_ts);
+        span_a.trace_id = trace_id.to_string();
+        span_a.span_id = "0000000000730001".to_string();
+        span_a.status_code = Some("OK".to_string());
+        span_a.span_kind = Some("SERVER".to_string());
+        insert_span_into_duckdb(&conn, &span_a);
+
+        // Span B: missing status_code (NULL) AND missing span_kind (NULL)
+        let mut span_b = span_at("ses-r7-p123", base_ts + 1);
+        span_b.trace_id = trace_id.to_string();
+        span_b.span_id = "0000000000730002".to_string();
+        span_b.status_code = None;
+        span_b.span_kind = None;
+        insert_span_into_duckdb(&conn, &span_b);
+
+        // Span C: custom numeric status_code = "500" (tests `ELSE CAST(actual AS VARCHAR)`)
+        let mut span_c = span_at("ses-r7-p123", base_ts + 2);
+        span_c.trace_id = trace_id.to_string();
+        span_c.span_id = "0000000000730003".to_string();
+        span_c.status_code = Some("500".to_string());
+        span_c.span_kind = Some("CLIENT".to_string());
+        insert_span_into_duckdb(&conn, &span_c);
+
+        let start_ns = Some((base_ts - 60) * 1_000_000_000);
+        let end_ns = Some((base_ts + 60) * 1_000_000_000);
+        let run_sql = |q: &str| -> Vec<String> {
+            let sel = parse_traceql(q).expect("parse");
+            let sql = trace_scan_sql(
+                TraceScanParams {
+                    tags: &BTreeMap::new(),
+                    selector: Some(&sel),
+                    min_duration_ns: None,
+                    max_duration_ns: None,
+                    start_ns,
+                    end_ns,
+                    limit: 20,
+                },
+                None,
+            )
+            .expect("compile");
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT span_id FROM ({}) sub WHERE sql_matched_filter = TRUE ORDER BY span_id",
+                    sql.as_str()
+                ))
+                .expect("prepare");
+            stmt.query_map([], |r| r.get(0))
+                .expect("query")
+                .map(|r| r.unwrap())
+                .collect()
+        };
+
+        let a = "0000000000730001".to_string();
+        let b = "0000000000730002".to_string();
+        let c = "0000000000730003".to_string();
+
+        for (base_q, expected) in [
+            (r#"span.status_code !~ "^$""#, vec![a.clone(), c.clone()]),
+            (r#"status !~ "^$""#, vec![a.clone(), c.clone()]),
+            (
+                r#"span.status_code !~ "error""#,
+                vec![a.clone(), b.clone(), c.clone()],
+            ),
+            (r#"span.status_code != "OK""#, vec![c.clone()]),
+            (r#"span.status_code != "ERROR""#, vec![a.clone(), c.clone()]),
+            (r#"span.status_code =~ "^$""#, vec![]),
+            (r#"kind !~ "^$""#, vec![a.clone(), c.clone()]),
+            (r#"kind !~ "client""#, vec![a.clone(), b.clone()]),
+            (r#"kind != "server""#, vec![c.clone()]),
+        ] {
+            let pure = format!("{{ {base_q} }}");
+            let mixed = format!(r#"{{ {base_q} || span.http.request.body = "absent" }}"#);
+            assert_eq!(run_sql(&pure), expected, "pure SQL mismatch for {pure}");
+            assert_eq!(run_sql(&mixed), expected, "mixed SQL mismatch for {mixed}");
+        }
+    }
 }

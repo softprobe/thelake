@@ -236,7 +236,22 @@ impl DuckLakeTraceBackend {
         }
         let actual = field_value(field, span);
         if is_status_field(field) {
-            let actual_val = actual.as_deref().unwrap_or_default();
+            // R7 P1-23: Exact 1:1 missing-value parity with SQL (`src/sql/tempo/mod.rs:914-960`):
+            // - On missing status (`None`), `=`, `!=`, `=~`, `>`, `>=`, `<`, `<=` are ALL `false`
+            //   (matching SQL `{missing_guard} AND ...`).
+            // - On missing status (`None`), `!~` coerces to `""` (`!re.is_match("")`), matching
+            //   SQL `COALESCE(CAST(actual AS VARCHAR), '')`.
+            let Some(actual_val) = actual.as_deref() else {
+                return if operation == "not_regex" {
+                    let matched = regex::Regex::new(expected.as_str())
+                        .ok()
+                        .map(|re| re.is_match(""))
+                        .unwrap_or(false);
+                    !matched
+                } else {
+                    false
+                };
+            };
             let actual_code = canonical_status_code(actual_val);
             let expected_code = canonical_status_code(expected.as_str());
             match operation {
@@ -312,6 +327,15 @@ impl DuckLakeTraceBackend {
                         .map(|re| re.is_match(actual_kind.as_deref().unwrap_or("")))
                         .unwrap_or(false);
                     !matched
+                }
+                "gt" | "gte" | "lt" | "lte" => {
+                    let right = expected_kind.as_deref().unwrap_or(expected.as_str());
+                    actual_kind.as_deref().is_some_and(|left| match operation {
+                        "gt" => left > right,
+                        "gte" => left >= right,
+                        "lt" => left < right,
+                        _ => left <= right,
+                    })
                 }
                 _ => false,
             }
@@ -1462,9 +1486,14 @@ fn field_value(field: &TraceField, span: &TraceSpan) -> Option<String> {
 fn span_status_code_value(span: &TraceSpan) -> Option<String> {
     span.attributes
         .iter()
-        .find(|attribute| attribute.key == "status_code" || attribute.key == "status")
+        .find(|attribute| attribute.key == "status_code")
+        .or_else(|| {
+            span.attributes
+                .iter()
+                .find(|attribute| attribute.key == "status")
+        })
         .map(|attribute| attribute.value.clone())
-        .or_else(|| span.status_code.clone())
+        .or_else(|| span.status_code.clone().filter(|s| !s.is_empty()))
 }
 
 fn instrumentation_scope_value(scope: Option<&Value>, key: &str) -> Option<String> {
@@ -2642,5 +2671,71 @@ mod tests {
             &sel_span_body,
             &span_b
         ));
+    }
+
+    #[test]
+    fn stage3_status_and_kind_missing_value_parity_with_sql() {
+        let make = |span_id: &str, status: Option<&str>, kind: Option<&str>| TraceSpan {
+            trace_id: "00000000000000000000000000730001".into(),
+            span_id: span_id.into(),
+            parent_span_id: None,
+            name: "op".into(),
+            kind: kind.map(str::to_string),
+            service_name: Some("svc".into()),
+            start_time_unix_nano: 1_700_000_000_000_000_000,
+            end_time_unix_nano: Some(1_700_000_001_000_000_000),
+            status_code: status.map(str::to_string),
+            status_message: None,
+            attributes: Vec::new(),
+            resource_attributes: Vec::new(),
+            instrumentation_scope: None,
+            events: Vec::new(),
+            links: Vec::new(),
+        };
+        let span_a = make("0000000000730001", Some("OK"), Some("SERVER"));
+        let span_b = make("0000000000730002", None, None);
+        let span_c = make("0000000000730003", Some("500"), Some("CLIENT"));
+        let all = [&span_a, &span_b, &span_c];
+
+        let eval = |q: &str| -> Vec<&str> {
+            let sel = crate::compat::tempo::traceql::parse_traceql(q).unwrap();
+            all.iter()
+                .filter(|s| DuckLakeTraceBackend::matches_selector(&sel, s))
+                .map(|s| s.span_id.as_str())
+                .collect()
+        };
+
+        // Must match `codex_r7_p1_23_sql_missing_status_and_kind_match_stage3_rust_parity` 1:1!
+        for (q, expected) in [
+            (
+                r#"{ span.status_code !~ "^$" }"#,
+                vec!["0000000000730001", "0000000000730003"],
+            ),
+            (
+                r#"{ status !~ "^$" }"#,
+                vec!["0000000000730001", "0000000000730003"],
+            ),
+            (
+                r#"{ span.status_code !~ "error" }"#,
+                vec!["0000000000730001", "0000000000730002", "0000000000730003"],
+            ),
+            (r#"{ span.status_code != "OK" }"#, vec!["0000000000730003"]),
+            (
+                r#"{ span.status_code != "ERROR" }"#,
+                vec!["0000000000730001", "0000000000730003"],
+            ),
+            (r#"{ span.status_code =~ "^$" }"#, vec![]),
+            (
+                r#"{ kind !~ "^$" }"#,
+                vec!["0000000000730001", "0000000000730003"],
+            ),
+            (
+                r#"{ kind !~ "client" }"#,
+                vec!["0000000000730001", "0000000000730002"],
+            ),
+            (r#"{ kind != "server" }"#, vec!["0000000000730003"]),
+        ] {
+            assert_eq!(eval(q), expected, "Stage 3 Rust mismatch for {q}");
+        }
     }
 }

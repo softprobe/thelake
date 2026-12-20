@@ -2930,6 +2930,7 @@ CREATE TRIGGER trg_fail_catalog_register
                         ]
                     },
                     "scopeSpans": [{
+                        "scope": { "name": "p07-rpc-scope" },
                         "spans": [{
                             "traceId": trace_rpc_only,
                             "spanId": "000000000004f101",
@@ -2974,6 +2975,7 @@ CREATE TRIGGER trg_fail_catalog_register
                             "spanId": "000000000004f201",
                             "name": "GET /with-res-body",
                             "kind": 2,
+                            "status": { "code": 1 },
                             "startTimeUnixNano": (now_ns + 8_000_000).to_string(),
                             "endTimeUnixNano": (now_ns + 9_000_000).to_string(),
                             "attributes": [
@@ -3137,48 +3139,76 @@ CREATE TRIGGER trg_fail_catalog_register
             );
         }
 
-        // Codex R6 P0-07 E2E: RPC-only omitted `trace_rpc_only` MUST NOT match mixed Target
-        // selectors (Request or Response), while independent Resource HTTP body stays visible!
-        for raw_q in [
-            r#"{ resource.sp_target_req = "SECRET_RPC_ONLY_TARGET_REQ" || span.http.request.body = "absent" }"#,
-            r#"{ resource.sp_target_resp = "SECRET_RPC_ONLY_TARGET_RESP" || span.http.response.body = "absent" }"#,
-        ] {
-            let encoded_q = raw_q
+        // Codex R6/R7 P0-07 + P2-06 E2E: RPC-only omitted `trace_rpc_only` MUST NOT match ANY of
+        // the 16 mixed Target selectors ({Request, Response} × {Summary, Full} × {=, !=, =~, !~}),
+        // while independent Resource HTTP body stays visible!
+        let encode_traceql = |raw_q: &str| {
+            raw_q
                 .replace('{', "%7B")
                 .replace('}', "%7D")
+                .replace('(', "%28")
+                .replace(')', "%29")
                 .replace(' ', "%20")
                 .replace('"', "%22")
+                .replace('!', "%21")
                 .replace('=', "%3D")
-                .replace('|', "%7C");
-            let mut search_req = Request::builder()
-                .method("GET")
-                .uri(format!(
-                    "/api/search?q={encoded_q}&start={start_s}&end={end_s}&limit=50"
-                ))
-                .body(Body::empty())
-                .unwrap();
-            search_req.extensions_mut().insert(mock_auth(&workspace_id));
-            let search_resp = router.clone().oneshot(search_req).await.expect("rpc p07");
-            assert_eq!(search_resp.status(), StatusCode::OK);
-            let search_body = read_json(search_resp).await;
-            let matched_ids: Vec<&str> = search_body["traces"]
-                .as_array()
-                .expect("traces")
-                .iter()
-                .filter_map(|t| t["traceID"].as_str())
-                .collect();
-            assert!(
-                !matched_ids.contains(&trace_rpc_only),
-                "RPC-only omitted Target trace {trace_rpc_only} leaked via {raw_q}: {matched_ids:?}"
-            );
+                .replace('~', "%7E")
+                .replace('^', "%5E")
+                .replace('$', "%24")
+                .replace('|', "%7C")
+                .replace('&', "%26")
+        };
+        for (target_key, body_key, val) in [
+            (
+                "sp_target_req",
+                "http.request.body",
+                "SECRET_RPC_ONLY_TARGET_REQ",
+            ),
+            (
+                "sp_target_resp",
+                "http.response.body",
+                "SECRET_RPC_ONLY_TARGET_RESP",
+            ),
+        ] {
+            for op_expr in [
+                format!(r#"resource.{target_key} = "{val}""#),
+                format!(r#"resource.{target_key} != "OTHER""#),
+                format!(r#"resource.{target_key} =~ "^{val}$""#),
+                format!(r#"resource.{target_key} !~ "OTHER""#),
+            ] {
+                let summary_q = format!(r#"{{ {op_expr} || span.{body_key} = "absent" }}"#);
+                let full_q = format!(
+                    r#"{{ ({op_expr} || span.{body_key} = "absent") && instrumentation.name = "p07-rpc-scope" }}"#
+                );
+                for raw_q in [&summary_q, &full_q] {
+                    let encoded_q = encode_traceql(raw_q);
+                    let mut search_req = Request::builder()
+                        .method("GET")
+                        .uri(format!(
+                            "/api/search?q={encoded_q}&start={start_s}&end={end_s}&limit=50"
+                        ))
+                        .body(Body::empty())
+                        .unwrap();
+                    search_req.extensions_mut().insert(mock_auth(&workspace_id));
+                    let search_resp = router.clone().oneshot(search_req).await.expect("rpc p07");
+                    assert_eq!(search_resp.status(), StatusCode::OK);
+                    let search_body = read_json(search_resp).await;
+                    let matched_ids: Vec<&str> = search_body["traces"]
+                        .as_array()
+                        .expect("traces")
+                        .iter()
+                        .filter_map(|t| t["traceID"].as_str())
+                        .collect();
+                    assert!(
+                        !matched_ids.contains(&trace_rpc_only),
+                        "RPC-only omitted Target trace {trace_rpc_only} leaked via {raw_q}: {matched_ids:?}"
+                    );
+                }
+            }
         }
         {
-            let encoded_q = r#"{ resource.http.request.body = "VISIBLE_HTTP_ON_RPC_OMIT" }"#
-                .replace('{', "%7B")
-                .replace('}', "%7D")
-                .replace(' ', "%20")
-                .replace('"', "%22")
-                .replace('=', "%3D");
+            let encoded_q =
+                encode_traceql(r#"{ resource.http.request.body = "VISIBLE_HTTP_ON_RPC_OMIT" }"#);
             let mut search_req = Request::builder()
                 .method("GET")
                 .uri(format!(
@@ -3202,21 +3232,29 @@ CREATE TRIGGER trg_fail_catalog_register
             );
         }
 
-        // Codex R6 P1-23 E2E: Same-trace two-span `{ resource.http.request.body !~ "^$" }` MUST
-        // match ONLY Span A (`matched == 1`), while `!~ "foo"` matches BOTH Span A & Span B (`matched == 2`)!
+        // Codex R6/R7 P1-23 E2E: Same-trace two-span SQL vs Stage 3 Rust parity across BOTH
+        // missing Resource body AND missing `status_code` — pure selector and mixed
+        // `|| span.http.request.body = "absent"` MUST yield identical `spanSet.matched` counts!
         for (raw_q, expected_matched) in [
             (r#"{ resource.http.request.body !~ "^$" }"#, 1usize),
             (r#"{ resource.http.request.body !~ "foo" }"#, 2usize),
+            (r#"{ span.status_code !~ "^$" }"#, 1usize),
+            (
+                r#"{ span.status_code !~ "^$" || span.http.request.body = "absent" }"#,
+                1usize,
+            ),
+            (r#"{ span.status_code !~ "error" }"#, 2usize),
+            (
+                r#"{ span.status_code !~ "error" || span.http.request.body = "absent" }"#,
+                2usize,
+            ),
+            (r#"{ span.status_code != "ERROR" }"#, 1usize),
+            (
+                r#"{ span.status_code != "ERROR" || span.http.request.body = "absent" }"#,
+                1usize,
+            ),
         ] {
-            let encoded_q = raw_q
-                .replace('{', "%7B")
-                .replace('}', "%7D")
-                .replace(' ', "%20")
-                .replace('"', "%22")
-                .replace('!', "%21")
-                .replace('~', "%7E")
-                .replace('^', "%5E")
-                .replace('$', "%24");
+            let encoded_q = encode_traceql(raw_q);
             let mut search_req = Request::builder()
                 .method("GET")
                 .uri(format!(
