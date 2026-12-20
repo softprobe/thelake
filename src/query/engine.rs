@@ -258,22 +258,17 @@ fn poison_kind(message: &str) -> Poison {
     if head.starts_with("INTERNAL Error") {
         return Poison::Triggered;
     }
-    // Stale ATTACH after inlined catalog table rename (e.g. optional external
-    // flush). Rebuild + retry picks up the new name — required now that default
-    // inlining is 500.
-    if head.starts_with("Catalog Error: Failed to read inlined data from DuckLake")
-        || head.starts_with("Invalid Error: Failed to read inlined data from DuckLake")
-    {
+    // Stale ATTACH after inlined catalog table drop/rename (e.g. concurrent
+    // maintenance flush/expire). Shared exact signature validator with WriterPool (R15 P1-01).
+    if crate::storage::ducklake::is_stale_ducklake_inlined_data_message(message) {
         return Poison::Collateral;
     }
     Poison::None
 }
 
+/// Strictly typed `duckdb::Error`-only runtime poison classifier (R15 P1-01).
+/// Never classifies untyped `anyhow` strings or misleading context wrappers.
 fn poison_kind_err(err: &anyhow::Error) -> Poison {
-    let direct = poison_kind(&err.to_string());
-    if direct != Poison::None {
-        return direct;
-    }
     for cause in err.chain() {
         if let Some(ddb) = cause.downcast_ref::<duckdb::Error>() {
             let k = poison_kind(&ddb.to_string());
@@ -283,6 +278,11 @@ fn poison_kind_err(err: &anyhow::Error) -> Poison {
         }
     }
     Poison::None
+}
+
+fn wrap_sql_gate_error(e: anyhow::Error) -> anyhow::Error {
+    let msg = e.to_string();
+    e.context(format!("SQL gate: {msg}"))
 }
 
 fn recover_slot(core: &DuckDBCore, slot: &mut QuerySlot, caller: &QueryCaller) -> bool {
@@ -1293,7 +1293,7 @@ impl DuckDBCore {
                 let err = if cancel_token.is_cancelled() {
                     anyhow!(QUERY_CANCELLED_MESSAGE)
                 } else {
-                    anyhow!("SQL gate: {e}")
+                    wrap_sql_gate_error(e)
                 };
                 return TimedExecute {
                     result: Err(err),
@@ -1319,7 +1319,10 @@ impl DuckDBCore {
             let result = state
                 .conn
                 .execute_batch(&batch)
-                .map_err(|e| anyhow!("DuckLake mutating SQL failed: {e}"))
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    anyhow::Error::new(e).context(format!("DuckLake mutating SQL failed: {msg}"))
+                })
                 .map(|_| QueryResult {
                     columns: Vec::new(),
                     rows: Vec::new(),
@@ -1342,7 +1345,11 @@ impl DuckDBCore {
             let result = state
                 .conn
                 .execute_batch(trimmed)
-                .map_err(|e| anyhow!("DuckLake CALL/mutating SQL failed: {e}"))
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    anyhow::Error::new(e)
+                        .context(format!("DuckLake CALL/mutating SQL failed: {msg}"))
+                })
                 .map(|_| QueryResult {
                     columns: Vec::new(),
                     rows: Vec::new(),
@@ -1999,6 +2006,43 @@ mod tests {
         assert_eq!(
             poison_kind("Binder Error: column x not found"),
             Poison::None
+        );
+    }
+
+    #[test]
+    fn poison_kind_err_requires_typed_duckdb_cause_and_survives_sql_gate_wrapping() {
+        let untyped = anyhow!(
+            "Invalid Error: Failed to read inlined data from DuckLake: Failed to prepare COPY:\n\
+             ERROR: relation \"softprobe.ducklake_inlined_data_2_2\" does not exist"
+        );
+        assert_eq!(
+            poison_kind_err(&untyped),
+            Poison::None,
+            "untyped anyhow error MUST NOT trigger query slot rebuild"
+        );
+
+        let typed_stale = duckdb::Error::DuckDBFailure(
+            duckdb::ffi::Error {
+                code: duckdb::ffi::ErrorCode::Unknown,
+                extended_code: 1,
+            },
+            Some(
+                "Catalog Error: Failed to read inlined data from DuckLake: Table with name ducklake_inlined_data_28_28 does not exist!"
+                    .to_string(),
+            ),
+        );
+        let plan_err =
+            anyhow::Error::new(typed_stale).context("could not plan fact scan: Catalog Error");
+        let gate_err = wrap_sql_gate_error(plan_err);
+        assert!(gate_err.to_string().starts_with("SQL gate:"));
+        assert_eq!(
+            poison_kind_err(&gate_err),
+            Poison::Collateral,
+            "typed DuckDB stale-inlined cause must survive SQL gate wrapping"
+        );
+        assert!(
+            crate::storage::ducklake::is_stale_ducklake_inlined_data_error(&gate_err),
+            "shared stale-inlined classifier must recognize SQL-gate-wrapped typed DuckDB cause"
         );
     }
 

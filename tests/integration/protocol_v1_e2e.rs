@@ -3638,6 +3638,24 @@ CREATE TRIGGER trg_fail_catalog_register
             "expected >=15 ducklake_inlined_data_* tables before maintenance, got {inlined_before}"
         );
 
+        // 0) Verify /ready == 200 right before immediate promotion apply wave.
+        let ready_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/ready")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ready_resp.status(),
+            StatusCode::OK,
+            "/ready must return 200"
+        );
+
         // 3) Run maintenance (`ducklake_flush_inlined_data` + `ducklake_expire_snapshots` +
         //    `ducklake_cleanup_old_files`) CONCURRENTLY with immediate `POST /v1/promotions/apply`
         //    requests across all 4 writer slots!

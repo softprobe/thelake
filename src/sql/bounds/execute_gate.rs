@@ -1162,8 +1162,10 @@ fn sql_is_mutating_fact_ddl(sql: &str) -> bool {
 /// Shared checked `execute_batch` for paths that hold a raw `Connection`.
 pub(crate) fn execute_batch_checked(conn: &duckdb::Connection, sql: &str) -> anyhow::Result<()> {
     ensure_fact_scan_uses_timestamp_pruning(conn, sql)?;
-    conn.execute_batch(sql)
-        .map_err(|e| anyhow::anyhow!("execute_batch failed: {e}"))
+    conn.execute_batch(sql).map_err(|e| {
+        let msg = e.to_string();
+        anyhow::Error::new(e).context(format!("execute_batch failed: {msg}"))
+    })
 }
 
 /// Execute the repository-owned, fixed maintenance script as one trusted batch.

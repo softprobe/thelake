@@ -1189,11 +1189,10 @@ impl DuckLakeWriter {
                 }
                 Err(err) => {
                     let _ = crate::sql::execute_batch_checked(conn, "ROLLBACK;");
-                    Err(anyhow!(
-                        "DuckLake write failed for {}: {}",
-                        qualified_table,
-                        err
-                    ))
+                    let msg = err.to_string();
+                    Err(err.context(format!(
+                        "DuckLake write failed for {qualified_table}: {msg}"
+                    )))
                 }
             }
         })

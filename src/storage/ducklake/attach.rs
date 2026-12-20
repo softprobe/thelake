@@ -894,6 +894,22 @@ pub(super) fn delete_catalog_schema_marker_immediately(
     .map_err(|_| anyhow::anyhow!("marker-delete thread panicked"))?
 }
 
+fn is_ddl_transaction_conflict(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if let Some(ddb) = cause.downcast_ref::<duckdb::Error>() {
+            let msg = ddb.to_string();
+            let head = msg.trim_start().lines().next().unwrap_or("");
+            return head.starts_with("TransactionContext Error:")
+                || head.starts_with("Transaction Error:")
+                || head.contains("Transaction conflict");
+        }
+        if let Some(pg) = cause.downcast_ref::<tokio_postgres::Error>() {
+            return matches!(pg.code().map(|c| c.code()), Some("40001") | Some("40P01"));
+        }
+        false
+    })
+}
+
 pub(super) fn with_scope_ddl_lock<T>(
     scope: &PhysicalScope,
     mut f: impl FnMut(&mut CatalogTx) -> Result<T>,
@@ -908,7 +924,7 @@ pub(super) fn with_scope_ddl_lock<T>(
                 catalog_tx.commit()?;
                 return Ok(value);
             }
-            Err(err) if attempt < 3 && err.to_string().contains("Transaction conflict") => {
+            Err(err) if attempt < 3 && is_ddl_transaction_conflict(&err) => {
                 catalog_tx.rollback();
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_millis(50));
