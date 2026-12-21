@@ -298,7 +298,7 @@ layers only — do not deploy `:buildcache` as a runtime image.
 ## Website
 
 The open-source landing page is served at `/` by the runtime (same host as the
-API). Source: [`website/`](website/). Hosted Blackbox: https://blackbox.softprobe.ai/
+API). Source: [`website/`](website/). Hosted Blackbox Explorer: https://blackbox.softprobe.ai/explorer
 
 Crawl / LLM discovery surface (also embedded):
 
