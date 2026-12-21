@@ -3,8 +3,8 @@
 
 Measures p50/p95/p99 for:
   - agent session OTLP ingest (/v1/traces)
-  - POST /v1/llm/sessions/search
-  - GET  /v1/llm/sessions/{id} (full session detail and spans)
+  - POST /v1/sessions/search
+  - GET  /v1/sessions/{id} (full session detail and spans)
   - process CPU under load and after load stops (idle window)
 
 Does not replace make stress / perf_stress — complementary product-shaped bench.
@@ -178,7 +178,7 @@ def llm_loop(
         try:
             if name == "llm_session_search":
                 r = session.post(
-                    f"{base_url}/v1/llm/sessions/search",
+                    f"{base_url}/v1/sessions/search",
                     headers=_auth_headers(softprobe_api_key),
                     json={"from": from_ts, "to": to_ts, "limit": 50},
                     timeout=60,
@@ -186,7 +186,7 @@ def llm_loop(
             elif name == "llm_session_detail":
                 sid = pool.pick()
                 r = session.get(
-                    f"{base_url}/v1/llm/sessions/{sid}",
+                    f"{base_url}/v1/sessions/{sid}",
                     headers=_auth_headers(softprobe_api_key),
                     timeout=60,
                 )

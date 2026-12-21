@@ -225,7 +225,9 @@ async fn landing_page_is_served_at_root_without_shadowing_health() {
     assert!(html.contains("/script.js"));
     assert!(html.contains("/assets/hero.svg"));
     assert!(html.contains(r#"property="og:image""#));
-    assert!(html.contains("https://thelake.softprobe.ai/assets/og-image.png"));
+    assert!(html.contains(
+        "https://raw.githubusercontent.com/softprobe/thelake/main/website/assets/og-image.png"
+    ));
     assert!(html.contains(r#"name="twitter:card""#));
     assert!(html.contains(r#"application/ld+json"#));
     assert!(html.contains("SoftwareApplication"));
@@ -311,16 +313,7 @@ async fn landing_page_is_served_at_root_without_shadowing_health() {
     );
 
     for (uri, mime_prefix, must_contain) in [
-        (
-            "/robots.txt",
-            "text/plain",
-            "Sitemap: https://thelake.softprobe.ai/sitemap.xml",
-        ),
-        (
-            "/sitemap.xml",
-            "application/xml",
-            "https://thelake.softprobe.ai/",
-        ),
+        ("/robots.txt", "text/plain", "Disallow: /v1/"),
         ("/llms.txt", "text/plain", "# thelake"),
     ] {
         let resp = router
