@@ -37,7 +37,7 @@ ingest-only permission:
 
 ```bash
 export INGESTION_KEY="<Agent Ingestion Key>"
-export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="https://blackbox-ingest.softprobe.ai/v1/traces"
+export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="https://blackbox.softprobe.ai/v1/traces"
 export OTEL_EXPORTER_OTLP_TRACES_HEADERS="Authorization=Bearer ${INGESTION_KEY}"
 export OTEL_EXPORTER_OTLP_TRACES_PROTOCOL="http/protobuf"
 ```
@@ -71,7 +71,7 @@ evaluation and agent improvement.
 
 ```bash
 export INGESTION_KEY="<Agent Ingestion Key>"
-export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="https://blackbox-ingest.softprobe.ai/v1/traces"
+export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="https://blackbox.softprobe.ai/v1/traces"
 export OTEL_EXPORTER_OTLP_TRACES_HEADERS="Authorization=Bearer ${INGESTION_KEY}"
 export OTEL_EXPORTER_OTLP_TRACES_PROTOCOL="http/protobuf"
 ```
@@ -80,14 +80,14 @@ export OTEL_EXPORTER_OTLP_TRACES_PROTOCOL="http/protobuf"
 {
   "ingestionKey": "<Agent Ingestion Key>",
   "otlp": {
-    "tracesEndpoint": "https://blackbox-ingest.softprobe.ai/v1/traces"
+    "tracesEndpoint": "https://blackbox.softprobe.ai/v1/traces"
   },
   "environment": "production"
 }
 ```
 
 3. Restart spcode / OpenCode and run a session. Query in
-   [blackbox.softprobe.ai](https://blackbox.softprobe.ai) or via API:
+   [blackbox.softprobe.ai](https://blackbox.softprobe.ai/explorer) or via API:
 
 ```bash
 export SOFTPROBE_API_KEY="<Softprobe API key>"
