@@ -23,10 +23,6 @@ pub fn routes() -> Router {
             "/robots.txt",
             get(|| async { asset_response("robots.txt") }),
         )
-        .route(
-            "/sitemap.xml",
-            get(|| async { asset_response("sitemap.xml") }),
-        )
         .route("/llms.txt", get(|| async { asset_response("llms.txt") }))
         .route("/assets/{*path}", get(nested_asset))
 }
@@ -78,7 +74,6 @@ fn content_type(path: &str) -> &'static str {
         Some("woff2") => "font/woff2",
         Some("map") => "application/json",
         Some("txt") => "text/plain; charset=utf-8",
-        Some("xml") => "application/xml; charset=utf-8",
         _ => "application/octet-stream",
     }
 }
@@ -121,7 +116,9 @@ mod tests {
         assert!(html.contains("/script.js"));
         assert!(html.contains("/assets/hero.svg"));
         assert!(html.contains(r#"property="og:image""#));
-        assert!(html.contains("https://thelake.softprobe.ai/assets/og-image.png"));
+        assert!(html.contains(
+            "https://raw.githubusercontent.com/softprobe/thelake/main/website/assets/og-image.png"
+        ));
         assert!(html.contains(r#"name="twitter:card""#));
         assert!(html.contains(r#"application/ld+json"#));
         assert!(html.contains("SoftwareApplication"));
@@ -188,15 +185,9 @@ mod tests {
         assert!(robots.contains("User-agent: *"));
         assert!(robots.contains("Allow: /"));
         assert!(robots.contains("Disallow: /v1/"));
-        assert!(robots.contains("Sitemap: https://thelake.softprobe.ai/sitemap.xml"));
-
-        let sitemap = embedded_utf8("sitemap.xml");
-        assert!(sitemap.contains("https://thelake.softprobe.ai/"));
-        assert!(sitemap.contains("<urlset"));
 
         let llms = embedded_utf8("llms.txt");
         assert!(llms.contains("# thelake"));
-        assert!(llms.contains("https://thelake.softprobe.ai/"));
         assert!(llms.contains("https://github.com/softprobe/thelake"));
         assert!(llms.contains("DuckDB"));
         assert!(llms.contains("DuckLake"));
@@ -241,10 +232,6 @@ mod tests {
         assert_eq!(content_type("assets/logos/grpc.png"), "image/png");
         assert_eq!(content_type("robots.txt"), "text/plain; charset=utf-8");
         assert_eq!(content_type("llms.txt"), "text/plain; charset=utf-8");
-        assert_eq!(
-            content_type("sitemap.xml"),
-            "application/xml; charset=utf-8"
-        );
         assert_eq!(content_type("unknown.bin"), "application/octet-stream");
     }
 

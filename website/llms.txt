@@ -8,8 +8,8 @@ Perfect linear horizontal scaling in the GKE and GCS benchmark doubled sustained
 
 ## Site
 
-- [Landing](https://thelake.softprobe.ai/): Value proposition, 3.65 GB/s cluster benchmark, column promotion, architecture, quick start
-- [API docs (Swagger)](https://thelake.softprobe.ai/swagger): HTTP API reference
+- [TheLake project](https://github.com/softprobe/thelake#readme): Value proposition, 3.65 GB/s cluster benchmark, column promotion, architecture, quick start
+- [Blackbox HTTP API](https://docs.softprobe.ai/en/blackbox/query/http-api): HTTP API reference
 - [GitHub](https://github.com/softprobe/thelake): Source, README, License.txt
 - [Softprobe](https://www.softprobe.ai/): Commercial Blackbox product powered by thelake
 

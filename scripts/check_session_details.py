@@ -151,7 +151,7 @@ def validate_detail(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base-url", required=True, help="API origin, e.g. http://127.0.0.1:8080/api/thelake")
+    parser.add_argument("--base-url", required=True, help="API origin, e.g. http://127.0.0.1:8080")
     parser.add_argument("--from", dest="start", required=True, help="RFC3339 inclusive lower bound")
     parser.add_argument("--to", dest="end", required=True, help="RFC3339 inclusive upper bound")
     parser.add_argument("--inline-session", required=True, help="Known session containing catalog-inlined rows")
