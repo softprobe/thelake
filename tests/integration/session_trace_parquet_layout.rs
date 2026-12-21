@@ -88,6 +88,7 @@ fn make_span(session_id: &str, hour: u32, minute: u32, idx: usize, payload_bytes
         http_response_status_code: Some(200),
         http_response_headers: None,
         http_response_body: None,
+        ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
     }
 }
 

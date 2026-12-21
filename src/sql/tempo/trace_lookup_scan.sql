@@ -24,6 +24,6 @@ SELECT
     session_attr_id,
     service_name
 FROM traces
-WHERE {{trace_id_prefix}}{{timestamp_filter}}{{default_observation_filter}}
+WHERE {{trace_id_prefix}}{{timestamp_filter}}{{obs_isolation_filter}}{{default_observation_filter}}
 ORDER BY trace_id ASC, start_time_unix_nano ASC, span_id ASC
 LIMIT {{cap}}

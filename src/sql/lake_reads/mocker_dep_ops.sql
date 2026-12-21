@@ -4,6 +4,7 @@ SELECT
     COUNT(DISTINCT COALESCE(record_id, span_id)) AS row_count
 FROM traces
 WHERE record_category IS NOT NULL
+  AND ingest_provenance = 'AUTHORIZED_RECORDING'
   AND COALESCE(record_ghost, false) = false
   AND COALESCE(record_replay_id, '') = ''
   AND (app_id = {{app_id}} OR service_name = {{app_id}})

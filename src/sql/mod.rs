@@ -34,7 +34,7 @@ pub(crate) use bounds::push_otlp_ns_window_predicates;
 pub(crate) use bounds::verify_read_only_with_duckdb;
 pub(crate) use bounds::{
     execute_batch_checked, execute_batch_for_parquet_ingest, execute_maintenance_script,
-    prepare_checked,
+    prepare_checked, prepare_for_parquet_ingest,
 };
 pub use bounds::{
     push_otlp_time_predicates, query_window_from_exclusive_ns, validate_read_only_sql, QueryWindow,
@@ -48,6 +48,250 @@ pub use schema::{
 };
 
 const USAGE_LEAF_CTE_SQL: &str = include_str!("usage_leaf_cte.sql");
+
+/// Schema-awareness flags for optional physical promoted replay columns on `traces` (§1.2, P0-02).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ObservationVisibilityColumns {
+    pub has_record_replay_id: bool,
+    pub has_record_environment: bool,
+}
+
+impl ObservationVisibilityColumns {
+    pub const fn has_any_promoted_replay_col(self) -> bool {
+        self.has_record_replay_id || self.has_record_environment
+    }
+}
+
+/// DuckDB SQL expression stripping the exact 25-codepoint Rust `char::is_whitespace()`
+/// (`Unicode White_Space` property: ASCII `\t\n\x0b\x0c\r `, U+0085 NEL, U+00A0 NBSP,
+/// U+1680, U+2000..=U+200A, U+2028, U+2029, U+202F, U+205F, U+3000 — explicitly
+/// excluding U+FEFF BOM which Rust `str::trim()` preserves).
+pub(crate) fn sql_trim_ws(expr: &str) -> String {
+    format!(
+        "regexp_replace({expr}, '^[\\t\\n\\x0b\\x0c\\r \\x{{0085}}\\x{{00A0}}\\x{{1680}}\\x{{2000}}-\\x{{200A}}\\x{{2028}}\\x{{2029}}\\x{{202F}}\\x{{205F}}\\x{{3000}}]+|[\\t\\n\\x0b\\x0c\\r \\x{{0085}}\\x{{00A0}}\\x{{1680}}\\x{{2000}}-\\x{{200A}}\\x{{2028}}\\x{{2029}}\\x{{202F}}\\x{{205F}}\\x{{3000}}]+$', '', 'g')"
+    )
+}
+
+/// DuckDB SQL expression matching Rust `trimmed.parse::<i64>().ok() == Some(2)` strictly
+/// (ASCII integer grammar `^[+-]?[0-9]+$`; rejects `"2.4"`, `"2.0"`, `"2e0"` that DuckDB
+/// `TRY_CAST(... AS BIGINT)` otherwise rounds/coerces to `2`).
+fn sql_env_not_replay_2(trimmed_expr: &str) -> String {
+    format!(
+        "CASE WHEN regexp_matches({trimmed_expr}, '^[+-]?[0-9]+$') THEN COALESCE(TRY_CAST({trimmed_expr} AS BIGINT), 0) ELSE 0 END <> 2"
+    )
+}
+
+/// Single shared generator for the unified §1.2 `isObservationVisible` SQL predicate (P0-01, P0-02).
+///
+/// Guarantees exact Rust/SQL parity across ALL readers & materializers:
+/// - `sp.obs.mode` strictly absent OR exact VARCHAR `'legacy'` on BOTH `attributes` and
+///   `resource_attributes` (distinguishes absent key from present JSON `null`, empty `""`,
+///   whitespace-only, numeric, or unknown values)
+/// - All 6 replay ID keys (Span & Resource) + optional physical `record_replay_id` column
+///   normalized with full Unicode/ASCII whitespace trimming (`\t`, `\r`, `\n`, space, etc.)
+/// - All 4 replay environment keys (Span & Resource) + optional physical `record_environment`
+///   column compared numerically (`COALESCE(TRY_CAST(trimmed AS BIGINT), 0) <> 2`)
+/// - Both `sp.mode` and `sp_mode` (Span & Resource) trimmed + lowercased `NOT IN ('replay', 'full-replay')`
+pub fn observation_visible_sql_for_columns(
+    table_prefix: &str,
+    cols: ObservationVisibilityColumns,
+) -> String {
+    use crate::payload_policy::visibility;
+
+    let p = table_prefix;
+    let mut parts: Vec<String> = Vec::with_capacity(28);
+
+    // 1) Fail-closed `sp.obs.mode`: ONLY absent key OR exact JSON VARCHAR `'legacy'` is visible.
+    for bag in ["attributes", "resource_attributes"] {
+        parts.push(format!(
+            "(COALESCE(json_exists(CAST({p}{bag} AS JSON), '$.\"{key}\"'), FALSE) = FALSE \
+             OR (json_type(CAST({p}{bag} AS JSON), '$.\"{key}\"') = 'VARCHAR' \
+                 AND COALESCE(TRY_CAST({p}{bag}['{key}'] AS VARCHAR), '') = '{legacy}'))",
+            key = visibility::OBS_MODE_KEY,
+            legacy = visibility::OBS_MODE_ALLOWED_VISIBLE,
+        ));
+    }
+
+    // 2) Replay ID keys (all 6 across Span & Resource) + optional physical `record_replay_id`.
+    if cols.has_record_replay_id {
+        let trimmed = sql_trim_ws(&format!("CAST({p}record_replay_id AS VARCHAR)"));
+        parts.push(format!("COALESCE({trimmed}, '') = ''"));
+    }
+    for bag in ["attributes", "resource_attributes"] {
+        for key in visibility::REPLAY_ID_KEYS {
+            let trimmed = sql_trim_ws(&format!("CAST({p}{bag}['{key}'] AS VARCHAR)"));
+            parts.push(format!("COALESCE({trimmed}, '') = ''"));
+        }
+    }
+
+    // 3) Replay environment == 2 (all 4 across Span & Resource) + optional physical `record_environment`.
+    if cols.has_record_environment {
+        let trimmed = sql_trim_ws(&format!("CAST({p}record_environment AS VARCHAR)"));
+        parts.push(sql_env_not_replay_2(&trimmed));
+    }
+    for bag in ["attributes", "resource_attributes"] {
+        for key in visibility::REPLAY_ENVIRONMENT_KEYS {
+            let trimmed = sql_trim_ws(&format!("CAST({p}{bag}['{key}'] AS VARCHAR)"));
+            parts.push(sql_env_not_replay_2(&trimmed));
+        }
+    }
+
+    // 4) Replay mode (`sp.mode` and `sp_mode` across Span & Resource).
+    for bag in ["attributes", "resource_attributes"] {
+        for key in visibility::REPLAY_MODE_KEYS {
+            let trimmed = sql_trim_ws(&format!("CAST({p}{bag}['{key}'] AS VARCHAR)"));
+            parts.push(format!(
+                "LOWER(COALESCE({trimmed}, '')) NOT IN ('replay', 'full-replay')"
+            ));
+        }
+    }
+
+    format!("({})", parts.join(" AND "))
+}
+
+/// Cached unqualified base-schema `isObservationVisible` SQL predicate generated from the single
+/// shared [`observation_visible_sql_for_columns`] implementation.
+pub fn observation_visible_base_sql() -> &'static str {
+    static BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BASE.get_or_init(|| {
+        observation_visible_sql_for_columns("", ObservationVisibilityColumns::default())
+    })
+}
+
+/// Cached Tempo ` AND (<isObservationVisible>)` base-schema filter generated from the single shared
+/// implementation (eliminating drift between `observation_visible.sql` and Tempo's filter).
+pub fn tempo_obs_isolation_filter_sql() -> &'static str {
+    static TEMPO_BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEMPO_BASE.get_or_init(|| format!(" AND {}", observation_visible_base_sql()))
+}
+
+/// Table-qualified variant of [`observation_visible_base_sql`] (e.g. `table_prefix = "traces."`).
+pub fn observation_visible_sql_qualified(table_prefix: &str) -> String {
+    observation_visible_sql_for_columns(table_prefix, ObservationVisibilityColumns::default())
+}
+
+/// Fast-path check whether a compiled SQL query contains the base `isObservationVisible` predicate
+/// and should be specialized with live physical promoted replay columns on the connection.
+pub(crate) fn sql_contains_observation_visibility_predicate(sql: &str) -> bool {
+    sql.contains(observation_visible_base_sql())
+        || sql.contains(&observation_visible_sql_qualified("traces."))
+}
+
+/// Shared fail-closed classifier identifying ONLY a genuine missing target table `DESCRIBE` error
+/// for `table_ref` itself — never matching broken views whose backing relation is missing
+/// (`Table with name upstream does not exist!`) or unrelated catalog errors (R2 P0-02, R3 P0-06).
+pub(crate) fn is_missing_target_table_error(err: &dyn std::fmt::Display, table_ref: &str) -> bool {
+    let parts: Vec<String> = table_ref
+        .split('.')
+        .map(|s| s.trim().trim_matches('"').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let Some(bare_table) = parts.last() else {
+        return false;
+    };
+    let lower = err.to_string().to_ascii_lowercase();
+    if lower.contains(&format!("table with name {bare_table} does not exist"))
+        || lower.contains(&format!("table with name \"{bare_table}\" does not exist"))
+    {
+        return true;
+    }
+    if parts.len() >= 2 {
+        let schema_table = format!("{}.{}", parts[parts.len() - 2], bare_table);
+        if lower.contains(&format!("table with name {schema_table} does not exist"))
+            || lower.contains(&format!(
+                "table with name \"{schema_table}\" does not exist"
+            ))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Confirm via DuckDB catalog metadata (`duckdb_tables()` and `duckdb_views()`) that `table_ref`
+/// truly does NOT exist before downgrading a `DESCRIBE` error to "table absent" (R4 P0-06).
+///
+/// If the target relation DOES exist (e.g., a broken `main.traces` view referencing a dropped
+/// `aux.traces` backing table, whose `DESCRIBE` error literally says `Table with name traces does
+/// not exist!`), OR if catalog inspection itself fails, returns `false` so callers propagate the
+/// original `DESCRIBE` error fail-closed.
+pub(crate) fn is_confirmed_missing_relation(
+    conn: &duckdb::Connection,
+    err: &dyn std::fmt::Display,
+    table_ref: &str,
+) -> bool {
+    if !is_missing_target_table_error(err, table_ref) {
+        return false;
+    }
+    let parts: Vec<String> = table_ref
+        .split('.')
+        .map(|s| s.trim().trim_matches('"').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let (db_opt, schema_opt, rel_name): (Option<&str>, Option<&str>, &str) = match parts.as_slice()
+    {
+        [rel] => (None, None, rel.as_str()),
+        [schema, rel] => (None, Some(schema.as_str()), rel.as_str()),
+        [.., db, schema, rel] => (Some(db.as_str()), Some(schema.as_str()), rel.as_str()),
+        [] => return false,
+    };
+    const RELATION_EXISTS_SQL: &str = include_str!("ducklake/relation_exists.sql");
+    match conn.query_row(
+        RELATION_EXISTS_SQL,
+        duckdb::params![db_opt, schema_opt, rel_name],
+        |row| row.get::<_, bool>(0),
+    ) {
+        Ok(exists) => !exists,
+        Err(_) => false,
+    }
+}
+
+/// Inspect physical `traces` columns on an attached DuckDB connection to detect optional promoted
+/// replay columns (`record_replay_id`, `record_environment`).
+///
+/// Fail-closed (R2 P0-02, R4 P0-06): ONLY a confirmed absent relation (`DESCRIBE` missing-target
+/// error AND absent from `duckdb_tables()` / `duckdb_views()`) maps to
+/// `ObservationVisibilityColumns::default()`. Every other catalog/metadata error is propagated so
+/// broken views or transient probe failures can NEVER silently bypass physical replay isolation.
+pub(crate) fn probe_traces_visibility_columns(
+    conn: &duckdb::Connection,
+    table_ref: &str,
+) -> anyhow::Result<ObservationVisibilityColumns> {
+    match crate::storage::schema::describe_table_columns(conn, table_ref) {
+        Ok(cols) => Ok(ObservationVisibilityColumns {
+            has_record_replay_id: cols.contains_key("record_replay_id"),
+            has_record_environment: cols.contains_key("record_environment"),
+        }),
+        Err(err) if is_confirmed_missing_relation(conn, &err, table_ref) => {
+            Ok(ObservationVisibilityColumns::default())
+        }
+        Err(err) => Err(anyhow::anyhow!(
+            "failed probing traces visibility columns on {table_ref}: {err}"
+        )),
+    }
+}
+
+/// Specialize any compiled query containing the base `isObservationVisible` predicate to also
+/// enforce whichever physical promoted replay columns exist on the live `traces` table (P0-02).
+pub(crate) fn specialize_observation_visibility_sql(
+    sql: &str,
+    cols: ObservationVisibilityColumns,
+) -> String {
+    if !cols.has_any_promoted_replay_col() {
+        return sql.to_string();
+    }
+    let base_unqual = observation_visible_base_sql();
+    let base_qual = observation_visible_sql_qualified("traces.");
+    let spec_unqual = observation_visible_sql_for_columns("", cols);
+    let spec_qual = observation_visible_sql_for_columns("traces.", cols);
+    sql.replace(&base_qual, &spec_qual)
+        .replace(base_unqual, &spec_unqual)
+}
+
+/// Schema-aware variant of [`observation_visible_base_sql`].
+pub fn mixed_fleet_obs_isolation_sql(_has_record_category_column: bool) -> &'static str {
+    observation_visible_base_sql()
+}
 
 pub(crate) fn render_usage_leaf_ctes(scope_col: &str, dedup_order_col: &str) -> String {
     USAGE_LEAF_CTE_SQL

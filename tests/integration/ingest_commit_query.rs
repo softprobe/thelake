@@ -49,6 +49,7 @@ async fn test_ingestion_perf_5000_spans_under_one_second() {
             http_response_status_code: None,
             http_response_headers: None,
             http_response_body: None,
+            ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
             status_code: Some("OK".to_string()),
             status_message: Some("OK".to_string()),
         });
@@ -153,6 +154,7 @@ async fn test_iceberg_writer_bulk_session_roundtrip() {
                 http_response_status_code: http_status,
                 http_response_headers: http_resp_headers,
                 http_response_body: http_resp_body,
+                ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
                 status_code: Some("OK".to_string()),
                 status_message: Some("Success".to_string()),
             });
@@ -363,6 +365,7 @@ async fn test_duckdb_union_read_realtime_performance() {
             http_response_status_code: None,
             http_response_headers: None,
             http_response_body: None,
+            ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
             status_code: Some("OK".to_string()),
             status_message: Some("OK".to_string()),
         });
@@ -403,6 +406,7 @@ async fn test_duckdb_union_read_realtime_performance() {
             http_response_status_code: None,
             http_response_headers: None,
             http_response_body: None,
+            ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
             status_code: Some("OK".to_string()),
             status_message: Some("OK".to_string()),
         });
@@ -443,6 +447,7 @@ async fn test_duckdb_union_read_realtime_performance() {
             http_response_status_code: None,
             http_response_headers: None,
             http_response_body: None,
+            ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
             status_code: Some("OK".to_string()),
             status_message: Some("OK".to_string()),
         });
@@ -634,6 +639,7 @@ async fn test_http_fields_in_span_model() {
         http_response_status_code: Some(200),
         http_response_headers: Some(r#"{"X-Request-Id":"req-123"}"#.to_string()),
         http_response_body: Some(r#"{"success":true}"#.to_string()),
+        ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
         status_code: Some("OK".to_string()),
         status_message: Some("Success".to_string()),
     };
@@ -722,6 +728,7 @@ async fn test_pinned_metadata_updates_on_commit() {
             http_response_status_code: None,
             http_response_headers: None,
             http_response_body: None,
+            ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
             status_code: Some("OK".to_string()),
             status_message: Some("OK".to_string()),
         });
@@ -920,6 +927,7 @@ async fn test_union_read_flushes_spans_to_staged_and_updates_wal_watermark() {
         http_response_body: None,
         status_code: None,
         status_message: None,
+        ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
     };
 
     pipeline
@@ -982,6 +990,7 @@ async fn test_separate_ducklake_flushes_persist_data() {
             http_response_status_code: None,
             http_response_headers: None,
             http_response_body: None,
+            ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
             status_code: Some("OK".to_string()),
             status_message: Some("OK".to_string()),
         });
@@ -1025,6 +1034,7 @@ async fn test_separate_ducklake_flushes_persist_data() {
             http_response_status_code: None,
             http_response_headers: None,
             http_response_body: None,
+            ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
             status_code: Some("OK".to_string()),
             status_message: Some("OK".to_string()),
         });
@@ -1116,6 +1126,7 @@ async fn test_commit_staged_data_updates_metadata_and_removes_files_no_double_co
             http_response_status_code: None,
             http_response_headers: None,
             http_response_body: None,
+            ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
             status_code: Some("OK".to_string()),
             status_message: Some("OK".to_string()),
         });

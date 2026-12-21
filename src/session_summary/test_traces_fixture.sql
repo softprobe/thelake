@@ -14,6 +14,8 @@ CREATE TABLE traces (
     user_id VARCHAR,
     model_name VARCHAR,
     record_date DATE,
+    attributes VARIANT DEFAULT NULL,
+    resource_attributes VARIANT DEFAULT NULL,
     trace_id VARCHAR DEFAULT 'tr_default',
     parent_span_id VARCHAR DEFAULT NULL
 );

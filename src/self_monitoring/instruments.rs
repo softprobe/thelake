@@ -11,6 +11,9 @@ use super::gauge_store;
 use super::labels::{self, attrs, bound_app};
 
 static EXPORT_DROPS: AtomicU64 = AtomicU64::new(0);
+static INGEST_MQ_BATCH_METADATA_ANOMALY_TOTAL: AtomicU64 = AtomicU64::new(0);
+static INGEST_EVICTED_NON_CANONICAL_EVENTS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static PROMOTION_SOFT_FAILURES_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 static INSTRUMENTS: OnceCell<Arc<Instruments>> = OnceCell::new();
 
@@ -56,6 +59,12 @@ pub struct Instruments {
     pub session_detail_stage_duration_ms: Histogram<f64>,
     /// DuckDB worker sub-step wall time (sql_gate EXPLAIN / sql_exec).
     pub query_stage_duration_ms: Histogram<f64>,
+    /// MQ batch metadata anomalies observed during Observation Step 3 normalization.
+    pub ingest_mq_batch_metadata_anomaly: Counter<u64>,
+    /// Non-canonical diagnostic events evicted to preserve the 128-event observation cap.
+    pub ingest_evicted_non_canonical_events: Counter<u64>,
+    /// Nullable telemetry promotion extractions that soft-failed to NULL.
+    pub promotion_soft_failures: Counter<u64>,
 }
 
 /// Bounded `step` values for [`record_maintenance_step`] (cardinality lock).
@@ -351,6 +360,18 @@ fn build_instruments(meter: &Meter) -> Instruments {
             .with_description("DuckDB worker sub-step wall time (sql_gate EXPLAIN, sql_exec)")
             .with_unit("ms")
             .build(),
+        ingest_mq_batch_metadata_anomaly: meter
+            .u64_counter("thelake.ingest.mq_batch_metadata_anomaly")
+            .with_description("MQ batch spans falling into Case B metadata anomaly accounting")
+            .build(),
+        ingest_evicted_non_canonical_events: meter
+            .u64_counter("thelake.ingest.evicted_non_canonical_events")
+            .with_description("Non-canonical events evicted under the 128-event observation cap")
+            .build(),
+        promotion_soft_failures: meter
+            .u64_counter("thelake.promotion.soft_failures")
+            .with_description("Nullable telemetry promotion extractions that soft-failed to NULL")
+            .build(),
     }
 }
 
@@ -389,6 +410,51 @@ pub fn record_export_drop() {
     EXPORT_DROPS.fetch_add(1, Ordering::Relaxed);
     if let Some(i) = instruments() {
         i.export_drops.add(1, &[]);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn global_diag_counter_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub fn ingest_mq_batch_metadata_anomaly_total() -> u64 {
+    INGEST_MQ_BATCH_METADATA_ANOMALY_TOTAL.load(Ordering::Relaxed)
+}
+
+pub fn record_ingest_mq_batch_metadata_anomaly() {
+    INGEST_MQ_BATCH_METADATA_ANOMALY_TOTAL.fetch_add(1, Ordering::Relaxed);
+    if let Some(i) = instruments() {
+        i.ingest_mq_batch_metadata_anomaly.add(1, &[]);
+    }
+}
+
+pub fn ingest_evicted_non_canonical_events_total() -> u64 {
+    INGEST_EVICTED_NON_CANONICAL_EVENTS_TOTAL.load(Ordering::Relaxed)
+}
+
+pub fn record_ingest_evicted_non_canonical_events(count: u64) {
+    if count == 0 {
+        return;
+    }
+    INGEST_EVICTED_NON_CANONICAL_EVENTS_TOTAL.fetch_add(count, Ordering::Relaxed);
+    if let Some(i) = instruments() {
+        i.ingest_evicted_non_canonical_events.add(count, &[]);
+    }
+}
+
+pub fn promotion_soft_failures_total() -> u64 {
+    PROMOTION_SOFT_FAILURES_TOTAL.load(Ordering::Relaxed)
+}
+
+pub fn record_promotion_soft_failure(column: &str, reason: &str) {
+    PROMOTION_SOFT_FAILURES_TOTAL.fetch_add(1, Ordering::Relaxed);
+    if let Some(i) = instruments() {
+        i.promotion_soft_failures
+            .add(1, &attrs(&[("column", column), ("reason", reason)]));
     }
 }
 

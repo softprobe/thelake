@@ -9,20 +9,15 @@ use crate::sql::trusted::{approved_query, TrustedSql};
 use crate::storage::schema::attribute_map::{attribute_map_varchar, prefer_attr_varchar};
 use std::collections::{BTreeMap, HashSet};
 
-/// Status-code name → numeric mappings embedded in Tempo predicate SQL.
-pub(crate) const PERSISTED_OTLP_STATUS_CODES: [(&str, i64); 12] = [
+/// Canonical uppercase status-code name → numeric mappings embedded in Tempo predicate SQL
+/// (applied after `UPPER(TRIM(...))` so SQL matches Rust `canonical_status_code` 1:1, R8 P1-23).
+pub(crate) const PERSISTED_OTLP_STATUS_CODES: [(&str, i64); 6] = [
     ("STATUS_CODE_UNSET", 0),
     ("STATUS_CODE_OK", 1),
     ("STATUS_CODE_ERROR", 2),
     ("UNSET", 0),
     ("OK", 1),
     ("ERROR", 2),
-    ("unset", 0),
-    ("ok", 1),
-    ("error", 2),
-    ("status_code_unset", 0),
-    ("status_code_ok", 1),
-    ("status_code_error", 2),
 ];
 
 /// Default lookback when Tempo clients omit one or both of start/end.
@@ -51,6 +46,8 @@ const FILTER_BASE_CANDIDATE_COLUMNS: &[&str] = &[
     "session_id",
     "status_code",
     "status_message",
+    "http_request_body",
+    "http_response_body",
     "observation_type",
     "model_name",
     "model_provider",
@@ -61,6 +58,78 @@ const FILTER_BASE_CANDIDATE_COLUMNS: &[&str] = &[
     "resource_attributes",
     "instrumentation_scope",
 ];
+
+const HTTP_BODY_NOT_SUPPRESSED_SQL: &str =
+    "COALESCE(CAST(attributes['payload.capture'] AS VARCHAR), '') NOT IN ('disabled', 'policy_suppressed')";
+
+/// ZERO-`events`-scan suppression guard for ALL payload and dedicated Target fields across Span,
+/// Unscoped, Resource, and Instrumentation TraceQL/tag predicates (§1.1, R5/R6 P0-07, R5 P1-21).
+///
+/// Mirrors `PayloadPolicy::should_scrub_attribute_bag_key` 1:1 using ONLY Span-level
+/// `attributes['payload.capture']`, `attributes['payload.headers.capture']`, and trusted
+/// ingest-stamped `attributes['__softprobe.omitted.*']` flags so explicit HTTP body search and
+/// mixed Resource/Span `OR` selectors NEVER project or scan `events` while blocking both positive
+/// (`=`/`=~`) and negative (`!=`/`!~`) matches on suppressed/omitted payloads. Dedicated request
+/// Target aliases (`sp_target_req`, `sp.target.req`, etc.) require BOTH HTTP and RPC request
+/// flags clear; response Target aliases require BOTH HTTP and RPC response flags clear; HTTP-only
+/// and RPC-only body keys remain mutually independent.
+fn payload_or_target_not_suppressed_sql_for_key(key: &str) -> Option<String> {
+    use crate::models::span::*;
+    use crate::payload_policy::{canonical_events, PayloadPolicy};
+    if !PayloadPolicy::is_suppressed_read_payload_or_target_key(key) {
+        return None;
+    }
+    let mut clauses = vec![HTTP_BODY_NOT_SUPPRESSED_SQL.to_string()];
+    if PayloadPolicy::is_suppressed_request_body_or_target_key(key) {
+        clauses.push(format!(
+            "COALESCE(CAST(attributes['{OMITTED_HTTP_REQ_BODY_ATTRIBUTE}'] AS VARCHAR), '') <> 'true'"
+        ));
+    }
+    if PayloadPolicy::is_suppressed_response_body_or_target_key(key) {
+        clauses.push(format!(
+            "COALESCE(CAST(attributes['{OMITTED_HTTP_RESP_BODY_ATTRIBUTE}'] AS VARCHAR), '') <> 'true'"
+        ));
+    }
+    if key == canonical_events::HTTP_REQUEST_HEADERS {
+        clauses.push(
+            "COALESCE(CAST(attributes['payload.headers.capture'] AS VARCHAR), '') <> 'disabled'"
+                .to_string(),
+        );
+        clauses.push(format!(
+            "COALESCE(CAST(attributes['{OMITTED_HTTP_REQ_HEADERS_ATTRIBUTE}'] AS VARCHAR), '') <> 'true'"
+        ));
+    }
+    if key == canonical_events::HTTP_RESPONSE_HEADERS {
+        clauses.push(
+            "COALESCE(CAST(attributes['payload.headers.capture'] AS VARCHAR), '') <> 'disabled'"
+                .to_string(),
+        );
+        clauses.push(format!(
+            "COALESCE(CAST(attributes['{OMITTED_HTTP_RESP_HEADERS_ATTRIBUTE}'] AS VARCHAR), '') <> 'true'"
+        ));
+    }
+    if PayloadPolicy::is_suppressed_db_payload_key(key) {
+        clauses.push(format!(
+            "COALESCE(CAST(attributes['{OMITTED_DB_BODY_ATTRIBUTE}'] AS VARCHAR), '') <> 'true'"
+        ));
+    }
+    if PayloadPolicy::is_suppressed_rpc_request_payload_key(key) {
+        clauses.push(format!(
+            "COALESCE(CAST(attributes['{OMITTED_RPC_REQ_BODY_ATTRIBUTE}'] AS VARCHAR), '') <> 'true'"
+        ));
+    }
+    if PayloadPolicy::is_suppressed_rpc_response_payload_key(key) {
+        clauses.push(format!(
+            "COALESCE(CAST(attributes['{OMITTED_RPC_RESP_BODY_ATTRIBUTE}'] AS VARCHAR), '') <> 'true'"
+        ));
+    }
+    if key == canonical_events::MESSAGING_MESSAGE_BODY {
+        clauses.push(format!(
+            "COALESCE(CAST(attributes['{OMITTED_MQ_BODY_ATTRIBUTE}'] AS VARCHAR), '') <> 'true'"
+        ));
+    }
+    Some(format!("({})", clauses.join(" AND ")))
+}
 
 const TRACE_START_NS_EXPR: &str = "CAST(epoch_ns(timestamp) AS BIGINT)";
 const TRACE_END_NS_EXPR: &str =
@@ -138,12 +207,20 @@ pub(crate) fn tag_names_map_keys_sql(
 ) -> Result<TrustedSql, String> {
     let (start_ns, end_ns) = resolve_tempo_scan_window(start_ns, end_ns)?;
     let window = query_window_from_exclusive_ns(start_ns, end_ns)?;
-    let limit = limit.max(1);
+    let limit_str = limit.max(1).to_string();
     let sql = window
         .scan_with_timestamp_filter("", |bound| {
-            TAG_NAMES_MAP_KEYS_SQL
-                .replace("{{timestamp_filter}}", bound)
-                .replace("{{limit}}", &limit.to_string())
+            render_template_single_pass(
+                TAG_NAMES_MAP_KEYS_SQL,
+                &[
+                    ("timestamp_filter", bound),
+                    (
+                        "obs_isolation_filter",
+                        crate::sql::tempo_obs_isolation_filter_sql(),
+                    ),
+                    ("limit", &limit_str),
+                ],
+            )
         })
         .into_sql();
     approved_query(sql).map_err(|error| error.to_string())
@@ -156,12 +233,20 @@ pub(crate) fn tag_event_link_rows_sql(
 ) -> Result<TrustedSql, String> {
     let (start_ns, end_ns) = resolve_tempo_scan_window(start_ns, end_ns)?;
     let window = query_window_from_exclusive_ns(start_ns, end_ns)?;
-    let limit = limit.max(1);
+    let limit_str = limit.max(1).to_string();
     let sql = window
         .scan_with_timestamp_filter("", |bound| {
-            TAG_EVENT_LINK_ROWS_SQL
-                .replace("{{timestamp_filter}}", bound)
-                .replace("{{limit}}", &limit.to_string())
+            render_template_single_pass(
+                TAG_EVENT_LINK_ROWS_SQL,
+                &[
+                    ("timestamp_filter", bound),
+                    (
+                        "obs_isolation_filter",
+                        crate::sql::tempo_obs_isolation_filter_sql(),
+                    ),
+                    ("limit", &limit_str),
+                ],
+            )
         })
         .into_sql();
     approved_query(sql).map_err(|error| error.to_string())
@@ -175,14 +260,22 @@ pub(crate) fn tag_values_sql(
 ) -> Result<TrustedSql, String> {
     let (start_ns, end_ns) = resolve_tempo_scan_window(start_ns, end_ns)?;
     let window = query_window_from_exclusive_ns(start_ns, end_ns)?;
-    let limit = limit.max(1);
+    let limit_str = limit.max(1).to_string();
     let tag_expr = tag_value_sql(tag);
     let sql = window
         .scan_with_timestamp_filter("", |bound| {
-            TAG_VALUES_SQL
-                .replace("{{timestamp_filter}}", bound)
-                .replace("{{tag_expr}}", &tag_expr)
-                .replace("{{limit}}", &limit.to_string())
+            render_template_single_pass(
+                TAG_VALUES_SQL,
+                &[
+                    ("timestamp_filter", bound),
+                    (
+                        "obs_isolation_filter",
+                        crate::sql::tempo_obs_isolation_filter_sql(),
+                    ),
+                    ("tag_expr", &tag_expr),
+                    ("limit", &limit_str),
+                ],
+            )
         })
         .into_sql();
     approved_query(sql).map_err(|error| error.to_string())
@@ -208,11 +301,22 @@ fn compile_trace_scan_sql(
         .collect::<Vec<_>>();
     let selector_predicate = params
         .selector
-        .map(selector_sql)
+        .map(|sel| selector_sql(sel, TimestampSqlContext::InnerAlias))
+        .unwrap_or_else(|| "TRUE".into());
+    let outer_selector_predicate = params
+        .selector
+        .map(|sel| selector_sql(sel, TimestampSqlContext::OuterRaw))
         .unwrap_or_else(|| "TRUE".into());
     let row_predicate = tag_predicates
-        .into_iter()
+        .iter()
+        .cloned()
         .chain([selector_predicate])
+        .map(|predicate| format!("({predicate})"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let outer_row_predicate = tag_predicates
+        .into_iter()
+        .chain([outer_selector_predicate])
         .map(|predicate| format!("({predicate})"))
         .collect::<Vec<_>>()
         .join(" AND ");
@@ -270,25 +374,62 @@ fn compile_trace_scan_sql(
     Ok(window
         .scan_with_timestamp_filter("", |bound| {
             let trace_id_prefix = match trace_id.as_deref() {
-                Some(id) => TRACE_ID_FILTER_SQL.replace("{{trace_id}}", &sql_string_literal(id)),
+                Some(id) => render_template_single_pass(
+                    TRACE_ID_FILTER_SQL,
+                    &[("trace_id", &sql_string_literal(id))],
+                ),
                 None => String::new(),
             };
-            template
-                .replace("{{trace_id_prefix}}", &trace_id_prefix)
-                .replace("{{timestamp_filter}}", bound)
-                .replace("{{default_observation_filter}}", default_observation_filter)
-                .replace("{{filter_extra_columns}}", &filter_extra_columns)
-                .replace("{{row_predicate}}", &row_predicate)
-                .replace("{{duration_predicate}}", &duration_predicate)
-                .replace("{{trace_limit}}", &trace_limit.to_string())
-                .replace("{{cap}}", &cap.to_string())
-                .replace("{{trimmed_attributes}}", &trimmed_attributes)
-                .replace(
-                    "{{trimmed_resource_attributes}}",
-                    &trimmed_resource_attributes,
-                )
+            let trace_limit_str = trace_limit.to_string();
+            let cap_str = cap.to_string();
+            render_template_single_pass(
+                template,
+                &[
+                    ("trace_id_prefix", &trace_id_prefix),
+                    ("timestamp_filter", bound),
+                    (
+                        "obs_isolation_filter",
+                        crate::sql::tempo_obs_isolation_filter_sql(),
+                    ),
+                    ("default_observation_filter", default_observation_filter),
+                    ("filter_extra_columns", &filter_extra_columns),
+                    ("row_predicate", &row_predicate),
+                    ("outer_row_predicate", &outer_row_predicate),
+                    ("duration_predicate", &duration_predicate),
+                    ("trace_limit", &trace_limit_str),
+                    ("cap", &cap_str),
+                    ("trimmed_attributes", &trimmed_attributes),
+                    ("trimmed_resource_attributes", &trimmed_resource_attributes),
+                ],
+            )
         })
         .into_sql())
+}
+
+/// Single-pass `{{placeholder}}` renderer scanning ONLY the original SQL template so substituted
+/// user literals containing `{{cap}}`, `{{trace_limit}}`, etc. are NEVER re-interpreted as
+/// template placeholders (R3 P1-17).
+fn render_template_single_pass(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len() + 256);
+    let mut rest = template;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        if let Some(close) = after_open.find("}}") {
+            let key = &after_open[..close];
+            if let Some((_, val)) = vars.iter().find(|(k, _)| *k == key) {
+                out.push_str(val);
+            } else {
+                out.push_str(&rest[open..open + 2 + close + 2]);
+            }
+            rest = &after_open[close + 2..];
+        } else {
+            out.push_str(&rest[open..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn collect_selector_keys(selector: &TraceSelector, keys: &mut std::collections::BTreeSet<String>) {
@@ -443,6 +584,9 @@ pub fn scan_reached_cap(row_count: usize, cap: usize) -> bool {
 }
 
 fn span_only_attribute_value(key: &str) -> String {
+    if let Some(col) = crate::payload_policy::PayloadPolicy::http_body_physical_column(key) {
+        return col.to_string();
+    }
     if let Some(expr) = span_promoted_attr_expr(key) {
         return expr;
     }
@@ -450,6 +594,9 @@ fn span_only_attribute_value(key: &str) -> String {
 }
 
 fn span_attribute_value(key: &str) -> String {
+    if let Some(col) = crate::payload_policy::PayloadPolicy::http_body_physical_column(key) {
+        return col.to_string();
+    }
     if let Some(expr) = promoted_attr_expr(key) {
         return expr;
     }
@@ -578,12 +725,18 @@ fn span_status_code_sql() -> String {
 }
 
 pub(crate) fn persisted_status_code_numeric_sql(value: &str) -> String {
+    // R9 P2-08: Reuse the exact 25-codepoint Rust `str::trim()` SQL helper (`sql_trim_ws`) and
+    // require ASCII characters before `UPPER(...)` so `"\tError\n"` -> 2 and `"unſet"` -> NULL
+    // match Rust `canonical_status_code` 100% identically!
+    let trimmed = crate::sql::sql_trim_ws(&format!("CAST({value} AS VARCHAR)"));
     let mappings = PERSISTED_OTLP_STATUS_CODES
         .iter()
         .map(|(name, code)| format!("WHEN {} THEN {code}", sql_string_literal(name)))
         .collect::<Vec<_>>()
         .join(" ");
-    format!("CASE {value} {mappings} ELSE TRY_CAST({value} AS BIGINT) END")
+    format!(
+        "CASE WHEN regexp_matches({trimmed}, '^[A-Za-z0-9_+-]+$') THEN CASE UPPER({trimmed}) {mappings} ELSE CASE WHEN regexp_matches({trimmed}, '^[+-]?[0-9]+$') THEN TRY_CAST({trimmed} AS BIGINT) ELSE NULL END END ELSE NULL END"
+    )
 }
 
 fn is_persisted_status_code_field(field: &crate::compat::tempo::traceql::TraceField) -> bool {
@@ -642,27 +795,55 @@ fn tag_value_sql(key: &str) -> String {
 }
 
 fn tag_predicate_sql(key: &str, expected: &str) -> String {
+    if key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX) {
+        return "FALSE".to_string();
+    }
     let actual = tag_value_sql(key);
+    if let Some(guard) = payload_or_target_not_suppressed_sql_for_key(key) {
+        return format!(
+            "({guard} AND {actual} IS NOT NULL AND strpos(lower(CAST(({actual}) AS VARCHAR)), lower({})) > 0)",
+            sql_string_literal(expected)
+        );
+    }
     format!(
         "strpos(lower(COALESCE(CAST(({actual}) AS VARCHAR), '')), lower({})) > 0",
         sql_string_literal(expected)
     )
 }
 
-fn selector_sql(selector: &TraceSelector) -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimestampSqlContext {
+    /// Inside `filter_base` where projected aliases `start_time_unix_nano` / `end_time_unix_nano` exist.
+    InnerAlias,
+    /// Directly on physical `traces` where raw `timestamp` / `end_timestamp` columns must be cast structurally.
+    OuterRaw,
+}
+
+fn selector_sql(selector: &TraceSelector, ts_ctx: TimestampSqlContext) -> String {
     match selector {
         TraceSelector::All => "TRUE".to_string(),
-        TraceSelector::Predicate(predicate) => predicate_sql(predicate),
+        TraceSelector::Predicate(predicate) => predicate_sql(predicate, ts_ctx),
         TraceSelector::And(left, right) => {
-            format!("({} AND {})", selector_sql(left), selector_sql(right))
+            format!(
+                "({} AND {})",
+                selector_sql(left, ts_ctx),
+                selector_sql(right, ts_ctx)
+            )
         }
         TraceSelector::Or(left, right) => {
-            format!("({} OR {})", selector_sql(left), selector_sql(right))
+            format!(
+                "({} OR {})",
+                selector_sql(left, ts_ctx),
+                selector_sql(right, ts_ctx)
+            )
         }
     }
 }
 
-fn predicate_sql(predicate: &crate::compat::tempo::traceql::TracePredicate) -> String {
+fn predicate_sql(
+    predicate: &crate::compat::tempo::traceql::TracePredicate,
+    ts_ctx: TimestampSqlContext,
+) -> String {
     use crate::compat::tempo::traceql::{is_numeric_field, TraceField, TracePredicate};
     let (field, operator, expected) = match predicate {
         TracePredicate::Eq(field, expected) => (field, "=", expected),
@@ -674,6 +855,15 @@ fn predicate_sql(predicate: &crate::compat::tempo::traceql::TracePredicate) -> S
         TracePredicate::Less(field, expected) => (field, "<", expected),
         TracePredicate::LessOrEqual(field, expected) => (field, "<=", expected),
     };
+    if let TraceField::Span(key)
+    | TraceField::Unscoped(key)
+    | TraceField::Resource(key)
+    | TraceField::Instrumentation(key) = field
+    {
+        if key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX) {
+            return "FALSE".to_string();
+        }
+    }
     let actual = match field {
         TraceField::Span(key) | TraceField::Unscoped(key)
             if key == "status_code" || key == "status" =>
@@ -693,12 +883,23 @@ fn predicate_sql(predicate: &crate::compat::tempo::traceql::TracePredicate) -> S
                 "status_message".into()
             }
             "duration" | "span:duration" | "span.duration" | "traceDuration" | "trace:duration"
-            | "trace.duration" => {
-                "COALESCE(end_time_unix_nano, start_time_unix_nano) - start_time_unix_nano".into()
-            }
+            | "trace.duration" => match ts_ctx {
+                TimestampSqlContext::InnerAlias => {
+                    "COALESCE(end_time_unix_nano, start_time_unix_nano) - start_time_unix_nano"
+                        .into()
+                }
+                TimestampSqlContext::OuterRaw => format!(
+                    "COALESCE(CAST(epoch_ns(end_timestamp) AS BIGINT), {TRACE_START_NS_EXPR}) - {TRACE_START_NS_EXPR}"
+                ),
+            },
             _ => "NULL".into(),
         },
     };
+    let is_http_body_field = matches!(
+        field,
+        TraceField::Span(key) | TraceField::Unscoped(key)
+            if crate::payload_policy::PayloadPolicy::is_http_body_alias(key)
+    );
     let is_status = is_persisted_status_code_field(field);
     let numeric = is_numeric_field(field);
     let actual_numeric = if is_status {
@@ -709,11 +910,11 @@ fn predicate_sql(predicate: &crate::compat::tempo::traceql::TracePredicate) -> S
         actual.clone()
     };
     let missing_guard = format!("{actual} IS NOT NULL");
-    match operator {
+    let raw_predicate = match operator {
         "regex" => {
             if is_status {
                 format!(
-                    "{missing_guard} AND (regexp_matches(CAST({actual} AS VARCHAR), {}) OR regexp_matches(CASE {actual_numeric} WHEN 0 THEN 'unset' WHEN 1 THEN 'ok' WHEN 2 THEN 'error' ELSE '' END, {}))",
+                    "{missing_guard} AND (regexp_matches(CAST({actual} AS VARCHAR), {}) OR regexp_matches(CASE {actual_numeric} WHEN 0 THEN 'unset' WHEN 1 THEN 'ok' WHEN 2 THEN 'error' ELSE CAST({actual} AS VARCHAR) END, {}))",
                     sql_string_literal(expected.as_str()),
                     sql_string_literal(expected.as_str())
                 )
@@ -726,9 +927,18 @@ fn predicate_sql(predicate: &crate::compat::tempo::traceql::TracePredicate) -> S
         }
         "not_regex" => {
             if is_status {
+                // R7 P1-23: Align missing-status `!~` semantics 1:1 with all other non-HTTP-body
+                // fields AND Stage 3 Rust (`COALESCE(..., '')`), so `!~ "^$"` evaluates FALSE on
+                // missing status while `!~ "error"` / `!~ ".+"` evaluates TRUE, and adding
+                // `|| span.http.request.body = "absent"` never changes `spanSet.matched`.
                 format!(
-                    "NOT ({missing_guard} AND (regexp_matches(CAST({actual} AS VARCHAR), {}) OR regexp_matches(CASE {actual_numeric} WHEN 0 THEN 'unset' WHEN 1 THEN 'ok' WHEN 2 THEN 'error' ELSE '' END, {})))",
+                    "NOT (regexp_matches(COALESCE(CAST({actual} AS VARCHAR), ''), {}) OR regexp_matches(CASE {actual_numeric} WHEN 0 THEN 'unset' WHEN 1 THEN 'ok' WHEN 2 THEN 'error' ELSE COALESCE(CAST({actual} AS VARCHAR), '') END, {}))",
                     sql_string_literal(expected.as_str()),
+                    sql_string_literal(expected.as_str())
+                )
+            } else if is_http_body_field {
+                format!(
+                    "{missing_guard} AND NOT regexp_matches(CAST({actual} AS VARCHAR), {})",
                     sql_string_literal(expected.as_str())
                 )
             } else {
@@ -769,7 +979,21 @@ fn predicate_sql(predicate: &crate::compat::tempo::traceql::TracePredicate) -> S
                 format!("{missing_guard} AND CAST({actual} AS VARCHAR) {comparison} {right}")
             }
         }
+    };
+    // §4.1.C Stage 1 ZERO-`events`-scan suppression guard (R5 P0-07, R5 P1-21): ALL positive and
+    // negative (`!=` / `!~`) predicates targeting ANY payload or dedicated Target key across Span,
+    // Unscoped, Resource, or Instrumentation scopes MUST evaluate FALSE when globally suppressed or
+    // side-specifically omitted via `attributes['__softprobe.omitted.*']` (including mixed `OR`).
+    if let TraceField::Span(key)
+    | TraceField::Unscoped(key)
+    | TraceField::Resource(key)
+    | TraceField::Instrumentation(key) = field
+    {
+        if let Some(guard) = payload_or_target_not_suppressed_sql_for_key(key) {
+            return format!("({guard} AND ({raw_predicate}))");
+        }
     }
+    raw_predicate
 }
 
 #[cfg(test)]
@@ -984,9 +1208,14 @@ mod tests {
         assert!(sql.contains("WHEN 'SERVER' THEN 'server'"), "{sql}");
         assert!(sql.contains("= 'server'"), "{sql}");
         let filter = sql.split("matching_traces").next().unwrap_or(sql);
+        let filter_select = filter.split("FROM traces").next().unwrap_or(filter);
         assert!(
-            !filter.contains("attributes"),
-            "kind comparison must stay on span_kind: {filter}"
+            !filter_select.contains("attributes"),
+            "kind comparison must stay on span_kind without projecting attributes: {filter_select}"
+        );
+        assert!(
+            filter.contains("attributes['sp.obs.mode']"),
+            "filter_base must enforce §5.4 3-state sp.obs.mode isolation: {filter}"
         );
     }
 
@@ -1053,9 +1282,20 @@ mod tests {
                 .expect("outer SELECT boundary after WITH block");
             let qualification_sql = &sql[..outer_pos];
             let outer_select = &sql[outer_pos..];
+            let stripped_obs_mode =
+                qualification_sql.replace(crate::sql::tempo_obs_isolation_filter_sql(), "");
             assert!(
-                !qualification_sql.contains("attributes"),
-                "qualification CTE must not project or read attributes/resource_attributes for scalar query {query}: {qualification_sql}"
+                !stripped_obs_mode.contains("attributes"),
+                "qualification CTE must not project or read non-obs-mode attributes/resource_attributes for scalar query {query}: {qualification_sql}"
+            );
+            assert!(
+                !qualification_sql.contains("http_request_body")
+                    && !qualification_sql.contains("http_response_body"),
+                "qualification CTE must not project http_*_body for scalar query {query}: {qualification_sql}"
+            );
+            assert!(
+                qualification_sql.contains("attributes['sp.obs.mode']"),
+                "qualification CTE must enforce §5.4 sp.obs.mode isolation for {query}: {qualification_sql}"
             );
             assert!(
                 !qualification_sql.contains("instrumentation_scope"),
@@ -1087,9 +1327,11 @@ mod tests {
             trace_scan_sql(windowed(&empty, Some(&span_sel), None, None, 10), None).expect("sql");
         let span_qual =
             &span_sql.as_str()[..span_sql.as_str().find("qualified_traces AS").unwrap()];
-        assert!(span_qual.contains("attributes"));
-        assert!(!span_qual.contains("resource_attributes"));
-        assert!(!span_qual.contains("instrumentation_scope"));
+        let span_qual_stripped =
+            span_qual.replace(crate::sql::tempo_obs_isolation_filter_sql(), "");
+        assert!(span_qual_stripped.contains("attributes"));
+        assert!(!span_qual_stripped.contains("resource_attributes"));
+        assert!(!span_qual_stripped.contains("instrumentation_scope"));
 
         let res_sel = crate::compat::tempo::traceql::parse_traceql(
             r#"{ resource.deployment.environment = "staging" }"#,
@@ -1168,8 +1410,9 @@ mod tests {
             trace_scan_sql(windowed(&empty, Some(&selector), None, None, 1), None).expect("sql");
         let sql = sql.as_str();
 
+        assert!(sql.contains("CASE UPPER(regexp_replace("));
         assert!(sql.contains("WHEN 'STATUS_CODE_ERROR' THEN 2"));
-        assert!(sql.contains("WHEN 'error' THEN 2"));
+        assert!(sql.contains("WHEN 'ERROR' THEN 2"));
         assert!(sql.contains(">= 2"));
     }
 
@@ -1188,8 +1431,10 @@ mod tests {
             .split("matching_traces AS")
             .next()
             .expect("filter_base section");
-        assert!(!filter_head.contains("resource_attributes"));
-        assert!(!filter_head.contains("events"));
+        let filter_head_stripped =
+            filter_head.replace(crate::sql::tempo_obs_isolation_filter_sql(), "");
+        assert!(!filter_head_stripped.contains("resource_attributes"));
+        assert!(!filter_head_stripped.contains("events"));
 
         let promo_sel = crate::compat::tempo::traceql::parse_traceql(
             r#"{ span.sp.observation.type = "llm" && span.gen_ai.request.model = "gpt-4o" && span.gen_ai.provider.name = "openai" && span.sp.user.id = "u1" && span.sp.session.id = "s1" && .gen_ai.request.model = "gpt-4o" && .gen_ai.provider.name = "openai" && .sp.user.id = "u1" && .sp.agent.id = "a1" && .sp.agent.name = "bot" && .agent.name = "bot" && resource.sp.agent.id = "a1" && resource.sp.agent.name = "bot" && resource.agent.name = "bot" }"#,
@@ -1219,8 +1464,13 @@ mod tests {
             "statusMessage tag values must read the status_message column: {status_message_vals}"
         );
         assert!(
-            !status_message_vals.contains("attributes"),
-            "statusMessage tag values must not scan attribute maps: {status_message_vals}"
+            !status_message_vals.contains("attributes['statusMessage']")
+                && !status_message_vals.contains("resource_attributes['statusMessage']"),
+            "statusMessage tag values must read status_message column rather than statusMessage attribute maps: {status_message_vals}"
+        );
+        assert!(
+            status_message_vals.contains("attributes['sp.obs.mode']"),
+            "tag values query must enforce §5.4 3-state sp.obs.mode isolation: {status_message_vals}"
         );
 
         let inst_cmp = crate::compat::tempo::traceql::parse_traceql(
@@ -1262,5 +1512,215 @@ mod tests {
         )
         .expect("lookup sql");
         assert!(!lookup_sql.as_str().contains("strlen(e.value) <= 4096"));
+    }
+
+    #[test]
+    fn observation_queries_enforce_three_state_sp_obs_mode_isolation_in_duckdb() {
+        let conn = duckdb::Connection::open_in_memory().expect("open duckdb");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE traces (
+                session_id VARCHAR NOT NULL,
+                trace_id VARCHAR NOT NULL,
+                span_id VARCHAR NOT NULL,
+                parent_span_id VARCHAR,
+                app_id VARCHAR NOT NULL,
+                organization_id VARCHAR,
+                workspace_id VARCHAR,
+                message_type VARCHAR NOT NULL,
+                span_kind VARCHAR,
+                timestamp TIMESTAMP_NS NOT NULL,
+                end_timestamp TIMESTAMP_NS,
+                attributes MAP(VARCHAR, VARCHAR),
+                resource_attributes MAP(VARCHAR, VARCHAR),
+                instrumentation_scope MAP(VARCHAR, VARCHAR),
+                links VARCHAR,
+                events VARCHAR,
+                status_code VARCHAR,
+                status_message VARCHAR,
+                http_request_method VARCHAR,
+                http_request_path VARCHAR,
+                http_request_headers VARCHAR,
+                http_request_body VARCHAR,
+                http_response_status_code INTEGER,
+                http_response_headers VARCHAR,
+                http_response_body VARCHAR,
+                observation_type VARCHAR,
+                model_name VARCHAR,
+                model_provider VARCHAR,
+                user_id VARCHAR,
+                input_tokens BIGINT,
+                output_tokens BIGINT,
+                total_tokens BIGINT,
+                total_cost DOUBLE,
+                session_attr_id VARCHAR,
+                service_name VARCHAR,
+                agent_id VARCHAR,
+                agent_name VARCHAR,
+                record_category VARCHAR
+            );
+            -- 1) Pure observation span (record_category NULL, sp.obs.mode absent) -> VISIBLE
+            INSERT INTO traces VALUES (
+                'sess-1', '11111111111111111111111111111111', 'sp-pure-obs', NULL, 'svc-a', NULL, 'ws-1',
+                'GET /ok', 'Server', TIMESTAMP '2026-12-19 00:00:01', TIMESTAMP '2026-12-19 00:00:02',
+                MAP {}, MAP {'service.name': 'svc-a'}, MAP {}, '[]', '[]', 'OK', 'ok-msg',
+                'GET', '/ok', NULL, NULL, 200, NULL, NULL,
+                'span', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'svc-a', NULL, NULL, NULL
+            );
+            -- 2) Legacy recording span (record_category set, sp.obs.mode absent) -> VISIBLE
+            INSERT INTO traces VALUES (
+                'sess-1', '11111111111111111111111111111111', 'sp-legacy-null', NULL, 'svc-a', NULL, 'ws-1',
+                'GET /legacy1', 'Server', TIMESTAMP '2026-12-19 00:00:03', TIMESTAMP '2026-12-19 00:00:04',
+                MAP {}, MAP {'service.name': 'svc-a'}, MAP {}, '[]', '[]', 'OK', 'legacy-null-msg',
+                'GET', '/legacy1', NULL, NULL, 200, NULL, NULL,
+                'span', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'svc-a', NULL, NULL, 'Servlet'
+            );
+            -- 3) Legacy recording span (sp.obs.mode = 'legacy') -> VISIBLE
+            INSERT INTO traces VALUES (
+                'sess-1', '11111111111111111111111111111111', 'sp-legacy-explicit', NULL, 'svc-a', NULL, 'ws-1',
+                'GET /legacy2', 'Server', TIMESTAMP '2026-12-19 00:00:05', TIMESTAMP '2026-12-19 00:00:06',
+                MAP {'sp.obs.mode': 'legacy'}, MAP {'service.name': 'svc-a'}, MAP {}, '[]', '[]', 'OK', 'legacy-explicit-msg',
+                'GET', '/legacy2', NULL, NULL, 200, NULL, NULL,
+                'span', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'svc-a', NULL, NULL, 'Servlet'
+            );
+            -- 4) Phase 2 direct_obs recording row -> MUST BE EXCLUDED (SB-P0-01)
+            INSERT INTO traces VALUES (
+                'sess-1', '11111111111111111111111111111111', 'sp-direct-obs', NULL, 'svc-a', NULL, 'ws-1',
+                'GET /direct', 'Server', TIMESTAMP '2026-12-19 00:00:07', TIMESTAMP '2026-12-19 00:00:08',
+                MAP {'sp.obs.mode': 'direct_obs'}, MAP {'service.name': 'svc-a'}, MAP {}, '[]', '[]', 'OK', 'direct-obs-msg',
+                'GET', '/direct', NULL, NULL, 200, NULL, NULL,
+                'span', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'svc-a', NULL, NULL, 'Servlet'
+            );
+            -- 5) Phase 2 obs_disabled recording row -> MUST BE EXCLUDED (SB-P0-01)
+            INSERT INTO traces VALUES (
+                'sess-1', '11111111111111111111111111111111', 'sp-obs-disabled', NULL, 'svc-a', NULL, 'ws-1',
+                'GET /disabled', 'Server', TIMESTAMP '2026-12-19 00:00:09', TIMESTAMP '2026-12-19 00:00:10',
+                MAP {'sp.obs.mode': 'obs_disabled'}, MAP {'service.name': 'svc-a'}, MAP {}, '[]', '[]', 'OK', 'obs-disabled-msg',
+                'GET', '/disabled', NULL, NULL, 200, NULL, NULL,
+                'span', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'svc-a', NULL, NULL, 'Servlet'
+            );
+            -- 6) Invalid/unknown sp.obs.mode -> MUST BE EXCLUDED fail-closed
+            INSERT INTO traces VALUES (
+                'sess-1', '11111111111111111111111111111111', 'sp-unknown-mode', NULL, 'svc-a', NULL, 'ws-1',
+                'GET /unknown', 'Server', TIMESTAMP '2026-12-19 00:00:11', TIMESTAMP '2026-12-19 00:00:12',
+                MAP {'sp.obs.mode': 'LEGACY'}, MAP {'service.name': 'svc-a'}, MAP {}, '[]', '[]', 'OK', 'unknown-msg',
+                'GET', '/unknown', NULL, NULL, 200, NULL, NULL,
+                'span', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'svc-a', NULL, NULL, 'Servlet'
+            );
+            "#,
+        )
+        .expect("seed traces");
+
+        let start_ns = chrono::DateTime::parse_from_rfc3339("2026-12-19T00:00:00Z")
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let end_ns = chrono::DateTime::parse_from_rfc3339("2026-12-19T00:01:00Z")
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let empty = BTreeMap::new();
+        let expected_spans = vec!["sp-pure-obs", "sp-legacy-null", "sp-legacy-explicit"];
+
+        // 1) Tempo unfiltered search scan
+        let search_sql = trace_scan_sql(
+            TraceScanParams {
+                tags: &empty,
+                selector: None,
+                min_duration_ns: None,
+                max_duration_ns: None,
+                start_ns: Some(start_ns),
+                end_ns: Some(end_ns),
+                limit: 20,
+            },
+            None,
+        )
+        .expect("search sql");
+        let mut stmt = conn.prepare(search_sql.as_str()).expect("prep search");
+        let got_search: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .expect("query search")
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(got_search, expected_spans);
+
+        // 2) Tempo trace lookup by ID (trace_id = Some) MUST ALSO enforce isolation!
+        let lookup_sql = trace_scan_sql(
+            TraceScanParams {
+                tags: &empty,
+                selector: None,
+                min_duration_ns: None,
+                max_duration_ns: None,
+                start_ns: Some(start_ns),
+                end_ns: Some(end_ns),
+                limit: 20,
+            },
+            Some("11111111111111111111111111111111"),
+        )
+        .expect("lookup sql");
+        let mut stmt = conn.prepare(lookup_sql.as_str()).expect("prep lookup");
+        let got_lookup: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .expect("query lookup")
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(got_lookup, expected_spans);
+
+        // 3) Tempo tag_values MUST NOT expose status_message from direct_obs / obs_disabled rows!
+        let tv_sql = tag_values_sql("statusMessage", Some(start_ns), Some(end_ns), 50)
+            .expect("tag_values sql");
+        let mut stmt = conn.prepare(tv_sql.as_str()).expect("prep tv");
+        let got_tv: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .expect("query tv")
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            got_tv,
+            vec!["legacy-explicit-msg", "legacy-null-msg", "ok-msg"]
+        );
+
+        // 4) Telemetry details_spans MUST enforce 3-state isolation
+        let details = crate::sql::telemetry::compile_details_sql(
+            &crate::sql::telemetry::TelemetryDetailsTarget {
+                kind: "trace".to_string(),
+                id: "11111111111111111111111111111111".to_string(),
+            },
+            &crate::sql::telemetry::TelemetryTimeRange {
+                from: "2026-12-19T00:00:00Z".to_string(),
+                to: "2026-12-19T00:01:00Z".to_string(),
+            },
+            50,
+        )
+        .expect("details sql");
+        let mut stmt = conn.prepare(&details.spans).expect("prep details");
+        let got_details: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(2))
+            .expect("query details")
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(got_details, expected_spans);
+
+        // 5) Telemetry trace search MUST count only the 3 visible spans
+        let trace_search = crate::sql::telemetry::compile_search_sql(
+            &crate::sql::telemetry::TelemetrySearchRequest {
+                version: 1,
+                scope: crate::sql::telemetry::TelemetrySearchScope::Traces,
+                time_range: Some(crate::sql::telemetry::TelemetryTimeRange {
+                    from: "2026-12-19T00:00:00Z".to_string(),
+                    to: "2026-12-19T00:01:00Z".to_string(),
+                }),
+                filter: None,
+                columns: vec![],
+                sort: vec![],
+                limit: Some(20),
+                cursor: None,
+            },
+        )
+        .expect("trace search sql");
+        let span_count: i64 = conn
+            .query_row(&trace_search, [], |r| r.get(6))
+            .expect("query trace search");
+        assert_eq!(span_count, 3);
     }
 }

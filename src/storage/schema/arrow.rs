@@ -308,6 +308,7 @@ const TRACES_BASE_FIELDS: &[&str] = &[
     "http_response_status_code",
     "http_response_headers",
     "http_response_body",
+    "ingest_provenance",
 ];
 
 const LOGS_BASE_FIELDS: &[&str] = &[
@@ -399,7 +400,6 @@ fn build_promoted_columns_for_spans(
                     .map(|span| {
                         span.attributes
                             .get(&reserved_key)
-                            .or_else(|| span.attributes.get("service_name"))
                             .map(|s| s.trim())
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned)
@@ -412,6 +412,8 @@ fn build_promoted_columns_for_spans(
                     .collect()
             }
             _ => {
+                // Disable same-name user attribute fallback (§4.1.A Step 5): promoted columns
+                // come strictly from canonical Step 5 promotion extraction (`__softprobe.promoted.*`).
                 let reserved_key = format!(
                     "{}{}",
                     crate::models::span::RESERVED_PROMOTED_ATTRIBUTE_PREFIX,
@@ -419,12 +421,7 @@ fn build_promoted_columns_for_spans(
                 );
                 spans
                     .iter()
-                    .map(|span| {
-                        span.attributes
-                            .get(&reserved_key)
-                            .or_else(|| span.attributes.get(field_name.as_str()))
-                            .cloned()
-                    })
+                    .map(|span| span.attributes.get(&reserved_key).cloned())
                     .collect()
             }
         };
@@ -459,12 +456,7 @@ fn build_promoted_columns_from_attribute_maps_with_overrides(
                 field_name
             );
             maps.iter()
-                .map(|attrs| {
-                    attrs
-                        .get(&reserved_key)
-                        .or_else(|| attrs.get(field_name.as_str()))
-                        .cloned()
-                })
+                .map(|attrs| attrs.get(&reserved_key).cloned())
                 .collect::<Vec<_>>()
         };
         promoted_arrays.push(promoted_array_from_values(field, values));
@@ -636,18 +628,36 @@ fn spans_to_record_batch_inner(
             .collect::<Vec<_>>(),
     ));
 
-    // Build attributes (direct VariantArray for Parquet ingest, or JSON Utf8 otherwise)
+    // Build attributes (direct VariantArray for Parquet ingest, or JSON Utf8 otherwise).
+    // Always preserve & auto-derive trusted `__softprobe.omitted.*` Event-omission flags inside
+    // `traces.attributes` so TraceQL predicates enforce Event-level omission with ZERO `events` scan
+    // (R5 P0-07, R5 P1-21), while stripping all other internal `__softprobe.*` carriers.
+    let persisted_span_attrs: Vec<HashMap<String, String>> = spans
+        .iter()
+        .map(|s| {
+            let mut map: HashMap<String, String> = s
+                .attributes
+                .iter()
+                .filter(|(key, _)| !key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for key in crate::models::span::compute_event_omission_flags(&s.events) {
+                map.insert(key.to_string(), "true".to_string());
+            }
+            map
+        })
+        .collect();
     let attributes_array = if direct_variant {
         let (variant_field, array) = build_span_attributes_variant_array(
-            spans.iter().map(|s| &s.attributes),
+            persisted_span_attrs.iter(),
             spans.len(),
             "attributes",
-            true,
+            false,
         );
         schema_fields[attributes_idx] = variant_field;
         array
     } else {
-        build_span_attributes_array(spans, &attributes_field)?
+        build_string_metadata_array(persisted_span_attrs.iter(), &attributes_field)?
     };
 
     let resource_attributes_idx = schema
@@ -692,17 +702,18 @@ fn spans_to_record_batch_inner(
     );
     let links_array = build_reserved_metadata_array(spans, "__softprobe.links", &links_field)?;
 
-    // Events are nested payload values. Serialize once to JSON text for the
-    // Parquet staging file; the traces ingest projection casts this field to
-    // DuckDB JSON before it enters DuckLake.
+    // Events are nested payload values. Decode each stored attribute value once (rehydrating
+    // structured OTLP values while keeping escaped native strings opaque) before JSON staging.
     let events_array: ArrayRef = Arc::new(StringArray::from(
         spans
             .iter()
-            .map(|span| serde_json::to_string(&span.events))
-            .collect::<std::result::Result<Vec<_>, _>>()?,
+            .map(|span| encode_span_events_json(&span.events))
+            .collect::<Result<Vec<_>>>()?,
     ));
 
-    // HTTP body fields (extracted from span events by extract_http_data_from_events())
+    // Physical HTTP model fields are already plain decoded text (decoded once during Step 4
+    // observation normalization or AuthorizedRecording event extraction); NEVER decode a second time
+    // or literal values starting with `\u{001e}j:` / `\u{001e}s:` would be corrupted (R2 P1-07).
     let http_request_methods: ArrayRef = Arc::new(StringArray::from(
         spans
             .iter()
@@ -749,6 +760,14 @@ fn spans_to_record_batch_inner(
         spans
             .iter()
             .map(|s| s.http_response_body.as_deref())
+            .collect::<Vec<_>>(),
+    ));
+
+    // Infrastructure-owned physical provenance column — never sourced from caller attributes.
+    let ingest_provenances: ArrayRef = Arc::new(StringArray::from(
+        spans
+            .iter()
+            .map(|s| s.ingest_provenance.as_str())
             .collect::<Vec<_>>(),
     ));
 
@@ -813,6 +832,7 @@ fn spans_to_record_batch_inner(
         http_response_status_codes,
         http_response_headers,
         http_response_bodies,
+        ingest_provenances,
     ];
     all_arrays.extend(promoted_arrays);
 
@@ -823,26 +843,6 @@ fn spans_to_record_batch_inner(
         record_batch.num_rows()
     );
     Ok(record_batch)
-}
-
-/// Build attributes MAP array for spans (reserved internal carriers excluded).
-fn build_span_attributes_array(
-    spans: &[Span],
-    attributes_field: &arrow::datatypes::FieldRef,
-) -> Result<ArrayRef> {
-    // Internal carriers live in dedicated columns; keep them out of the
-    // user-facing attributes MAP.
-    let filtered: Vec<HashMap<String, String>> = spans
-        .iter()
-        .map(|s| {
-            s.attributes
-                .iter()
-                .filter(|(key, _)| !key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX))
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect()
-        })
-        .collect();
-    build_string_metadata_array(filtered.iter(), attributes_field)
 }
 
 fn variant_number<'m, 'v>(n: &serde_json::Number) -> Variant<'m, 'v> {
@@ -918,6 +918,30 @@ fn insert_json_value_into_object<S: BuilderSpecificState>(
     }
 }
 
+fn encode_span_events_json(events: &[crate::models::SpanEvent]) -> Result<String> {
+    let encoded: Vec<Value> = events
+        .iter()
+        .map(|ev| {
+            let attrs: serde_json::Map<String, Value> = ev
+                .attributes
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        crate::storage::schema::attribute_map::typed_json_value(v),
+                    )
+                })
+                .collect();
+            serde_json::json!({
+                "name": ev.name,
+                "timestamp": ev.timestamp,
+                "attributes": Value::Object(attrs),
+            })
+        })
+        .collect();
+    Ok(serde_json::to_string(&encoded)?)
+}
+
 fn build_span_attributes_variant_array<'a, I>(
     maps: I,
     row_capacity: usize,
@@ -931,16 +955,22 @@ where
     for map in maps {
         let mut obj = builder.new_object();
         for (key, value) in map {
-            if filter_reserved && key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX) {
+            if filter_reserved
+                && key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX)
+                && !crate::models::span::is_persisted_omission_attribute(key)
+            {
                 continue;
             }
-            if let Some(payload) = crate::models::strip_nested_json_prefix(value) {
-                match serde_json::from_str::<Value>(payload) {
-                    Ok(parsed) => insert_json_value_into_object(&mut obj, key, &parsed),
-                    Err(_) => obj.insert(key.as_str(), value.as_str()),
+            match crate::models::decode_stored_attr(value) {
+                crate::models::DecodedStoredAttr::StructuredJson(payload) => {
+                    match serde_json::from_str::<Value>(payload) {
+                        Ok(parsed) => insert_json_value_into_object(&mut obj, key, &parsed),
+                        Err(_) => obj.insert(key.as_str(), payload),
+                    }
                 }
-            } else {
-                obj.insert(key.as_str(), value.as_str());
+                crate::models::DecodedStoredAttr::String(plain) => {
+                    obj.insert(key.as_str(), plain);
+                }
             }
         }
         obj.finish();
@@ -1202,6 +1232,7 @@ mod tests {
             http_response_status_code: None,
             http_response_headers: None,
             http_response_body: None,
+            ingest_provenance: crate::payload_policy::IngestProvenance::Observation,
         }
     }
 
@@ -1419,8 +1450,15 @@ mod tests {
             .insert("__softprobe.links".into(), r#"[{"traceId":"abc"}]"#.into());
         span.attributes.insert(
             "gen_ai.usage".into(),
-            r#"sp.json:{"input_tokens":42,"ok":true,"tags":["a",1]}"#.into(),
+            format!(
+                r#"{}{{"input_tokens":42,"ok":true,"tags":["a",1]}}"#,
+                crate::models::NESTED_JSON_PREFIX
+            ),
         );
+        span.attributes
+            .insert("opaque.dot".into(), "sp.json:hello".into());
+        span.attributes
+            .insert("opaque.dash".into(), "sp-json:hello".into());
 
         let schema = crate::storage::schema::tables::TraceTable::schema();
         let json_batch = spans_to_record_batch(&[span.clone()], &schema).unwrap();

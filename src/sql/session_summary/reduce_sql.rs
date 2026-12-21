@@ -106,6 +106,10 @@ pub fn compile_session_summary_aggregate_sql_for_workspace(
                 .replace("{{from_table}}", from_table)
                 .replace("{{where_prefix}}", &where_prefix)
                 .replace("{{timestamp_filter}}", bound)
+                .replace(
+                    "{{obs_isolation_filter}}",
+                    crate::sql::observation_visible_base_sql(),
+                )
                 .replace("{{usage_leaf_ctes}}", &usage_leaf_ctes)
                 .replace("{{observation_type}}", observation_type)
                 .replace("{{input_tokens}}", input_tokens)
@@ -271,8 +275,14 @@ mod tests {
         assert!(sql.contains("SUM(input_tokens)"));
         assert!(sql.contains("SUM(total_cost)"));
         let lower = sql.to_lowercase();
-        assert!(!lower.contains("attributes"), "{sql}");
-        assert!(!lower.contains("resource_attributes"), "{sql}");
+        let isolation_lower = crate::sql::observation_visible_base_sql().to_lowercase();
+        assert!(lower.contains(&isolation_lower), "{sql}");
+        let stripped = lower.replace(&isolation_lower, "");
+        assert!(!stripped.contains("attributes"), "{sql}");
+        assert!(!stripped.contains("resource_attributes"), "{sql}");
+        assert!(!lower.contains("events"), "{sql}");
+        assert!(!lower.contains("http_request_body"), "{sql}");
+        assert!(!lower.contains("http_response_body"), "{sql}");
         assert!(!sql.contains("SELECT *"));
         for banned in [sp::AGENT_NAME, sp::USER_ID, enduser::ID, sp::COST_TOTAL] {
             assert!(
@@ -367,26 +377,26 @@ mod tests {
             "INSERT INTO traces (
                session_id, trace_id, span_id, parent_span_id, app_id, message_type,
                timestamp, end_timestamp, status_code, observation_type,
-               input_tokens, output_tokens, total_tokens, total_cost, user_id, model_name
+               input_tokens, output_tokens, total_tokens, total_cost, user_id, model_name, ingest_provenance
              ) VALUES
              ('s_otel', 'tr_1', 'sp_agent', NULL, 'travel-agent', 'concierge',
               TIMESTAMP_NS '2024-01-01 10:00:00', TIMESTAMP_NS '2024-01-01 10:00:05', 'OK', 'agent',
-              25854, 2447, 29000, 0.05, 'u_1', NULL),
+              25854, 2447, 29000, 0.05, 'u_1', NULL, 'OBSERVATION'),
              ('s_otel', 'tr_1', 'sp_gen', 'sp_agent', 'travel-agent', 'chat',
               TIMESTAMP_NS '2024-01-01 10:00:01', TIMESTAMP_NS '2024-01-01 10:00:04', 'OK', 'generation',
-              25854, 2447, 29000, 0.05, NULL, 'gemini-2.5-flash'),
+              25854, 2447, 29000, 0.05, NULL, 'gemini-2.5-flash', 'OBSERVATION'),
              ('s_otel', 'tr_1', 'sp_tool', 'sp_agent', 'travel-agent', 'execute_tool',
               TIMESTAMP_NS '2024-01-01 10:00:02', TIMESTAMP_NS '2024-01-01 10:00:03', 'OK', 'tool',
-              NULL, NULL, NULL, NULL, NULL, NULL),
+              NULL, NULL, NULL, NULL, NULL, NULL, 'OBSERVATION'),
              ('s_otel', 'tr_1', 'sp_body', 'sp_tool', 'travel-agent', 'softprobe.http.body.capture',
               TIMESTAMP_NS '2024-01-01 10:00:03', TIMESTAMP_NS '2024-01-01 10:00:06', 'OK', 'http_body',
-              NULL, NULL, NULL, NULL, NULL, NULL),
+              NULL, NULL, NULL, NULL, NULL, NULL, 'OBSERVATION'),
              ('s_cyc', 'tr_c', 'c1', 'c2', 'app', 'agent',
               TIMESTAMP_NS '2024-01-01 10:00:00', NULL, 'OK', 'agent',
-              NULL, NULL, NULL, NULL, NULL, NULL),
+              NULL, NULL, NULL, NULL, NULL, NULL, 'OBSERVATION'),
              ('s_cyc', 'tr_c', 'c2', 'c1', 'app', 'chat',
               TIMESTAMP_NS '2024-01-01 10:00:01', NULL, 'OK', 'generation',
-              40, 10, NULL, NULL, NULL, 'gpt-4o');",
+              40, 10, NULL, NULL, NULL, 'gpt-4o', 'OBSERVATION');",
         )
         .expect("insert");
 

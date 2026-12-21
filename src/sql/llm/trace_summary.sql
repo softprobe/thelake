@@ -17,6 +17,7 @@ WITH raw_spans AS MATERIALIZED (
     FROM traces
     WHERE {{identity_sql}}
       AND {{timestamp_filter}}
+      AND {{obs_isolation_filter}}
 ),
 {{usage_leaf_ctes}}
 SELECT

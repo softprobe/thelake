@@ -10,8 +10,9 @@ pub mod score_config;
 pub mod span;
 
 pub use any_value::{
-    any_value_to_json, any_value_to_stored_string, key_values_to_map, strip_nested_json_prefix,
-    NESTED_JSON_PREFIX,
+    any_value_to_json, any_value_to_stored_string, decode_stored_attr, decode_stored_text,
+    encode_native_stored_string, key_values_to_map, strip_nested_json_prefix, DecodedStoredAttr,
+    ESCAPED_STRING_PREFIX, NESTED_JSON_PREFIX,
 };
 pub use event_time::{from_ns, partition_day_from_event_time, to_ns};
 pub use log::Log;

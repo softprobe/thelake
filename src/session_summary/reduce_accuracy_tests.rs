@@ -145,9 +145,18 @@ fn run_reduce(conn: &Connection, session_ids: &[&str], from_secs: i64, to_secs: 
     let from = Utc.timestamp_opt(from_secs, 0).unwrap();
     let to = Utc.timestamp_opt(to_secs, 0).unwrap();
     let sql = compile_session_summary_reduce_sql("traces", &ids, from, to).expect("sql");
+    let lower = sql.to_lowercase();
+    let stripped = lower.replace(
+        &crate::sql::observation_visible_base_sql().to_lowercase(),
+        "",
+    );
     assert!(
-        !sql.to_lowercase().contains("attributes"),
-        "reduce SQL must not touch attributes"
+        !stripped.contains("attributes"),
+        "reduce SQL must not touch attributes outside unified §1.2 isObservationVisible isolation: {sql}"
+    );
+    assert!(
+        !lower.contains("events"),
+        "reduce SQL must never read events: {sql}"
     );
     let mut stmt = conn.prepare(&sql).expect("prepare");
     stmt.query_map([], |row| {
@@ -965,4 +974,49 @@ fn generation_message_type_without_auth_agent_stays_null() {
             model_name: Some("m".into()),
         },
     );
+}
+
+#[test]
+fn reduce_enforces_three_state_sp_obs_mode_isolation() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(include_str!("test_traces_with_bag_fixture.sql"))
+        .expect("create");
+    let day = Utc
+        .timestamp_opt(100, 0)
+        .unwrap()
+        .date_naive()
+        .format("%Y-%m-%d")
+        .to_string();
+
+    for (sid, bag) in [
+        ("ses-obs", "JSON '{}'::VARIANT"),
+        (
+            "ses-legacy",
+            "JSON '{\"sp.obs.mode\": \"legacy\"}'::VARIANT",
+        ),
+        (
+            "ses-direct",
+            "JSON '{\"sp.obs.mode\": \"direct_obs\"}'::VARIANT",
+        ),
+        (
+            "ses-disabled",
+            "JSON '{\"sp.obs.mode\": \"obs_disabled\"}'::VARIANT",
+        ),
+    ] {
+        let sql = include_str!("test_traces_bag_insert.sql")
+            .replace("'bag-only'", &format!("'{sid}'"))
+            .replace("{{day}}", &day)
+            .replace("{{bag}}", bag);
+        conn.execute_batch(&sql).expect("insert");
+    }
+
+    let rows = run_reduce(
+        &conn,
+        &["ses-obs", "ses-legacy", "ses-direct", "ses-disabled"],
+        0,
+        1000,
+    );
+    let mut ids: Vec<&str> = rows.iter().map(|r| r.session_id.as_str()).collect();
+    ids.sort();
+    assert_eq!(ids, vec!["ses-legacy", "ses-obs"]);
 }

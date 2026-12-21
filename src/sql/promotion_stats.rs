@@ -144,10 +144,10 @@ mod tests {
         conn.execute_batch(crate::sql::schema::LOGS_DDL)
             .expect("create logs");
         conn.execute_batch(
-            "INSERT INTO traces (session_id, trace_id, span_id, app_id, message_type, timestamp, attributes, resource_attributes) \
+            "INSERT INTO traces (session_id, trace_id, span_id, app_id, message_type, timestamp, attributes, resource_attributes, ingest_provenance) \
              VALUES ('s1', 't1', 'sp1', 'app', 'INTERNAL', '2026-12-05T10:00:00.000000000Z'::TIMESTAMP_NS, \
                      {'tenant.tier': 'enterprise', 'retry.count': '3', 'is.vip': 'true'}::VARIANT, \
-                     {'o''reilly.env': 'prod'}::VARIANT); \
+                     {'o''reilly.env': 'prod'}::VARIANT, 'OBSERVATION'); \
              INSERT INTO logs (timestamp, severity_number, severity_text, body, attributes, resource_attributes) \
              VALUES ('2026-12-05T10:00:00.000000000Z'::TIMESTAMP_NS, 9, 'INFO', 'hello', \
                      {'mcp.tool.name': 'search'}::VARIANT, {'deploy.env': 'staging'}::VARIANT);",

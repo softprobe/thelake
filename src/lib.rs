@@ -1,5 +1,7 @@
 // Re-export key modules for testing
 #[cfg(test)]
+mod protocol_v1_tests;
+#[cfg(test)]
 mod test_support;
 
 pub mod api;
@@ -15,6 +17,7 @@ pub mod grpc_otlp;
 pub mod ingest;
 pub(crate) mod metadata;
 pub mod models;
+pub mod payload_policy;
 pub mod promotion;
 pub mod promotion_recommendations;
 pub mod query;

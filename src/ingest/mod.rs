@@ -5,6 +5,7 @@
 
 mod coalesce;
 pub mod correlation;
+pub mod normalize;
 pub mod post_commit;
 
 pub use post_commit::{CommitWrite, PostCommitHooks, SpanCommitHook};
@@ -36,9 +37,9 @@ pub struct IngestEngine {
 
 /// Bound a DuckLake write so a hung INSERT cannot stall the coalesce worker forever.
 /// `timeout_secs == 0` disables the wall clock (tests / explicit opt-out).
-pub(crate) async fn ducklake_write_with_timeout<F>(timeout_secs: u64, fut: F) -> Result<()>
+pub(crate) async fn ducklake_write_with_timeout<T, F>(timeout_secs: u64, fut: F) -> Result<T>
 where
-    F: Future<Output = Result<()>>,
+    F: Future<Output = Result<T>>,
 {
     let secs = resolve_write_timeout_seconds(timeout_secs);
     if secs == 0 {
@@ -159,27 +160,98 @@ impl IngestEngine {
                     let tenant = tenant.clone();
                     let post_commit = post_commit.clone();
                     Box::pin(async move {
+                        let mut batches = batches;
                         let rows: u64 = batches.iter().map(|b| b.len() as u64).sum();
-                        // Prepare before the storage commit because the commit consumes batches.
-                        let pending_writes = post_commit.prepare(&batches);
                         let manifests = resolver
                             .load_active_telemetry_columns_manifests_for_scope(w.metadata_schema())
                             .await?;
-                        let commit_started = std::time::Instant::now();
+                        // Step 5 BEFORE Step 7 (§4.1.A, P0-02): extract canonical promotions first
+                        // so promoted replay evidence (`record_replay_id`, numeric `record_environment`)
+                        // is visible to `isObservationVisible` inside `tag_index` & `session_summary_dirty`.
+                        let columns =
+                            crate::storage::ducklake::DuckLakeWriter::telemetry_columns_for_table(
+                                &manifests,
+                                crate::promotion::TelemetryTable::Traces,
+                            );
+                        for batch in &mut batches {
+                            crate::storage::ducklake::DuckLakeWriter::apply_span_promotions(
+                                batch, &columns,
+                            )?;
+                        }
+                        let has_browser = batches
+                            .iter()
+                            .flatten()
+                            .any(crate::storage::ducklake::DuckLakeWriter::is_browser_span);
+                        if !has_browser {
+                            // Step 7: prepare derived writes in memory ONLY (0 PG writes & 0 quota/throttle mutations before commit).
+                            let pending_writes = post_commit.prepare(&batches);
+                            let commit_started = std::time::Instant::now();
+                            // Step 8: persist DuckLake Parquet, then invoke PostCommitHooks ONLY on commit success.
+                            let r = ducklake_write_with_timeout(
+                                write_timeout_seconds,
+                                w.write_promoted_span_batches(&columns, batches),
+                            )
+                            .await;
+                            maybe_after_traces_commit(
+                                r.is_ok(),
+                                &tenant,
+                                rows,
+                                true,
+                                commit_started.elapsed(),
+                                pending_writes,
+                            )
+                            .await;
+                            return r;
+                        }
+
+                        // R11 P1-04 + R12 P1-02/P1-03: Commit idempotent browser spans first,
+                        // preparing PostCommitHooks strictly BEFORE DuckLake COMMIT on only the
+                        // accepted non-duplicate rows and binding post-commit publication to the
+                        // owned commit task so a caller timeout can never drop hooks for a late
+                        // commit.
+                        let (browser_spans, other_spans): (Vec<Span>, Vec<Span>) = batches
+                            .into_iter()
+                            .flatten()
+                            .partition(crate::storage::ducklake::DuckLakeWriter::is_browser_span);
+                        let browser_started = std::time::Instant::now();
+                        let browser_hooks_handle = ducklake_write_with_timeout(
+                            write_timeout_seconds,
+                            w.write_browser_spans_with_hooks(
+                                &columns,
+                                browser_spans,
+                                post_commit.clone(),
+                                tenant.clone(),
+                                browser_started,
+                            ),
+                        )
+                        .await?;
+                        if other_spans.is_empty() {
+                            if let Some(handle) = browser_hooks_handle {
+                                let _ = handle.await;
+                            }
+                            return Ok(());
+                        }
+                        let other_rows = other_spans.len() as u64;
+                        let other_batches = vec![other_spans];
+                        let pending_other_writes = post_commit.prepare(&other_batches);
+                        let other_started = std::time::Instant::now();
                         let r = ducklake_write_with_timeout(
                             write_timeout_seconds,
-                            w.write_span_batches(&manifests, batches),
+                            w.write_non_browser_span_batches(&columns, other_batches),
                         )
                         .await;
                         maybe_after_traces_commit(
                             r.is_ok(),
                             &tenant,
-                            rows,
+                            other_rows,
                             true,
-                            commit_started.elapsed(),
-                            pending_writes,
+                            other_started.elapsed(),
+                            pending_other_writes,
                         )
                         .await;
+                        if let Some(handle) = browser_hooks_handle {
+                            let _ = handle.await;
+                        }
                         r
                     })
                 }),

@@ -136,7 +136,17 @@ impl DirectCatalogRegistrar {
         )
         .await?;
         let result = write.await;
-        lock.commit().await?;
+        if let Err(err) = lock.commit().await {
+            if result.is_ok() {
+                tracing::warn!(
+                    schema = %schema,
+                    error = %err,
+                    "browser span write committed to DuckLake, but releasing PG advisory-lock transaction failed"
+                );
+            } else {
+                return result;
+            }
+        }
         result
     }
 
@@ -678,7 +688,14 @@ impl DirectCatalogRegistrar {
             ],
         )
         .await
-        .context("direct catalog atomic commit CTE failed")?;
+        .map_err(|err| {
+            let detail = err
+                .as_db_error()
+                .map(|db| format!("{}: {}", db.code().code(), db.message()))
+                .unwrap_or_else(|| err.to_string());
+            anyhow::Error::new(err)
+                .context(format!("direct catalog atomic commit CTE failed: {detail}"))
+        })?;
 
         // RTT 3: Commit and release pg_advisory_xact_lock.
         tx.commit().await.context("direct catalog COMMIT failed")?;
@@ -1510,6 +1527,50 @@ mod tests {
         );
         let after_fallback = dump_catalog_tables(&registrar.pool, &schema_b).await;
         assert_eq!(after_fallback, before_fallback);
+    }
+
+    /// Codex R3 NEW P1-16: Wrapping a `tokio_postgres::Error` during `insert_data_file` / commit
+    /// CTE MUST preserve the typed PostgreSQL error in the `anyhow::Error` chain so retryable
+    /// SQLSTATEs (`23505`, `40P01`, `40001`) remain classified as retryable while surfacing `db.message()`.
+    #[tokio::test]
+    async fn codex_r3_p1_16_insert_data_file_error_preserves_retryable_sqlstate_source() {
+        let cfg = crate::config::Config::default();
+        let dsn = &cfg.ducklake.metadata_path;
+        let (client, connection) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
+            .await
+            .expect("connect local pg");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+
+        for (sqlstate, expect_retryable) in [
+            ("23505", true),
+            ("40P01", true),
+            ("40001", true),
+            ("P0001", false),
+        ] {
+            let pg_err = client
+                .batch_execute(&format!(
+                    "DO $$ BEGIN RAISE EXCEPTION 'sim_{sqlstate}' USING ERRCODE = '{sqlstate}'; END $$;"
+                ))
+                .await
+                .expect_err("expected raised PG error");
+            let detail = pg_err
+                .as_db_error()
+                .map(|db| format!("{}: {}", db.code().code(), db.message()))
+                .unwrap_or_else(|| pg_err.to_string());
+            let wrapped = anyhow::Error::new(pg_err)
+                .context(format!("direct catalog atomic commit CTE failed: {detail}"));
+            assert!(
+                format!("{wrapped:#}").contains(&format!("sim_{sqlstate}")),
+                "wrapped error must surface db.message() for {sqlstate}: {wrapped:#}"
+            );
+            assert_eq!(
+                is_retryable_catalog_conflict(&wrapped),
+                expect_retryable,
+                "is_retryable_catalog_conflict mismatch for SQLSTATE {sqlstate}"
+            );
+        }
     }
 
     #[tokio::test]

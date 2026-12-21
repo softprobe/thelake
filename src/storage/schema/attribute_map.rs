@@ -154,15 +154,14 @@ pub fn encode_attributes_json(map: &HashMap<String, String>) -> String {
     Value::Object(obj).to_string()
 }
 
-fn typed_json_value(value: &str) -> Value {
-    if let Some(payload) = crate::models::strip_nested_json_prefix(value) {
-        match serde_json::from_str::<Value>(payload) {
-            Ok(parsed @ (Value::Object(_) | Value::Array(_))) => return parsed,
-            Ok(other) => return other,
-            Err(_) => return Value::String(value.to_string()),
+pub(crate) fn typed_json_value(value: &str) -> Value {
+    match crate::models::decode_stored_attr(value) {
+        crate::models::DecodedStoredAttr::StructuredJson(payload) => {
+            serde_json::from_str::<Value>(payload)
+                .unwrap_or_else(|_| Value::String(payload.to_string()))
         }
+        crate::models::DecodedStoredAttr::String(plain) => Value::String(plain.to_string()),
     }
-    Value::String(value.to_string())
 }
 
 #[cfg(test)]
@@ -232,15 +231,20 @@ mod tests {
 
     #[test]
     fn encode_attributes_json_rehydrates_only_tagged_nested() {
+        let p = crate::models::NESTED_JSON_PREFIX;
         let mut map = HashMap::new();
-        map.insert("tags".into(), r#"sp.json:["a",1]"#.into());
-        map.insert("meta".into(), r#"sp.json:{"k":false}"#.into());
+        map.insert("tags".into(), format!(r#"{p}["a",1]"#));
+        map.insert("meta".into(), format!(r#"{p}{{"k":false}}"#));
         map.insert("plain".into(), "hello".into());
         map.insert("looks_like_json".into(), r#"{"a":1}"#.into());
+        map.insert("opaque_dot".into(), "sp.json:hello".into());
+        map.insert("opaque_dash".into(), "sp-json:hello".into());
         let json: Value = serde_json::from_str(&encode_attributes_json(&map)).unwrap();
         assert_eq!(json["tags"], serde_json::json!(["a", 1]));
         assert_eq!(json["meta"], serde_json::json!({"k": false}));
         assert_eq!(json["plain"], "hello");
         assert_eq!(json["looks_like_json"], r#"{"a":1}"#);
+        assert_eq!(json["opaque_dot"], "sp.json:hello");
+        assert_eq!(json["opaque_dash"], "sp-json:hello");
     }
 }

@@ -31,5 +31,6 @@ pub fn span_at(session_id: &str, secs: i64) -> Span {
         http_response_status_code: None,
         http_response_headers: None,
         http_response_body: None,
+        ingest_provenance: crate::payload_policy::IngestProvenance::Observation,
     }
 }

@@ -425,14 +425,32 @@ async fn assert_tempo_summary_fidelity_and_windowed_tags(mode: WorkspaceScopeMod
     assert_eq!(scope_span["scope"]["name"], "obi.http");
     assert_eq!(scope_span["scope"]["version"], "1.0.0");
     let full_span = &scope_span["spans"][0];
-    assert_eq!(full_span["events"][0]["name"], "exception");
+    let events = full_span["events"].as_array().unwrap();
+    assert!(
+        events.iter().any(|e| e["name"] == "exception"),
+        "non-canonical exception event must be preserved on v2 trace lookup"
+    );
     assert_eq!(full_span["links"][0]["attributes"][0]["key"], "link.kind");
-    let full_body_attr = full_span["attributes"]
+    // Under softprobe.telemetry.v1 Step 3 & Step 6, legacy http.request.body.content is migrated
+    // into the canonical `http.request` Span Event (`http.request.body`) and stripped from span.attributes.
+    assert!(
+        !full_span["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["key"] == "http.request.body.content"),
+        "legacy http.request.body.content must be stripped from span.attributes"
+    );
+    let http_req_event = events
+        .iter()
+        .find(|e| e["name"] == "http.request")
+        .expect("canonical http.request event must carry normalized body");
+    let full_body_attr = http_req_event["attributes"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|a| a["key"] == "http.request.body.content")
-        .expect("full 48KB body preserved on v2 trace lookup");
+        .find(|a| a["key"] == "http.request.body")
+        .expect("full 48KB body preserved in canonical http.request event on v2 trace lookup");
     assert_eq!(
         full_body_attr["value"]["stringValue"]
             .as_str()
@@ -513,7 +531,14 @@ async fn assert_tempo_summary_fidelity_and_windowed_tags(mode: WorkspaceScopeMod
         .filter_map(Value::as_str)
         .collect::<Vec<_>>();
     assert!(all_tag_list.contains(&"legacy.only.attr"));
-    assert!(all_tag_list.contains(&"legacy.event.attr"));
+    assert!(
+        all_tag_list.contains(&"exception.type"),
+        "whitelisted low-cardinality event tag exception.type must be indexed: {all_tag_list:?}"
+    );
+    assert!(
+        !all_tag_list.contains(&"legacy.event.attr"),
+        "non-whitelisted event attribute legacy.event.attr must be blocked by PayloadPolicy: {all_tag_list:?}"
+    );
 
     let (status, empty_window_tags) = get_json(
         &router,
@@ -671,11 +696,22 @@ async fn assert_tempo_summary_fidelity_and_windowed_tags(mode: WorkspaceScopeMod
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(
-        !legacy_event_vals["tagValues"]
+        legacy_event_vals["tagValues"]
             .as_array()
             .unwrap()
             .is_empty(),
-        "event-attributed tag must retain its values via source_mask: {legacy_event_vals}"
+        "non-whitelisted event attribute must not leak values into tag discovery: {legacy_event_vals}"
+    );
+    let (status, exception_event_vals) =
+        get_json(&router, &read_tok, "/api/search/tag/exception.type/values").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        exception_event_vals["tagValues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "GatewayTimeout"),
+        "whitelisted event-attributed tag must retain its values via source_mask: {exception_event_vals}"
     );
 
     let (status, _) = get_json(
@@ -954,20 +990,30 @@ async fn assert_tempo_deadline_and_http_burst_cancellation(mode: WorkspaceScopeM
     )
     .await;
     assert_eq!(full_status, StatusCode::OK);
-    let full_has_heavy = full_body["trace"]["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
-        ["attributes"]
+    let full_span = &full_body["trace"]["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+    assert!(
+        !full_span["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|attr| attr["key"] == "http.request.body.content"),
+        "legacy http.request.body.content must be stripped from normalized span.attributes"
+    );
+    let full_has_heavy = full_span["events"]
         .as_array()
         .unwrap()
         .iter()
+        .filter(|ev| ev["name"] == "http.request")
+        .flat_map(|ev| ev["attributes"].as_array().into_iter().flatten())
         .any(|attr| {
-            attr["key"] == "http.request.body.content"
+            attr["key"] == "http.request.body"
                 && attr["value"]["stringValue"]
                     .as_str()
                     .is_some_and(|v| v.len() == heavy_payload.len())
         });
     assert!(
         full_has_heavy,
-        "full trace lookup must preserve the full 64 KB attribute body"
+        "full trace lookup must preserve the full 64 KB body in canonical http.request event"
     );
 
     let heal_after = self_heal_snapshot();

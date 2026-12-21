@@ -410,17 +410,52 @@ async fn apply_telemetry_promotion(
     manifest_yaml: String,
     spec: TelemetryColumnsManifest,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    apply_telemetry_promotion_inner(state, auth, manifest_yaml, spec, false).await
+}
+
+async fn apply_telemetry_promotion_inner(
+    state: AppState,
+    auth: WorkspaceAuth,
+    manifest_yaml: String,
+    spec: TelemetryColumnsManifest,
+    strict_delta: bool,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let ws = state
         .workspace_for_auth(&auth)
         .await
         .map_err(|err| promotion_apply_error("ducklake_scope_unavailable", err))?;
     let tables = telemetry_table_names(&spec.target.tables);
-    ws.admin()
-        .apply_and_record_telemetry_promotion(&manifest_yaml, &spec, &tables)
-        .await
-        .map_err(|err| {
-            promotion_apply_error_preserving_shared_scope("promotion_schema_apply_failed", err)
-        })?;
+    let apply_res = if strict_delta {
+        ws.admin()
+            .apply_and_record_telemetry_promotion_delta(&spec, &tables)
+            .await
+    } else {
+        ws.admin()
+            .apply_and_record_telemetry_promotion(&manifest_yaml, &spec, &tables)
+            .await
+    };
+    apply_res.map_err(|err| {
+        if let Some(val_err) = err.downcast_ref::<crate::promotion::PromotionValidationError>() {
+            let status = match val_err.code() {
+                "column_type_conflict"
+                | "column_nullability_conflict"
+                | "column_already_exists"
+                | "merge_conflicting_duplicate_column" => StatusCode::CONFLICT,
+                _ => StatusCode::UNPROCESSABLE_ENTITY,
+            };
+            return (
+                status,
+                Json(json!({
+                    "error": {
+                        "code": val_err.code(),
+                        "message": val_err.to_string(),
+                        "path": val_err.path()
+                    }
+                })),
+            );
+        }
+        promotion_apply_error_preserving_shared_scope("promotion_schema_apply_failed", err)
+    })?;
     Ok(Json(json!({
         "specVersion": "softprobe.promotion.apply.v1",
         "applied": true,
@@ -493,31 +528,21 @@ async fn v1_promotions_approve(
         )?,
         None => crate::promotion::PromotionDataType::String,
     };
-    let ws = state
-        .workspace_for_auth(&auth)
-        .await
-        .map_err(|err| promotion_apply_error("ducklake_scope_unavailable", err))?;
-    let active = ws
-        .admin()
-        .load_active_telemetry_promotions()
-        .await
-        .map_err(|err| promotion_apply_error("promotion_load_failed", err))?;
-    let manifest_yaml = crate::promotion_recommendations::merge_column_into_active_manifest(
-        req.table.to_telemetry_table(),
-        &active,
-        crate::promotion::PromotionColumn {
+    // R2 P1-15: Build ONLY the 1-column delta manifest and merge it against the live active
+    // manifest INSIDE the Postgres promotion transaction lock — NEVER load/expand a stale
+    // pre-lock snapshot that could revert a concurrent mapping update on an unrelated column!
+    let delta_spec = TelemetryColumnsManifest {
+        target: crate::promotion::TelemetryColumnsTarget {
+            tables: vec![req.table.to_telemetry_table()],
+        },
+        columns: vec![crate::promotion::PromotionColumn {
             name: col_name,
             data_type,
             nullable: true,
             source: req.source.to_promotion_source(key.to_string()),
-        },
-    )
-    .map_err(|err| {
-        (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({"error": {"code": err.code(), "message": err.to_string()}})),
-        )
-    })?;
+        }],
+    };
+    let manifest_yaml = crate::promotion::telemetry_columns_manifest_to_yaml(&delta_spec);
     let manifest = parse_promotion_manifest(&manifest_yaml).map_err(|err| {
         (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -532,7 +557,7 @@ async fn v1_promotions_approve(
             ),
         ));
     };
-    apply_telemetry_promotion(state, auth, manifest_yaml, spec).await
+    apply_telemetry_promotion_inner(state, auth, manifest_yaml, spec, true).await
 }
 
 async fn apply_business_table_promotion(

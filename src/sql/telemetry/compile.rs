@@ -250,6 +250,7 @@ pub fn compile_search_sql(request: &TelemetrySearchRequest) -> Result<String, St
             if let Some(filter) = &request.filter {
                 extra.push(compile_filter_expr(filter)?);
             }
+            extra.push(crate::sql::observation_visible_base_sql().to_string());
             let mut conditions = Vec::new();
             push_otlp_time_predicates(&mut conditions, &window, extra);
             let where_sql = if conditions.is_empty() {
@@ -300,6 +301,10 @@ fn compile_trace_search_sql(
                 .replace("{{where_prefix}}", &where_prefix)
                 .replace("{{timestamp_filter}}", bound)
                 .replace("{{observation_type}}", obs_expr)
+                .replace(
+                    "{{obs_isolation_filter}}",
+                    crate::sql::observation_visible_base_sql(),
+                )
                 .replace("{{having_filter}}", &having_filter)
                 .replace("{{cursor_filter}}", &cursor_filter)
                 .replace("{{order_sql}}", &order_sql)
@@ -487,12 +492,25 @@ pub fn compile_details_sql(
 
     let window = query_window_from_time_range(time_range)?;
     let mut span_conds = Vec::new();
-    push_otlp_time_predicates(&mut span_conds, &window, [span_filter]);
+    push_otlp_time_predicates(
+        &mut span_conds,
+        &window,
+        [
+            span_filter,
+            crate::sql::observation_visible_base_sql().to_string(),
+        ],
+    );
     let mut log_conds = Vec::new();
     push_otlp_time_predicates(&mut log_conds, &window, [log_filter]);
+    // Targeted single-session / single-trace detail projection (§5.2.4): include `events` so
+    // field-level payload omission/suppression status (`payload.omitted_reason`,
+    // `payload.headers.omitted_reason`) and DB/RPC/MQ canonical events are surfaced alongside
+    // `payload.capture` / `payload.headers.capture` in `attributes` (ordinary search/metadata
+    // queries never read `events`).
     let span_cols = format!(
-        "session_id, trace_id, span_id, parent_span_id, app_id, message_type, span_kind, timestamp, end_timestamp, status_code, status_message, http_request_method, http_request_path, http_request_headers, http_request_body, http_response_status_code, http_response_headers, http_response_body, agent_id, agent_name, {}",
-        attribute_map_as_json("attributes")
+        "session_id, trace_id, span_id, parent_span_id, app_id, message_type, span_kind, timestamp, end_timestamp, status_code, status_message, http_request_method, http_request_path, http_request_headers, http_request_body, http_response_status_code, http_response_headers, http_response_body, agent_id, agent_name, {}, {}",
+        attribute_map_as_json("attributes"),
+        attribute_map_as_json("events"),
     );
     let log_cols = format!(
         "session_id, timestamp, severity_number, severity_text, body, trace_id, span_id, agent_id, agent_name, {}, {}",
@@ -524,7 +542,10 @@ pub fn compile_field_values_sql(field_sql: &str, window: &QueryWindow, limit: us
     push_otlp_time_predicates(
         &mut conditions,
         window,
-        [format!("{field_sql} IS NOT NULL")],
+        [
+            format!("{field_sql} IS NOT NULL"),
+            crate::sql::observation_visible_base_sql().to_string(),
+        ],
     );
     super::field_values_sql(field_sql, &conditions.join(" AND "), limit)
 }

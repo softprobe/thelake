@@ -11,9 +11,11 @@ pub use attribute_map::{
     attribute_map_varchar, encode_attributes_json, hot_map_columns, parquet_select_for_table,
     parse_projected_json_value, prefer_attr_try_cast, prefer_attr_varchar,
 };
-pub(crate) use ducklake_partition::describe_table_columns;
 pub use ducklake_partition::{
     describe_probe_count, partition_sort_probe_count, total_schema_probe_count,
+};
+pub(crate) use ducklake_partition::{
+    describe_table_column_details, describe_table_columns, ColumnDescribe,
 };
 pub use otlp_layout::insert_order_by;
 pub use tables::{OtlpLogsTable, ScoreConfigTable, ScoreTable, TraceTable};

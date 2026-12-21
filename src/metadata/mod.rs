@@ -25,6 +25,8 @@ use std::time::Duration;
 
 pub(crate) type MetadataFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub(crate) type ApplyDdlFn = Box<dyn FnOnce() -> MetadataFuture<'static, Result<()>> + Send>;
+pub(crate) type ApplyTelemetryDdlFn =
+    Box<dyn Fn(TelemetryColumnsManifest) -> MetadataFuture<'static, Result<()>> + Send + Sync>;
 
 #[async_trait]
 pub(crate) trait MetadataStore: Send + Sync {
@@ -93,9 +95,10 @@ pub(crate) trait MetadataStore: Send + Sync {
     async fn apply_telemetry_promotion_guarded(
         &self,
         metadata_schema: &str,
-        manifest_yaml: &str,
+        spec: &TelemetryColumnsManifest,
         target_tables: &[String],
-        apply_ddl: ApplyDdlFn,
+        strict_delta: bool,
+        apply_ddl: ApplyTelemetryDdlFn,
     ) -> Result<String>;
 
     async fn apply_business_promotion_guarded(
@@ -172,6 +175,83 @@ pub(crate) trait MetadataStore: Send + Sync {
         workspace_scoped: bool,
         session_id: &str,
     ) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>, SessionSummaryListError>;
+}
+
+pub(crate) enum TelemetrySeedPlan {
+    AlreadySatisfied(String),
+    Activate {
+        merged_yaml: String,
+        activation: crate::promotion::PromotionSpecActivation,
+        superseded_spec_ids: Vec<String>,
+    },
+}
+
+/// Plan a startup/idempotent telemetry seed activation against the live active manifests (R12 P1-01):
+/// - If a single active same-family manifest already covers every column of the seed spec with
+///   matching `(data_type, nullable, source)`, return [`TelemetrySeedPlan::AlreadySatisfied`] as a
+///   no-op so concurrently approved operator columns are never overwritten or deactivated.
+/// - Otherwise merge via [`crate::promotion::merge_telemetry_promotion_delta`] so compatible live
+///   operator custom columns are preserved and any type/nullability/source conflict fails closed.
+pub(crate) fn plan_telemetry_seed_activation(
+    existing_rows: &[(String, TelemetryColumnsManifest)],
+    manifest_yaml: &str,
+    target_tables: &[String],
+) -> Result<TelemetrySeedPlan> {
+    let incoming = match crate::promotion::parse_promotion_manifest(manifest_yaml)
+        .map_err(anyhow::Error::new)?
+    {
+        crate::promotion::PromotionManifest::TelemetryColumns(m) => m,
+        other => anyhow::bail!("expected telemetry_columns manifest, got {other:?}"),
+    };
+    let existing: Vec<TelemetryColumnsManifest> =
+        existing_rows.iter().map(|(_, m)| m.clone()).collect();
+    crate::promotion::validate_active_telemetry_manifests_consistent(&existing)
+        .map_err(anyhow::Error::new)?;
+
+    let incoming_family = crate::promotion::canonicalize_telemetry_tables(&incoming.target.tables);
+    let same_family_rows: Vec<&(String, TelemetryColumnsManifest)> = existing_rows
+        .iter()
+        .filter(|(_, m)| {
+            crate::promotion::canonicalize_telemetry_tables(&m.target.tables) == incoming_family
+        })
+        .collect();
+    if same_family_rows.len() == 1 {
+        let (existing_spec_id, existing_manifest) = same_family_rows[0];
+        let all_covered_and_equal = incoming.columns.iter().all(|req| {
+            existing_manifest.columns.iter().any(|cur| {
+                cur.name.eq_ignore_ascii_case(&req.name)
+                    && cur.data_type == req.data_type
+                    && cur.nullable == req.nullable
+                    && cur.source == req.source
+            })
+        });
+        if all_covered_and_equal {
+            return Ok(TelemetrySeedPlan::AlreadySatisfied(
+                existing_spec_id.clone(),
+            ));
+        }
+    }
+
+    let merged = crate::promotion::merge_telemetry_promotion_delta(&existing, &incoming)
+        .map_err(anyhow::Error::new)?;
+    let merged_yaml = crate::promotion::telemetry_columns_manifest_to_yaml(&merged);
+    let activation = crate::promotion::telemetry_spec_activation(&merged_yaml, target_tables);
+    let canonical_merged_family =
+        crate::promotion::canonicalize_telemetry_tables(&merged.target.tables);
+    let superseded_spec_ids: Vec<String> = existing_rows
+        .iter()
+        .filter(|(sid, m)| {
+            sid != &activation.spec_id
+                && crate::promotion::canonicalize_telemetry_tables(&m.target.tables)
+                    == canonical_merged_family
+        })
+        .map(|(sid, _)| sid.clone())
+        .collect();
+    Ok(TelemetrySeedPlan::Activate {
+        merged_yaml,
+        activation,
+        superseded_spec_ids,
+    })
 }
 
 pub(crate) async fn connect_metadata_store(

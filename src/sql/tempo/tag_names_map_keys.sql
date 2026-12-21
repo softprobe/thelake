@@ -3,17 +3,17 @@ WITH span_attr_keys AS (
         UNNEST(json_keys(CAST(attributes AS JSON))) AS key,
         (service_name IS NULL OR CAST(attributes['service_name'] AS VARCHAR) IS DISTINCT FROM service_name) AS keep_service_name
     FROM traces
-    WHERE {{timestamp_filter}}
+    WHERE {{timestamp_filter}}{{obs_isolation_filter}}
 ),
 resource_attr_keys AS (
     SELECT UNNEST(json_keys(CAST(resource_attributes AS JSON))) AS key
     FROM traces
-    WHERE {{timestamp_filter}}
+    WHERE {{timestamp_filter}}{{obs_isolation_filter}}
 ),
 service_name_key AS (
     SELECT 'service.name' AS key
     FROM traces
-    WHERE {{timestamp_filter}} AND (service_name IS NOT NULL OR app_id IS NOT NULL)
+    WHERE {{timestamp_filter}}{{obs_isolation_filter}} AND (service_name IS NOT NULL OR app_id IS NOT NULL)
     LIMIT 1
 )
 SELECT DISTINCT key FROM (

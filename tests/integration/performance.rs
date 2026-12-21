@@ -696,6 +696,7 @@ async fn perf_full_payload_session_and_variant_read() {
                 http_response_status_code: Some(200),
                 http_response_headers: None,
                 http_response_body: Some(resp_body.clone()),
+                ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
             });
         }
     }

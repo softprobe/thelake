@@ -8,7 +8,7 @@ pub(crate) use execute_gate::ensure_fact_scan_uses_timestamp_pruning;
 pub(crate) use execute_gate::ensure_sql_has_bare_timestamp_predicate;
 pub(crate) use execute_gate::{
     execute_batch_checked, execute_batch_for_parquet_ingest, execute_maintenance_script,
-    prepare_checked,
+    prepare_checked, prepare_for_parquet_ingest,
 };
 pub(crate) use read_only::verify_read_only_with_duckdb;
 pub use read_only::{validate_read_only_sql, ReadOnlySqlError, ValidatedReadOnlySql};

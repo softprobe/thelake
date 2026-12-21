@@ -90,7 +90,10 @@ pub struct TelemetryPromotionRow<'a> {
     pub attributes: &'a HashMap<String, String>,
     pub events: &'a [TelemetryPromotionEvent],
     pub http_request_body: Option<&'a str>,
+    pub http_request_headers: Option<&'a str>,
     pub http_response_body: Option<&'a str>,
+    pub http_response_headers: Option<&'a str>,
+    pub provenance: crate::payload_policy::IngestProvenance,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,7 +165,11 @@ impl PromotionValidationError {
         &self.message
     }
 
-    fn new(code: &'static str, path: impl Into<String>, message: impl Into<String>) -> Self {
+    pub(crate) fn new(
+        code: &'static str,
+        path: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             code,
             path: path.into(),
@@ -261,15 +268,53 @@ pub struct PromotionSpecActivation {
     pub target_tables: String,
 }
 
+/// Canonicalize telemetry table enum values into deterministic alphabetical order without duplicates.
+pub fn canonicalize_telemetry_tables(tables: &[TelemetryTable]) -> Vec<TelemetryTable> {
+    let mut out = tables.to_vec();
+    out.sort_by_key(telemetry_table_bare_name);
+    out.dedup();
+    out
+}
+
+/// Canonicalize raw telemetry table names (trim, lowercase, sort, dedup) for family identity.
+pub fn canonicalize_telemetry_table_names(target_tables: &[String]) -> Vec<String> {
+    let mut out = target_tables
+        .iter()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>();
+    out.sort();
+    out.dedup();
+    out
+}
+
 pub fn telemetry_spec_activation(
     manifest_yaml: &str,
     target_tables: &[String],
 ) -> PromotionSpecActivation {
+    // R2 P1-09: Canonicalize YAML table ordering BEFORE hashing so raw `[traces, logs]` and
+    // `[logs, traces]` inputs always yield identical `spec_id`, `manifest_hash`, and `target_tables`.
+    let (canonical_yaml, canonical_tables) = match parse_promotion_manifest(manifest_yaml) {
+        Ok(PromotionManifest::TelemetryColumns(parsed)) => {
+            let yaml = telemetry_columns_manifest_to_yaml(&parsed);
+            let tables = parsed
+                .target
+                .tables
+                .iter()
+                .map(|t| telemetry_table_bare_name(t).to_string())
+                .collect::<Vec<_>>();
+            (yaml, tables)
+        }
+        _ => (
+            manifest_yaml.to_string(),
+            canonicalize_telemetry_table_names(target_tables),
+        ),
+    };
     PromotionSpecActivation {
-        spec_id: telemetry_spec_id(manifest_yaml),
-        manifest_hash: promotion_manifest_hash(manifest_yaml),
+        spec_id: telemetry_spec_id(&canonical_yaml),
+        manifest_hash: promotion_manifest_hash(&canonical_yaml),
         target_kind: "telemetry_columns",
-        target_tables: target_tables.join(","),
+        target_tables: canonical_tables.join(","),
     }
 }
 
@@ -394,10 +439,9 @@ pub async fn load_active_telemetry_columns_manifests(
     client: &tokio_postgres::Client,
     tenant_schema: &str,
 ) -> Result<Vec<TelemetryColumnsManifest>, PromotionSpecLoadError> {
-    let schema = quote_sql_ident(tenant_schema);
-    let sql = format!(
-        "SELECT spec_id, manifest_json FROM {schema}.promotion_specs WHERE status = 'active' AND target_kind = 'telemetry_columns';"
-    );
+    let schema = tenant_schema.replace('"', "\"\"");
+    let sql = include_str!("sql/schema/promotion_specs_load_active_telemetry.sql")
+        .replace("{{schema}}", &schema);
     let rows = client
         .query(&sql, &[])
         .await
@@ -409,6 +453,14 @@ pub async fn load_active_telemetry_columns_manifests(
         if let Some(m) = telemetry_manifest_from_row(&spec_id, &manifest_json)? {
             out.push(m);
         }
+    }
+    // Fail closed if active manifests targeting overlapping tables contain conflicting definitions
+    // for the same column name (R2 P1-09).
+    if let Err(err) = validate_active_telemetry_manifests_consistent(&out) {
+        return Err(PromotionSpecLoadError::InvalidRowManifest {
+            spec_id: "active_telemetry_manifests".to_string(),
+            source: err,
+        });
     }
     Ok(out)
 }
@@ -468,6 +520,10 @@ pub fn promotion_metadata_table_ddls(tenant_schema: &str) -> Vec<String> {
         format!(
             "CREATE UNIQUE INDEX IF NOT EXISTS promotion_specs_one_active_per_target_idx\n  ON {schema}.promotion_specs (target_kind, COALESCE(target_tables, target_table, ''))\n  WHERE status = 'active';"
         ),
+        include_str!("sql/schema/catalog_metadata.sql").replace(
+            "{{qualified_table}}",
+            &format!("{schema}.softprobe_catalog_metadata"),
+        ),
     ]
 }
 
@@ -483,7 +539,7 @@ fn telemetry_table_bare_name(table: &TelemetryTable) -> &'static str {
 }
 
 /// Canonical DuckLake telemetry column names that must not be re-declared via telemetry promotion.
-fn reserved_telemetry_column_names(table: &TelemetryTable) -> &'static [&'static str] {
+pub fn reserved_telemetry_column_names(table: &TelemetryTable) -> &'static [&'static str] {
     match table {
         TelemetryTable::Traces => &[
             "session_id",
@@ -498,6 +554,9 @@ fn reserved_telemetry_column_names(table: &TelemetryTable) -> &'static [&'static
             "timestamp",
             "end_timestamp",
             "attributes",
+            "resource_attributes",
+            "instrumentation_scope",
+            "links",
             "events",
             "status_code",
             "status_message",
@@ -508,6 +567,7 @@ fn reserved_telemetry_column_names(table: &TelemetryTable) -> &'static [&'static
             "http_response_status_code",
             "http_response_headers",
             "http_response_body",
+            "ingest_provenance",
         ],
         TelemetryTable::Logs => &[
             "session_id",
@@ -524,7 +584,7 @@ fn reserved_telemetry_column_names(table: &TelemetryTable) -> &'static [&'static
     }
 }
 
-fn promotion_data_type_sql(t: &PromotionDataType) -> &'static str {
+pub fn promotion_data_type_sql(t: &PromotionDataType) -> &'static str {
     match t {
         PromotionDataType::String => "VARCHAR",
         PromotionDataType::Bool => "BOOLEAN",
@@ -800,6 +860,7 @@ pub fn merge_telemetry_columns_manifests(
         }
     }
 
+    let tables = canonicalize_telemetry_tables(&tables);
     let merged = TelemetryColumnsManifest {
         target: TelemetryColumnsTarget { tables },
         columns,
@@ -855,12 +916,11 @@ fn raw_column_from_domain(column: &PromotionColumn) -> RawPromotionColumn {
 /// deserializes from (via `serde_yaml`) so there is one source of truth for the wire shape and no
 /// risk of un-escaped scalars from hand-built YAML strings.
 pub fn telemetry_columns_manifest_to_yaml(manifest: &TelemetryColumnsManifest) -> String {
+    let canonical_tables = canonicalize_telemetry_tables(&manifest.target.tables);
     let raw = RawPromotionManifest {
         spec_version: PROMOTION_SPEC_VERSION.to_string(),
         target: RawTarget::TelemetryColumns {
-            tables: manifest
-                .target
-                .tables
+            tables: canonical_tables
                 .iter()
                 .map(|t| telemetry_table_bare_name(t).to_string())
                 .collect(),
@@ -890,7 +950,10 @@ pub fn validate_telemetry_column_additive(
         let path = format!("columns[{idx}].name");
         validate_identifier(&path, &col.name)?;
         for table in &spec.target.tables {
-            if reserved_telemetry_column_names(table).contains(&col.name.as_str()) {
+            if reserved_telemetry_column_names(table)
+                .iter()
+                .any(|reserved| reserved.eq_ignore_ascii_case(&col.name))
+            {
                 return Err(PromotionValidationError::new(
                     "column_already_exists",
                     path.clone(),
@@ -902,6 +965,219 @@ pub fn validate_telemetry_column_additive(
     Ok(())
 }
 
+/// Extract declared column names from a raw `promotion_specs.manifest_json` YAML/JSON payload
+/// even if the manifest fails newer strict validation, failing CLOSED (`Err`) whenever a non-empty
+/// manifest cannot be parsed or contains malformed `columns` declarations so damaged legacy specs
+/// can never silently bypass clean-catalog preflight (R4 P1-19).
+pub fn extract_manifest_column_names_for_preflight(
+    manifest_yaml: &str,
+) -> Result<Vec<String>, String> {
+    if manifest_yaml.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Ok(PromotionManifest::TelemetryColumns(spec)) = parse_promotion_manifest(manifest_yaml) {
+        return Ok(spec.columns.into_iter().map(|c| c.name).collect());
+    }
+    let doc = serde_yaml::from_str::<serde_yaml::Value>(manifest_yaml)
+        .map_err(|err| format!("invalid YAML/JSON manifest: {err}"))?;
+    if !doc.is_mapping() {
+        return Err("telemetry manifest_json must be a YAML/JSON mapping".to_string());
+    }
+    let mut names = Vec::new();
+    if let Some(cols_val) = doc.get("columns") {
+        let cols = cols_val.as_sequence().ok_or_else(|| {
+            "telemetry manifest_json `columns` field must be a sequence".to_string()
+        })?;
+        for (idx, col) in cols.iter().enumerate() {
+            let name = col
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    format!("telemetry manifest_json `columns[{idx}].name` is missing or invalid")
+                })?;
+            names.push(name.to_string());
+        }
+    }
+    Ok(names)
+}
+
+/// Validate that the COMPLETE set of active `telemetry_columns` manifests has zero conflicting
+/// definitions (type, nullability, or source) for any column name across overlapping target tables
+/// (R2 P1-09).
+pub fn validate_active_telemetry_manifests_consistent(
+    manifests: &[TelemetryColumnsManifest],
+) -> Result<(), PromotionValidationError> {
+    for table in [TelemetryTable::Logs, TelemetryTable::Traces] {
+        let mut seen: HashMap<String, &PromotionColumn> = HashMap::new();
+        for manifest in manifests {
+            if !manifest.target.tables.contains(&table) {
+                continue;
+            }
+            for col in &manifest.columns {
+                let key = col.name.to_ascii_lowercase();
+                if let Some(prev) = seen.get(&key) {
+                    if prev.data_type != col.data_type {
+                        return Err(PromotionValidationError::new(
+                            "column_type_conflict",
+                            format!("columns.{}", col.name),
+                            format!(
+                                "column '{}' has conflicting active types {:?} vs {:?} on {:?}",
+                                col.name, prev.data_type, col.data_type, table
+                            ),
+                        ));
+                    }
+                    if prev.nullable != col.nullable {
+                        return Err(PromotionValidationError::new(
+                            "column_nullability_conflict",
+                            format!("columns.{}", col.name),
+                            format!(
+                                "column '{}' has conflicting active nullability {} vs {} on {:?}",
+                                col.name, prev.nullable, col.nullable, table
+                            ),
+                        ));
+                    }
+                    if prev.source != col.source {
+                        return Err(PromotionValidationError::new(
+                            "merge_conflicting_duplicate_column",
+                            format!("columns.{}", col.name),
+                            format!(
+                                "column '{}' has conflicting active sources across overlapping manifests on {:?}",
+                                col.name, table
+                            ),
+                        ));
+                    }
+                } else {
+                    seen.insert(key, col);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Merge an incoming `telemetry_columns` manifest with existing active manifests targeting the
+/// exact same table set, preserving compatible non-overlapping workspace custom columns and
+/// rejecting type/nullability conflicts (and incompatible duplicate definitions across the
+/// COMPLETE resulting active manifest set including preserved columns) before DDL or activation
+/// (§4.1.A Step 5, R2 P1-09).
+pub fn merge_telemetry_promotion_preserving_custom(
+    existing: &[TelemetryColumnsManifest],
+    incoming: &TelemetryColumnsManifest,
+) -> Result<TelemetryColumnsManifest, PromotionValidationError> {
+    merge_telemetry_promotion_inner(existing, incoming, true)
+}
+
+/// Strict delta merge used by recommendation approval inside the promotion transaction lock:
+/// appends only the requested column(s) onto the live same-family manifest WITHOUT overwriting
+/// any existing column's source (and NEVER carrying a stale pre-lock snapshot of unrelated
+/// columns) (R2 P1-15).
+pub fn merge_telemetry_promotion_delta(
+    existing: &[TelemetryColumnsManifest],
+    delta: &TelemetryColumnsManifest,
+) -> Result<TelemetryColumnsManifest, PromotionValidationError> {
+    merge_telemetry_promotion_inner(existing, delta, false)
+}
+
+fn merge_telemetry_promotion_inner(
+    existing: &[TelemetryColumnsManifest],
+    incoming: &TelemetryColumnsManifest,
+    allow_same_family_source_update: bool,
+) -> Result<TelemetryColumnsManifest, PromotionValidationError> {
+    // Validate the ORIGINAL active manifest set first so incompatible legacy same-family or
+    // overlapping rows are rejected instead of silently deduplicated (R3 P1-09).
+    validate_active_telemetry_manifests_consistent(existing)?;
+    validate_telemetry_column_additive(incoming)?;
+    let canonical_incoming_tables = canonicalize_telemetry_tables(&incoming.target.tables);
+    let incoming_tables: HashSet<&'static str> = canonical_incoming_tables
+        .iter()
+        .map(telemetry_table_bare_name)
+        .collect();
+    let mut columns: Vec<PromotionColumn> = Vec::new();
+    let mut index_by_name: HashMap<String, usize> = HashMap::new();
+    let mut other_active_families: Vec<TelemetryColumnsManifest> = Vec::new();
+
+    for manifest in existing {
+        let table_set: HashSet<&'static str> = manifest
+            .target
+            .tables
+            .iter()
+            .map(telemetry_table_bare_name)
+            .collect();
+        if table_set == incoming_tables {
+            for col in &manifest.columns {
+                let key = col.name.to_ascii_lowercase();
+                if index_by_name.contains_key(&key) {
+                    continue;
+                }
+                index_by_name.insert(key, columns.len());
+                columns.push(col.clone());
+            }
+        } else {
+            other_active_families.push(manifest.clone());
+        }
+    }
+
+    for (idx, col) in incoming.columns.iter().enumerate() {
+        let key = col.name.to_ascii_lowercase();
+        if let Some(&pos) = index_by_name.get(&key) {
+            let prev = &columns[pos];
+            if prev.data_type != col.data_type {
+                return Err(PromotionValidationError::new(
+                    "column_type_conflict",
+                    format!("columns[{idx}].type"),
+                    format!(
+                        "column '{}' has active type {:?} which conflicts with requested type {:?}",
+                        col.name, prev.data_type, col.data_type
+                    ),
+                ));
+            }
+            if prev.nullable != col.nullable {
+                return Err(PromotionValidationError::new(
+                    "column_nullability_conflict",
+                    format!("columns[{idx}].nullable"),
+                    format!(
+                        "column '{}' has active nullable={} which conflicts with requested nullable={}",
+                        col.name, prev.nullable, col.nullable
+                    ),
+                ));
+            }
+            if !allow_same_family_source_update && prev.source != col.source {
+                return Err(PromotionValidationError::new(
+                    "merge_conflicting_duplicate_column",
+                    format!("columns[{idx}].source"),
+                    format!(
+                        "column '{}' is already declared with a different source in the active manifest",
+                        col.name
+                    ),
+                ));
+            }
+            columns[pos] = col.clone();
+        } else {
+            index_by_name.insert(key, columns.len());
+            columns.push(col.clone());
+        }
+    }
+
+    let merged = TelemetryColumnsManifest {
+        target: TelemetryColumnsTarget {
+            tables: canonical_incoming_tables,
+        },
+        columns,
+    };
+    validate_telemetry_column_additive(&merged)?;
+
+    // Validate the COMPLETE post-apply active manifest set (other active families + merged family,
+    // including preserved custom columns!) so no conflicting overlapping definitions can ever be
+    // activated or survive an unrelated update (R2 P1-09).
+    let mut resulting_active = other_active_families;
+    resulting_active.push(merged.clone());
+    validate_active_telemetry_manifests_consistent(&resulting_active)?;
+
+    Ok(merged)
+}
+
 /// Fail loud when an already-active promotion collides with canonical columns
 /// (e.g. a promoted field colliding with an existing metric anchor named `count`).
 pub fn ensure_promoted_columns_not_reserved(
@@ -910,7 +1186,10 @@ pub fn ensure_promoted_columns_not_reserved(
 ) -> Result<(), PromotionValidationError> {
     let reserved = reserved_telemetry_column_names(&table);
     for col in columns {
-        if reserved.contains(&col.name.as_str()) {
+        if reserved
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&col.name))
+        {
             return Err(PromotionValidationError::new(
                 "column_already_exists",
                 format!("active_promotion.{}", col.name),
@@ -952,34 +1231,519 @@ pub fn telemetry_column_add_ddls(
 
 /// Extract and validate one promoted telemetry value.
 ///
-/// Values are returned in storage-string form because the existing Arrow conversion layer already
-/// parses strings into the promoted column's physical Arrow type when building typed batches.
+/// Enforces §4.1.A Step 5 canonical-state authority, `PayloadPolicy` Gate 2, `IngestProvenance`
+/// separation for the 12 `mocker-v1` recording columns, and soft-failure (`Ok(None)`) for nullable
+/// telemetry promotions on invalid/truncated JSON or type mismatch.
 pub fn extract_telemetry_promoted_value(
     row: &TelemetryPromotionRow<'_>,
     column: &PromotionColumn,
 ) -> Result<Option<String>, PromotionValidationError> {
-    let raw = match &column.source {
-        PromotionSource::ResourceAttribute { key } => row.resource_attributes.get(key).cloned(),
-        PromotionSource::Attribute { key } => row.attributes.get(key).cloned(),
-        PromotionSource::EventAttribute { event_name, key } => row
-            .events
-            .iter()
-            .find(|event| event.name == *event_name)
-            .and_then(|event| event.attributes.get(key))
-            .cloned(),
+    use crate::payload_policy::{status_keys, PayloadPolicy, INGEST_PROVENANCE_COLUMN};
+
+    // Never allow any promotion to populate infrastructure-owned `ingest_provenance`.
+    if column.name.eq_ignore_ascii_case(INGEST_PROVENANCE_COLUMN) {
+        return Ok(None);
+    }
+
+    // Physical separation (§1.2, §4.1.A Step 5): Observation rows MUST NOT populate any of the
+    // 12 `mocker-v1` recording-owned promoted columns.
+    if row.provenance.is_observation()
+        && PayloadPolicy::is_recording_only_promoted_column(&column.name)
+    {
+        return Ok(None);
+    }
+
+    let global_suppressed = row.provenance.is_observation()
+        && row
+            .attributes
+            .get(status_keys::PAYLOAD_CAPTURE)
+            .is_some_and(|v| PayloadPolicy::is_global_payload_suppressed_value(v));
+    let headers_disabled = row.provenance.is_observation()
+        && row
+            .attributes
+            .get(status_keys::PAYLOAD_HEADERS_CAPTURE)
+            .is_some_and(|v| PayloadPolicy::is_headers_capture_disabled_value(v));
+
+    let raw_result: Result<Option<String>, PromotionValidationError> = match &column.source {
+        PromotionSource::ResourceAttribute { key } => {
+            if row.provenance.is_observation() {
+                if PayloadPolicy::is_blocked_observation_promotion_source(key) {
+                    Ok(None)
+                } else if PayloadPolicy::is_legacy_payload_attribute(key) {
+                    Ok(resolve_canonical_observation_resource_payload_attr(
+                        row,
+                        key,
+                        global_suppressed,
+                        headers_disabled,
+                    ))
+                } else {
+                    Ok(row.resource_attributes.get(key).cloned())
+                }
+            } else {
+                Ok(row.resource_attributes.get(key).cloned())
+            }
+        }
+        PromotionSource::Attribute { key } => {
+            if row.provenance.is_observation() {
+                if PayloadPolicy::is_blocked_observation_promotion_source(key) {
+                    Ok(None)
+                } else if PayloadPolicy::is_legacy_payload_attribute(key) {
+                    Ok(resolve_canonical_observation_payload_attr(
+                        row,
+                        key,
+                        global_suppressed,
+                        headers_disabled,
+                    ))
+                } else {
+                    Ok(row.attributes.get(key).cloned())
+                }
+            } else {
+                Ok(row.attributes.get(key).cloned())
+            }
+        }
+        PromotionSource::EventAttribute { event_name, key } => {
+            if row.provenance.is_observation() {
+                if PayloadPolicy::is_blocked_observation_promotion_source(key) {
+                    Ok(None)
+                } else if PayloadPolicy::is_legacy_payload_attribute(key) {
+                    Ok(resolve_canonical_observation_event_attr(
+                        row,
+                        event_name,
+                        key,
+                        global_suppressed,
+                        headers_disabled,
+                    ))
+                } else if event_name == crate::payload_policy::canonical_events::MESSAGING_MESSAGE {
+                    // R7 P1-20: Apply strict `index == 0` selection to ALL `messaging.message`
+                    // attributes (including `messaging.message.id`, `messaging.message.index`, etc.)
+                    // so sparse indexed batches lacking index 0 never promote index 1 metadata.
+                    Ok(select_first_mq_event(row)
+                        .and_then(|event| event.attributes.get(key))
+                        .cloned())
+                } else {
+                    Ok(row
+                        .events
+                        .iter()
+                        .find(|event| event.name == *event_name)
+                        .and_then(|event| event.attributes.get(key))
+                        .cloned())
+                }
+            } else if event_name == crate::payload_policy::canonical_events::MESSAGING_MESSAGE {
+                Ok(select_first_mq_event(row)
+                    .and_then(|event| event.attributes.get(key))
+                    .cloned())
+            } else {
+                Ok(row
+                    .events
+                    .iter()
+                    .find(|event| event.name == *event_name)
+                    .and_then(|event| event.attributes.get(key))
+                    .cloned())
+            }
+        }
         PromotionSource::HttpRequestBody { json_path } => {
-            extract_json_path_string(row.http_request_body, json_path, &column.name)?
+            if global_suppressed
+                || (row.provenance.is_observation()
+                    && row.events.iter().any(|ev| {
+                        ev.name == crate::payload_policy::canonical_events::HTTP_REQUEST
+                            && event_has_non_empty_attr(
+                                ev,
+                                crate::payload_policy::status_keys::PAYLOAD_OMITTED_REASON,
+                            )
+                    }))
+            {
+                Ok(None)
+            } else {
+                extract_json_path_string(row.http_request_body, json_path, &column.name, true)
+            }
         }
         PromotionSource::HttpResponseBody { json_path } => {
-            extract_json_path_string(row.http_response_body, json_path, &column.name)?
+            if global_suppressed
+                || (row.provenance.is_observation()
+                    && row.events.iter().any(|ev| {
+                        ev.name == crate::payload_policy::canonical_events::HTTP_RESPONSE
+                            && event_has_non_empty_attr(
+                                ev,
+                                crate::payload_policy::status_keys::PAYLOAD_OMITTED_REASON,
+                            )
+                    }))
+            {
+                Ok(None)
+            } else {
+                extract_json_path_string(row.http_response_body, json_path, &column.name, true)
+            }
         }
     };
 
-    let Some(value) = raw else {
-        return Ok(None);
+    let raw = match raw_result {
+        Ok(Some(value)) => value,
+        Ok(None) => return Ok(None),
+        Err(err) if column.nullable => {
+            crate::self_monitoring::record_promotion_soft_failure(&column.name, err.code());
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
     };
-    validate_promoted_value_type(&column.name, &column.data_type, &value)?;
-    Ok(Some(value))
+
+    if let Err(err) = validate_promoted_value_type(&column.name, &column.data_type, &raw) {
+        if column.nullable {
+            crate::self_monitoring::record_promotion_soft_failure(&column.name, err.code());
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    Ok(Some(raw))
+}
+
+fn event_has_non_empty_attr(event: &TelemetryPromotionEvent, key: &str) -> bool {
+    event
+        .attributes
+        .get(key)
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Check whether the authoritative canonical Event for a legacy payload `key` is suppressed or
+/// carries a non-empty omission reason on an Observation row (R4 P1-18, R5 P1-22).
+fn is_canonical_payload_key_omitted(
+    row: &TelemetryPromotionRow<'_>,
+    key: &str,
+    global_suppressed: bool,
+    headers_disabled: bool,
+) -> bool {
+    use crate::payload_policy::{canonical_events, status_keys, PayloadPolicy};
+    if global_suppressed {
+        return true;
+    }
+    let has_event_attr = |event_name: &str, attr_key: &str| {
+        row.events
+            .iter()
+            .any(|ev| ev.name == event_name && event_has_non_empty_attr(ev, attr_key))
+    };
+    if PayloadPolicy::HTTP_REQUEST_BODY_ALIASES.contains(&key) {
+        return has_event_attr(
+            canonical_events::HTTP_REQUEST,
+            status_keys::PAYLOAD_OMITTED_REASON,
+        );
+    }
+    if key == canonical_events::HTTP_REQUEST_HEADERS {
+        return headers_disabled
+            || has_event_attr(
+                canonical_events::HTTP_REQUEST,
+                status_keys::PAYLOAD_HEADERS_OMITTED_REASON,
+            );
+    }
+    if PayloadPolicy::HTTP_RESPONSE_BODY_ALIASES.contains(&key) {
+        return has_event_attr(
+            canonical_events::HTTP_RESPONSE,
+            status_keys::PAYLOAD_OMITTED_REASON,
+        );
+    }
+    if key == canonical_events::HTTP_RESPONSE_HEADERS {
+        return headers_disabled
+            || has_event_attr(
+                canonical_events::HTTP_RESPONSE,
+                status_keys::PAYLOAD_HEADERS_OMITTED_REASON,
+            );
+    }
+    if key == canonical_events::DB_QUERY_TEXT || key == "db.statement" {
+        return has_event_attr(
+            canonical_events::DB_QUERY,
+            status_keys::PAYLOAD_OMITTED_REASON,
+        );
+    }
+    if key == canonical_events::RPC_REQUEST_BODY {
+        return has_event_attr(
+            canonical_events::RPC_REQUEST,
+            status_keys::PAYLOAD_OMITTED_REASON,
+        );
+    }
+    if key == canonical_events::RPC_RESPONSE_BODY {
+        return has_event_attr(
+            canonical_events::RPC_RESPONSE,
+            status_keys::PAYLOAD_OMITTED_REASON,
+        );
+    }
+    if key == canonical_events::MESSAGING_MESSAGE_BODY {
+        return has_event_attr(
+            canonical_events::MESSAGING_MESSAGE,
+            status_keys::PAYLOAD_OMITTED_REASON,
+        );
+    }
+    false
+}
+
+fn parse_mq_i64_attr(attrs: &HashMap<String, String>, key: &str) -> Option<i64> {
+    attrs.get(key).and_then(|raw| {
+        crate::models::decode_stored_text(raw)
+            .trim()
+            .parse::<i64>()
+            .ok()
+    })
+}
+
+/// Generic strict first-message (`index == 0`) selector shared across telemetry & business MQ
+/// promotion lookups (§3.1, R5/R6/R7/R8/R9 P1-20a/b).
+///
+/// Consumes Step 3's pre-truncation `MqFirstMessageEligibility` decision whenever present so
+/// 64-event cardinality reduction or `omitted_body_count` settlement can NEVER hide a duplicate
+/// inbound `index == 0` (position 65+) or a noncompliant Branch B single Event. When invoked on an
+/// un-normalized row (`Infer`), enforces ALL FOUR frozen §4.1.A Branch 0 conditions directly
+/// (including `messaging.batch.omitted_body_count` absent or `0`) and requires a unique explicit
+/// `messaging.message.index == 0` with no unindexed/invalid siblings otherwise.
+fn select_first_mq_event_slice<'a>(
+    span_attrs: &HashMap<String, String>,
+    events: &'a [TelemetryPromotionEvent],
+) -> Option<&'a TelemetryPromotionEvent> {
+    use crate::payload_policy::{canonical_events, MqFirstMessageEligibility};
+    let mq_events: Vec<&TelemetryPromotionEvent> = events
+        .iter()
+        .filter(|event| event.name == canonical_events::MESSAGING_MESSAGE)
+        .collect();
+    if mq_events.is_empty() {
+        return None;
+    }
+
+    let select_unique_index_zero = |events: Vec<&'a TelemetryPromotionEvent>| {
+        let mut zero_matches = events.into_iter().filter(|event| {
+            parse_mq_i64_attr(&event.attributes, canonical_events::MESSAGING_MESSAGE_INDEX)
+                == Some(0)
+        });
+        match (zero_matches.next(), zero_matches.next()) {
+            (Some(first), None) => Some(first),
+            _ => None,
+        }
+    };
+
+    match MqFirstMessageEligibility::from_span_attrs(span_attrs) {
+        MqFirstMessageEligibility::Disqualified => None,
+        MqFirstMessageEligibility::Branch0Eligible => {
+            if mq_events.len() == 1 {
+                mq_events.into_iter().next()
+            } else {
+                None
+            }
+        }
+        MqFirstMessageEligibility::ExplicitIndexZeroOnly => select_unique_index_zero(mq_events),
+        MqFirstMessageEligibility::Infer => {
+            let any_indexed = mq_events.iter().any(|event| {
+                event
+                    .attributes
+                    .contains_key(canonical_events::MESSAGING_MESSAGE_INDEX)
+            });
+            let compliant_single_count =
+                match span_attrs.get(canonical_events::MESSAGING_BATCH_MESSAGE_COUNT) {
+                    None => true,
+                    Some(raw) => {
+                        crate::models::decode_stored_text(raw)
+                            .trim()
+                            .parse::<i64>()
+                            .ok()
+                            == Some(1)
+                    }
+                };
+            let compliant_single_omitted =
+                match span_attrs.get(canonical_events::MESSAGING_BATCH_OMITTED_BODY_COUNT) {
+                    None => true,
+                    Some(raw) => {
+                        crate::models::decode_stored_text(raw)
+                            .trim()
+                            .parse::<i64>()
+                            .ok()
+                            == Some(0)
+                    }
+                };
+            if mq_events.len() == 1
+                && !any_indexed
+                && compliant_single_count
+                && compliant_single_omitted
+            {
+                return mq_events.into_iter().next();
+            }
+            let any_missing_or_invalid_index = mq_events.iter().any(|event| {
+                !matches!(
+                    parse_mq_i64_attr(&event.attributes, canonical_events::MESSAGING_MESSAGE_INDEX),
+                    Some(idx) if idx >= 0
+                )
+            });
+            if any_missing_or_invalid_index {
+                return None;
+            }
+            select_unique_index_zero(mq_events)
+        }
+    }
+}
+
+/// Select the authoritative first message (`index == 0`) for MQ promotion (§3.1, R5/R6/R7 P1-20):
+/// - If any `messaging.message` Event carries `messaging.message.index` or the span declares a
+///   multi-message batch (`messaging.batch.message_count > 1`), select ONLY the Event with
+///   explicit `messaging.message.index == 0` (returning `None` for sparse batches lacking index 0).
+/// - Otherwise (unindexed Branch 0 single-message Event), select that single Event.
+fn select_first_mq_event<'a>(
+    row: &'a TelemetryPromotionRow<'a>,
+) -> Option<&'a TelemetryPromotionEvent> {
+    select_first_mq_event_slice(row.attributes, row.events)
+}
+
+fn resolve_canonical_observation_event_attr(
+    row: &TelemetryPromotionRow<'_>,
+    event_name: &str,
+    key: &str,
+    global_suppressed: bool,
+    headers_disabled: bool,
+) -> Option<String> {
+    use crate::payload_policy::{canonical_events, status_keys, PayloadPolicy};
+    if global_suppressed {
+        return None;
+    }
+    let is_headers = key == canonical_events::HTTP_REQUEST_HEADERS
+        || key == canonical_events::HTTP_RESPONSE_HEADERS;
+    if is_headers && headers_disabled {
+        return None;
+    }
+    // R5/R6 P1-20 & P1-22: Strictly scope first-message (`index == 0`) MQ exception to the
+    // canonical `(messaging.message, messaging.message.body)` pair so:
+    //  1) Sparse indexed batches missing index 0 return None instead of promoting index 1;
+    //  2) Cross-protocol keys on `messaging.message` (e.g. `key: http.request.body`) fall
+    //     through to `is_canonical_payload_key_omitted` and obey authoritative HTTP omission!
+    if event_name == canonical_events::MESSAGING_MESSAGE
+        && key == canonical_events::MESSAGING_MESSAGE_BODY
+    {
+        let first = select_first_mq_event(row)?;
+        if event_has_non_empty_attr(first, status_keys::PAYLOAD_OMITTED_REASON) {
+            return None;
+        }
+        return first.attributes.get(key).cloned();
+    }
+    if event_name == canonical_events::HTTP_REQUEST {
+        if PayloadPolicy::HTTP_REQUEST_BODY_ALIASES.contains(&key) {
+            return row.http_request_body.map(str::to_owned);
+        }
+        if key == canonical_events::HTTP_REQUEST_HEADERS {
+            return row.http_request_headers.map(str::to_owned);
+        }
+    }
+    if event_name == canonical_events::HTTP_RESPONSE {
+        if PayloadPolicy::HTTP_RESPONSE_BODY_ALIASES.contains(&key) {
+            return row.http_response_body.map(str::to_owned);
+        }
+        if key == canonical_events::HTTP_RESPONSE_HEADERS {
+            return row.http_response_headers.map(str::to_owned);
+        }
+    }
+    // R5/R6 P1-22: Enforce authoritative canonical Event omission BEFORE consulting any custom,
+    // diagnostic, or cross-protocol MQ `event_name` (e.g. `event_name: messaging.message,
+    // key: http.request.body` MUST return None whenever canonical `http.request` is omitted).
+    if is_canonical_payload_key_omitted(row, key, global_suppressed, headers_disabled) {
+        return None;
+    }
+    // R7 P1-20: For cross-protocol payload keys sourced from `messaging.message`, STILL select
+    // strictly the authoritative `index == 0` MQ Event — NEVER fall back across later MQ Events
+    // (e.g. index 1) when index 0 lacks the requested attribute!
+    if event_name == canonical_events::MESSAGING_MESSAGE {
+        let first = select_first_mq_event(row)?;
+        let omitted = if is_headers {
+            event_has_non_empty_attr(first, status_keys::PAYLOAD_HEADERS_OMITTED_REASON)
+        } else {
+            event_has_non_empty_attr(first, status_keys::PAYLOAD_OMITTED_REASON)
+        };
+        if omitted {
+            return None;
+        }
+        return first.attributes.get(key).cloned();
+    }
+    let any_omitted = row.events.iter().any(|ev| {
+        ev.name == event_name
+            && if is_headers {
+                event_has_non_empty_attr(ev, status_keys::PAYLOAD_HEADERS_OMITTED_REASON)
+            } else {
+                event_has_non_empty_attr(ev, status_keys::PAYLOAD_OMITTED_REASON)
+            }
+    });
+    if any_omitted {
+        return None;
+    }
+    row.events
+        .iter()
+        .filter(|event| event.name == event_name)
+        .find_map(|event| event.attributes.get(key).cloned())
+}
+
+/// Apply canonical payload suppression & independent field-level omission authority to
+/// `PromotionSource::ResourceAttribute` when extracting legacy payload aliases on Observation rows
+/// (R4 P1-18).
+fn resolve_canonical_observation_resource_payload_attr(
+    row: &TelemetryPromotionRow<'_>,
+    key: &str,
+    global_suppressed: bool,
+    headers_disabled: bool,
+) -> Option<String> {
+    if is_canonical_payload_key_omitted(row, key, global_suppressed, headers_disabled) {
+        return None;
+    }
+    row.resource_attributes.get(key).cloned()
+}
+
+fn resolve_canonical_observation_payload_attr(
+    row: &TelemetryPromotionRow<'_>,
+    key: &str,
+    global_suppressed: bool,
+    headers_disabled: bool,
+) -> Option<String> {
+    use crate::payload_policy::{canonical_events, PayloadPolicy};
+    if global_suppressed {
+        return None;
+    }
+    if PayloadPolicy::HTTP_REQUEST_BODY_ALIASES.contains(&key) {
+        return row.http_request_body.map(str::to_owned);
+    }
+    if key == canonical_events::HTTP_REQUEST_HEADERS {
+        return if headers_disabled {
+            None
+        } else {
+            row.http_request_headers.map(str::to_owned)
+        };
+    }
+    if PayloadPolicy::HTTP_RESPONSE_BODY_ALIASES.contains(&key) {
+        return row.http_response_body.map(str::to_owned);
+    }
+    if key == canonical_events::HTTP_RESPONSE_HEADERS {
+        return if headers_disabled {
+            None
+        } else {
+            row.http_response_headers.map(str::to_owned)
+        };
+    }
+    match key {
+        "db.query.text" | "db.statement" => resolve_canonical_observation_event_attr(
+            row,
+            canonical_events::DB_QUERY,
+            canonical_events::DB_QUERY_TEXT,
+            global_suppressed,
+            headers_disabled,
+        ),
+        "rpc.request.body" => resolve_canonical_observation_event_attr(
+            row,
+            canonical_events::RPC_REQUEST,
+            canonical_events::RPC_REQUEST_BODY,
+            global_suppressed,
+            headers_disabled,
+        ),
+        "rpc.response.body" => resolve_canonical_observation_event_attr(
+            row,
+            canonical_events::RPC_RESPONSE,
+            canonical_events::RPC_RESPONSE_BODY,
+            global_suppressed,
+            headers_disabled,
+        ),
+        "messaging.message.body" => resolve_canonical_observation_event_attr(
+            row,
+            canonical_events::MESSAGING_MESSAGE,
+            canonical_events::MESSAGING_MESSAGE_BODY,
+            global_suppressed,
+            headers_disabled,
+        ),
+        _ => None,
+    }
 }
 
 /// Extract one promoted business row, or `Ok(None)` when the row selector does not match.
@@ -1060,17 +1824,25 @@ fn extract_business_column_value(
         PromotionSource::ResourceAttribute { key } | PromotionSource::Attribute { key } => {
             Ok(input.attributes.get(key).cloned())
         }
-        PromotionSource::EventAttribute { event_name, key } => Ok(input
-            .events
-            .iter()
-            .find(|event| event.name == *event_name)
-            .and_then(|event| event.attributes.get(key))
-            .cloned()),
+        PromotionSource::EventAttribute { event_name, key } => {
+            if event_name == crate::payload_policy::canonical_events::MESSAGING_MESSAGE {
+                Ok(select_first_mq_event_slice(input.attributes, input.events)
+                    .and_then(|event| event.attributes.get(key))
+                    .cloned())
+            } else {
+                Ok(input
+                    .events
+                    .iter()
+                    .find(|event| event.name == *event_name)
+                    .and_then(|event| event.attributes.get(key))
+                    .cloned())
+            }
+        }
         PromotionSource::HttpRequestBody { json_path } => {
-            extract_json_path_string(input.http_request_body, json_path, &column.name)
+            extract_json_path_string(input.http_request_body, json_path, &column.name, false)
         }
         PromotionSource::HttpResponseBody { json_path } => {
-            extract_json_path_string(input.http_response_body, json_path, &column.name)
+            extract_json_path_string(input.http_response_body, json_path, &column.name, false)
         }
     }
 }
@@ -1110,6 +1882,7 @@ fn extract_json_path_string(
     body: Option<&str>,
     json_path: &str,
     column_name: &str,
+    report_missing_path_as_error: bool,
 ) -> Result<Option<String>, PromotionValidationError> {
     let Some(body) = body else {
         return Ok(None);
@@ -1122,6 +1895,13 @@ fn extract_json_path_string(
         )
     })?;
     let Some(value) = select_simple_json_path(&doc, json_path) else {
+        if report_missing_path_as_error {
+            return Err(PromotionValidationError::new(
+                "promotion_value_missing_path",
+                format!("columns.{column_name}"),
+                format!("JSON path '{json_path}' did not match any field in HTTP body"),
+            ));
+        }
         return Ok(None);
     };
     Ok(Some(json_value_to_storage_string(value)))
@@ -1338,6 +2118,7 @@ fn validate_telemetry_target(
         }
         out.push(parsed);
     }
+    let out = canonicalize_telemetry_tables(&out);
     Ok(TelemetryColumnsTarget { tables: out })
 }
 
@@ -1761,13 +2542,14 @@ columns:
     #[test]
     fn metadata_ddl_creates_specs_and_errors_tables() {
         let ddl = super::promotion_metadata_table_ddls("tenant_alpha");
-        assert_eq!(ddl.len(), 4);
+        assert_eq!(ddl.len(), 5);
         assert!(ddl[0].contains(r#"CREATE SCHEMA IF NOT EXISTS "tenant_alpha""#));
         assert!(ddl[1].contains(r#""tenant_alpha".promotion_specs"#));
         assert!(ddl[1].contains("manifest_hash TEXT NOT NULL"));
         assert!(ddl[2].contains(r#""tenant_alpha".promotion_errors"#));
         assert!(ddl[2].contains("raw_value_preview TEXT"));
         assert!(ddl[3].contains("promotion_specs_one_active_per_target_idx"));
+        assert!(ddl[4].contains(r#""tenant_alpha".softprobe_catalog_metadata"#));
     }
 
     #[test]
@@ -1882,11 +2664,11 @@ columns:
         assert_eq!(ddls.len(), 4);
         assert_eq!(
             ddls[0],
-            r#"ALTER TABLE "softprobe"."tenant_alpha".traces ADD COLUMN IF NOT EXISTS "division_name" VARCHAR;"#
+            r#"ALTER TABLE "softprobe"."tenant_alpha".logs ADD COLUMN IF NOT EXISTS "division_name" VARCHAR;"#
         );
         assert_eq!(
             ddls[3],
-            r#"ALTER TABLE "softprobe"."tenant_alpha".logs ADD COLUMN IF NOT EXISTS "checkout_latency_ms" DOUBLE;"#
+            r#"ALTER TABLE "softprobe"."tenant_alpha".traces ADD COLUMN IF NOT EXISTS "checkout_latency_ms" DOUBLE;"#
         );
     }
 
@@ -1935,7 +2717,10 @@ columns:
             attributes: &attributes,
             events: &events,
             http_request_body: None,
+            http_request_headers: None,
             http_response_body: Some(r#"{"payment":{"status":"paid"}}"#),
+            http_response_headers: None,
+            provenance: crate::payload_policy::IngestProvenance::Observation,
         };
 
         assert_eq!(
@@ -2002,7 +2787,7 @@ columns:
     }
 
     #[test]
-    fn rejects_telemetry_promoted_value_type_mismatch() {
+    fn nullable_telemetry_promotion_soft_fails_on_type_mismatch_and_non_nullable_rejects() {
         let mut attributes = std::collections::HashMap::new();
         attributes.insert("checkout.latency_ms".to_string(), "slow".to_string());
         let empty_resource_attributes = std::collections::HashMap::new();
@@ -2010,23 +2795,74 @@ columns:
             resource_attributes: &empty_resource_attributes,
             attributes: &attributes,
             events: &[],
-            http_request_body: None,
-            http_response_body: None,
+            http_request_body: Some("<xml>not-json</xml>"),
+            http_request_headers: None,
+            http_response_body: Some(r#"{"count":"not-a-number"}"#),
+            http_response_headers: None,
+            provenance: crate::payload_policy::IngestProvenance::Observation,
         };
+
+        let _diag_lock = crate::self_monitoring::global_diag_counter_test_lock();
+        let before = crate::self_monitoring::promotion_soft_failures_total();
+        assert_eq!(
+            super::extract_telemetry_promoted_value(
+                &row,
+                &super::PromotionColumn {
+                    name: "checkout_latency_ms".to_string(),
+                    data_type: super::PromotionDataType::Double,
+                    nullable: true,
+                    source: super::PromotionSource::Attribute {
+                        key: "checkout.latency_ms".to_string(),
+                    },
+                },
+            )
+            .expect("nullable type mismatch must soft-fail to Ok(None)"),
+            None
+        );
+        assert_eq!(
+            super::extract_telemetry_promoted_value(
+                &row,
+                &super::PromotionColumn {
+                    name: "xml_field".to_string(),
+                    data_type: super::PromotionDataType::String,
+                    nullable: true,
+                    source: super::PromotionSource::HttpRequestBody {
+                        json_path: "$.id".to_string(),
+                    },
+                },
+            )
+            .expect("nullable non-JSON body must soft-fail to Ok(None)"),
+            None
+        );
+        assert_eq!(
+            super::extract_telemetry_promoted_value(
+                &row,
+                &super::PromotionColumn {
+                    name: "order_count".to_string(),
+                    data_type: super::PromotionDataType::Int64,
+                    nullable: true,
+                    source: super::PromotionSource::HttpResponseBody {
+                        json_path: "$.count".to_string(),
+                    },
+                },
+            )
+            .expect("nullable JSON int64 mismatch must soft-fail to Ok(None)"),
+            None
+        );
+        assert!(crate::self_monitoring::promotion_soft_failures_total() >= before + 3);
 
         let err = super::extract_telemetry_promoted_value(
             &row,
             &super::PromotionColumn {
                 name: "checkout_latency_ms".to_string(),
                 data_type: super::PromotionDataType::Double,
-                nullable: true,
+                nullable: false,
                 source: super::PromotionSource::Attribute {
                     key: "checkout.latency_ms".to_string(),
                 },
             },
         )
-        .expect_err("double parse should fail");
-
+        .expect_err("non-nullable double parse should still fail");
         assert_eq!(err.code(), "promotion_value_type_mismatch");
         assert_eq!(err.path(), "columns.checkout_latency_ms");
     }
@@ -2508,12 +3344,15 @@ columns:
 "#,
         );
 
-        let merged = super::merge_telemetry_columns_manifests(&[a, b]).expect("merge");
+        let merged =
+            super::merge_telemetry_columns_manifests(&[a.clone(), b.clone()]).expect("merge");
+        let merged_rev = super::merge_telemetry_columns_manifests(&[b, a]).expect("merge rev");
 
         assert_eq!(
             merged.target.tables,
-            vec![super::TelemetryTable::Traces, super::TelemetryTable::Logs]
+            vec![super::TelemetryTable::Logs, super::TelemetryTable::Traces]
         );
+        assert_eq!(merged_rev.target.tables, merged.target.tables);
         assert_eq!(merged.columns.len(), 2);
     }
 

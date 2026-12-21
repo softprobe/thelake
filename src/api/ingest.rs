@@ -90,6 +90,7 @@ pub async fn ingest_traces(
                     body_size,
                     tenant_info.clone(),
                     &baggage_headers,
+                    crate::payload_policy::IngestProvenance::Observation,
                 )
                 .await
                 {
@@ -131,6 +132,7 @@ pub async fn ingest_traces(
                     body_size,
                     tenant_info.clone(),
                     &baggage_headers,
+                    crate::payload_policy::IngestProvenance::Observation,
                 )
                 .await
                 {
@@ -244,17 +246,38 @@ pub async fn process_traces(
     body_size: usize,
     auth_tenant: Option<WorkspaceAuth>,
 ) -> Result<usize> {
-    process_traces_with_baggage(state, request, body_size, auth_tenant, &[]).await
+    process_traces_with_baggage(
+        state,
+        request,
+        body_size,
+        auth_tenant,
+        &[],
+        crate::payload_policy::IngestProvenance::Observation,
+    )
+    .await
 }
 
+/// Core OTLP trace ingest entry point accepting trusted [`IngestProvenance`] from the caller/gateway.
+///
+/// Any caller-supplied `ingest_provenance` Span/Resource attribute is unconditionally stripped
+/// and ignored (§1.2, §4.1, §5.2.1).
 pub async fn process_traces_with_baggage(
     state: AppState,
     request: ExportTraceServiceRequest,
     body_size: usize,
     auth_tenant: Option<WorkspaceAuth>,
     baggage_headers: &[String],
+    provenance: crate::payload_policy::IngestProvenance,
 ) -> Result<usize> {
-    process_traces_with_capture(state, request, body_size, auth_tenant, baggage_headers).await
+    process_traces_with_capture(
+        state,
+        request,
+        body_size,
+        auth_tenant,
+        baggage_headers,
+        provenance,
+    )
+    .await
 }
 
 async fn process_traces_with_capture(
@@ -263,14 +286,22 @@ async fn process_traces_with_capture(
     body_size: usize,
     auth_tenant: Option<WorkspaceAuth>,
     baggage_headers: &[String],
+    provenance: crate::payload_policy::IngestProvenance,
 ) -> Result<usize> {
     let start = std::time::Instant::now();
     let tid_hint = auth_tenant
         .as_ref()
         .map(|t| t.workspace_id.clone())
         .unwrap_or_default();
-    let result =
-        process_traces_inner(state, request, body_size, auth_tenant, baggage_headers).await;
+    let result = process_traces_inner(
+        state,
+        request,
+        body_size,
+        auth_tenant,
+        baggage_headers,
+        provenance,
+    )
+    .await;
     if crate::self_monitoring::instrument_customer_workspace(&tid_hint) {
         let (ok, app) = match &result {
             Ok((_, app)) => (true, app.clone()),
@@ -288,12 +319,89 @@ async fn process_traces_with_capture(
     result.map(|(n, _)| n)
 }
 
+/// Decode an OTLP [`ExportTraceServiceRequest`] and run Steps 1, 2, 3, 4 & 6 of the
+/// `softprobe.telemetry.v1` ingest lifecycle according to the trusted [`IngestProvenance`].
+pub fn decode_and_normalize_otlp_traces(
+    request: ExportTraceServiceRequest,
+    workspace_id: &str,
+    agent_id: Option<String>,
+    agent_name: Option<String>,
+    baggage_headers: &[String],
+    provenance: crate::payload_policy::IngestProvenance,
+) -> Result<(Vec<SpanData>, Option<String>)> {
+    let mut spans = Vec::new();
+    let mut truncated_per_span = Vec::new();
+    let mut app: Option<String> = None;
+
+    for resource_spans in request.resource_spans {
+        let resource_attributes =
+            SpanData::extract_resource_attributes_with_provenance(&resource_spans, provenance);
+        if app.is_none() {
+            app = resource_attributes.get("service.name").cloned();
+        }
+
+        for scope_spans in resource_spans.scope_spans {
+            let instrumentation_scope = scope_spans.scope.as_ref().map(|scope| {
+                crate::models::span::encode_instrumentation_scope_with_provenance(scope, provenance)
+            });
+            for span in scope_spans.spans {
+                let links =
+                    crate::models::span::encode_links_with_provenance(&span.links, provenance);
+                // Step 1: Decode with provenance-aware anti-OOM limits (Observation) or lossless (AuthorizedRecording).
+                let (mut span_data, truncated_keys) =
+                    SpanData::from_otlp_with_provenance(span, &resource_attributes, provenance)?;
+                span_data.attributes.retain(|key, _| {
+                    !key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX)
+                });
+                if let Some(scope) = &instrumentation_scope {
+                    span_data.attributes.insert(
+                        crate::models::span::INSTRUMENTATION_SCOPE_ATTRIBUTE.into(),
+                        scope.clone(),
+                    );
+                }
+                if links != "[]" {
+                    span_data
+                        .attributes
+                        .insert(crate::models::span::LINKS_ATTRIBUTE.into(), links);
+                }
+                span_data.workspace_id = Some(workspace_id.to_string());
+                span_data.agent_id = agent_id.clone();
+                if let Some(ref stamped_agent_name) = agent_name {
+                    span_data.agent_name = Some(stamped_agent_name.clone());
+                }
+                spans.push(span_data);
+                truncated_per_span.push(truncated_keys);
+            }
+        }
+    }
+
+    // Step 2: Resolve session_id & baggage while http.request.headers is still intact.
+    crate::models::span::validate_and_normalize_ingest_batch_with_baggage(
+        &mut spans,
+        baggage_headers,
+    )?;
+
+    // Steps 3, 4 & 6: Provenance-branching normalization.
+    for (span_data, truncated_keys) in spans.iter_mut().zip(truncated_per_span.iter()) {
+        match provenance {
+            crate::payload_policy::IngestProvenance::Observation => {
+                crate::ingest::normalize::normalize_observation_span(span_data, truncated_keys);
+            }
+            crate::payload_policy::IngestProvenance::AuthorizedRecording => {
+                crate::ingest::normalize::normalize_authorized_recording_span(span_data);
+            }
+        }
+    }
+    Ok((spans, app))
+}
+
 async fn process_traces_inner(
     state: AppState,
     request: ExportTraceServiceRequest,
     body_size: usize,
     auth_tenant: Option<WorkspaceAuth>,
     baggage_headers: &[String],
+    provenance: crate::payload_policy::IngestProvenance,
 ) -> Result<(usize, Option<String>)> {
     let tid = auth_tenant
         .as_ref()
@@ -304,57 +412,18 @@ async fn process_traces_inner(
     let baggage_owned = baggage_headers.to_vec();
     let tid_clone = tid.clone();
 
-    let (spans, app) =
-        tokio::task::spawn_blocking(move || -> Result<(Vec<SpanData>, Option<String>)> {
-            let mut spans = Vec::new();
-            let mut app: Option<String> = None;
-
-            for resource_spans in request.resource_spans {
-                let resource_attributes = SpanData::extract_resource_attributes(&resource_spans);
-                if app.is_none() {
-                    app = resource_attributes.get("service.name").cloned();
-                }
-
-                for scope_spans in resource_spans.scope_spans {
-                    let instrumentation_scope = scope_spans
-                        .scope
-                        .as_ref()
-                        .map(crate::models::span::encode_instrumentation_scope);
-                    for span in scope_spans.spans {
-                        let links = crate::models::span::encode_links(&span.links);
-                        let mut span_data = SpanData::from_otlp(span, &resource_attributes)?;
-                        span_data.attributes.retain(|key, _| {
-                            !key.starts_with(crate::models::span::RESERVED_ATTRIBUTE_PREFIX)
-                        });
-                        if let Some(scope) = &instrumentation_scope {
-                            span_data.attributes.insert(
-                                crate::models::span::INSTRUMENTATION_SCOPE_ATTRIBUTE.into(),
-                                scope.clone(),
-                            );
-                        }
-                        if links != "[]" {
-                            span_data
-                                .attributes
-                                .insert(crate::models::span::LINKS_ATTRIBUTE.into(), links);
-                        }
-                        span_data.workspace_id = Some(tid_clone.clone());
-                        span_data.agent_id = agent_id.clone();
-                        if let Some(ref stamped_agent_name) = agent_name {
-                            span_data.agent_name = Some(stamped_agent_name.clone());
-                        }
-                        spans.push(span_data);
-                    }
-                }
-            }
-
-            crate::models::span::validate_and_normalize_ingest_batch_with_baggage(
-                &mut spans,
-                &baggage_owned,
-            )?;
-            Ok((spans, app))
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("ingest trace conversion task failed: {e}"))??;
+    let (spans, app) = tokio::task::spawn_blocking(move || {
+        decode_and_normalize_otlp_traces(
+            request,
+            &tid_clone,
+            agent_id,
+            agent_name,
+            &baggage_owned,
+            provenance,
+        )
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("ingest trace conversion task failed: {e}"))??;
 
     let span_count = spans.len();
 
@@ -468,7 +537,7 @@ async fn process_logs_inner(
     Ok((log_count, app))
 }
 
-fn decode_otlp_traces_json(body: &[u8]) -> serde_json::Result<ExportTraceServiceRequest> {
+pub fn decode_otlp_traces_json(body: &[u8]) -> serde_json::Result<ExportTraceServiceRequest> {
     super::otlp_json::decode_otlp_traces_json(body)
 }
 
@@ -517,9 +586,10 @@ mod tests {
         let decoded = decode_otlp_traces_json(payload.to_string().as_bytes()).expect("decode json");
         let rs = &decoded.resource_spans[0];
         let res_map = key_values_to_map(&rs.resource.as_ref().unwrap().attributes);
+        let p = crate::models::NESTED_JSON_PREFIX;
         assert_eq!(
             res_map.get("args").map(String::as_str),
-            Some("sp.json:[\"a\",null]")
+            Some(format!(r#"{p}["a",null]"#).as_str())
         );
 
         let span = &rs.scope_spans[0].spans[0];
@@ -534,11 +604,11 @@ mod tests {
             attr_map
                 .get("gen_ai.response.finish_reasons")
                 .map(String::as_str),
-            Some("sp.json:[\"tool_calls\"]")
+            Some(format!(r#"{p}["tool_calls"]"#).as_str())
         );
         assert_eq!(
             attr_map.get("counts").map(String::as_str),
-            Some("sp.json:[7,8]")
+            Some(format!("{p}[7,8]").as_str())
         );
     }
 
@@ -570,7 +640,7 @@ mod tests {
         let attr_map = key_values_to_map(&lr.attributes);
         assert_eq!(
             attr_map.get("tags").map(String::as_str),
-            Some("sp.json:[\"llm\"]")
+            Some(format!(r#"{}["llm"]"#, crate::models::NESTED_JSON_PREFIX).as_str())
         );
     }
 
@@ -647,7 +717,7 @@ mod tests {
         );
         assert_eq!(
             span_map.get("bytes_array").map(String::as_str),
-            Some("sp.json:[\"AQID\"]")
+            Some(format!(r#"{}["AQID"]"#, crate::models::NESTED_JSON_PREFIX).as_str())
         );
 
         let log_payload = serde_json::json!({

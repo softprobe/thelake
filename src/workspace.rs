@@ -922,19 +922,41 @@ impl DuckLakeScopeResolver {
             .await
     }
 
-    /// Apply telemetry DDL and activation through the shared lifecycle.
+    /// Apply telemetry DDL and activation through the shared lifecycle, preserving compatible
+    /// existing custom workspace promotions for the same target table family (§4.1.A Step 5).
     pub(crate) async fn apply_telemetry_promotion_guarded(
         &self,
         metadata_schema: &str,
-        manifest_yaml: &str,
+        spec: &TelemetryColumnsManifest,
         target_tables: &[String],
-        apply_ddl: ApplyDdlFn,
+        apply_ddl: crate::metadata::ApplyTelemetryDdlFn,
     ) -> Result<String> {
         self.metadata
             .apply_telemetry_promotion_guarded(
                 metadata_schema,
-                manifest_yaml,
+                spec,
                 target_tables,
+                false,
+                apply_ddl,
+            )
+            .await
+    }
+
+    /// Apply a strict column-delta telemetry promotion inside the metadata transaction lock so
+    /// concurrent approvals never carry a stale snapshot of unrelated existing columns (R2 P1-15).
+    pub(crate) async fn apply_telemetry_promotion_delta_guarded(
+        &self,
+        metadata_schema: &str,
+        delta: &TelemetryColumnsManifest,
+        target_tables: &[String],
+        apply_ddl: crate::metadata::ApplyTelemetryDdlFn,
+    ) -> Result<String> {
+        self.metadata
+            .apply_telemetry_promotion_guarded(
+                metadata_schema,
+                delta,
+                target_tables,
+                true,
                 apply_ddl,
             )
             .await

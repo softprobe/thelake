@@ -1,4 +1,4 @@
-use super::{ApplyDdlFn, MetadataFuture, MetadataStore};
+use super::{ApplyDdlFn, ApplyTelemetryDdlFn, MetadataFuture, MetadataStore};
 use crate::async_jobs::{LeaseStore, PostgresLeaseStore};
 use crate::promotion::{
     business_manifest_from_row, business_spec_activation, ensure_promotion_metadata_tables,
@@ -96,8 +96,21 @@ impl PostgresMetadataStore {
         metadata_schema: &str,
         manifest_yaml: &str,
         activation: &PromotionSpecActivation,
+        superseded_spec_ids: &[String],
     ) -> Result<String> {
         let schema = metadata_schema.replace('"', "\"\"");
+        if !superseded_spec_ids.is_empty() {
+            tx.execute(
+                &include_str!("../sql/schema/promotion_specs_deactivate_by_ids.sql")
+                    .replace("{{schema}}", &schema),
+                &[
+                    &activation.target_kind,
+                    &superseded_spec_ids,
+                    &activation.spec_id,
+                ],
+            )
+            .await?;
+        }
         tx.execute(
             &include_str!("../sql/schema/promotion_specs_deactivate.sql")
                 .replace("{{schema}}", &schema),
@@ -120,6 +133,32 @@ impl PostgresMetadataStore {
         )
         .await?;
         Ok(activation.spec_id.clone())
+    }
+
+    async fn load_active_telemetry_manifests_tx(
+        tx: &deadpool_postgres::Transaction<'_>,
+        metadata_schema: &str,
+    ) -> Result<Vec<(String, TelemetryColumnsManifest)>> {
+        let schema = metadata_schema.replace('"', "\"\"");
+        let rows = tx
+            .query(
+                &include_str!("../sql/schema/promotion_specs_load_active_telemetry.sql")
+                    .replace("{{schema}}", &schema),
+                &[],
+            )
+            .await?;
+        let mut manifests = Vec::new();
+        for row in rows {
+            let spec_id: String = row.get(0);
+            let manifest_json: String = row.get(1);
+            if let Some(manifest) =
+                crate::promotion::telemetry_manifest_from_row(&spec_id, &manifest_json)
+                    .map_err(map_spec_load_error)?
+            {
+                manifests.push((spec_id, manifest));
+            }
+        }
+        Ok(manifests)
     }
 
     async fn load_business_manifest_tx(
@@ -414,9 +453,36 @@ impl MetadataStore for PostgresMetadataStore {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
         Self::lock_promotion_tx(&tx, metadata_schema, "telemetry_columns").await?;
-        let activation = telemetry_spec_activation(manifest_yaml, target_tables);
-        let spec_id =
-            Self::activate_spec_tx(&tx, metadata_schema, manifest_yaml, &activation).await?;
+        let existing_rows = Self::load_active_telemetry_manifests_tx(&tx, metadata_schema).await?;
+        let (merged_yaml, activation, superseded_spec_ids) =
+            match super::plan_telemetry_seed_activation(
+                &existing_rows,
+                manifest_yaml,
+                target_tables,
+            )? {
+                super::TelemetrySeedPlan::AlreadySatisfied(spec_id) => {
+                    tx.commit().await?;
+                    return Ok(spec_id);
+                }
+                super::TelemetrySeedPlan::Activate {
+                    merged_yaml,
+                    activation,
+                    superseded_spec_ids,
+                } => (merged_yaml, activation, superseded_spec_ids),
+            };
+        let spec_id = Self::activate_spec_tx(
+            &tx,
+            metadata_schema,
+            &merged_yaml,
+            &activation,
+            &superseded_spec_ids,
+        )
+        .await?;
+        let final_rows = Self::load_active_telemetry_manifests_tx(&tx, metadata_schema).await?;
+        let final_manifests: Vec<TelemetryColumnsManifest> =
+            final_rows.into_iter().map(|(_, m)| m).collect();
+        crate::promotion::validate_active_telemetry_manifests_consistent(&final_manifests)
+            .map_err(anyhow::Error::new)?;
         tx.commit().await?;
         Ok(spec_id)
     }
@@ -424,18 +490,61 @@ impl MetadataStore for PostgresMetadataStore {
     async fn apply_telemetry_promotion_guarded(
         &self,
         metadata_schema: &str,
-        manifest_yaml: &str,
+        spec: &TelemetryColumnsManifest,
         target_tables: &[String],
-        apply_ddl: ApplyDdlFn,
+        strict_delta: bool,
+        apply_ddl: ApplyTelemetryDdlFn,
     ) -> Result<String> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
         Self::lock_promotion_tx(&tx, metadata_schema, "telemetry_columns").await?;
-        let activation = telemetry_spec_activation(manifest_yaml, target_tables);
-        let spec_id = run_telemetry_apply(apply_ddl, || async {
-            Self::activate_spec_tx(&tx, metadata_schema, manifest_yaml, &activation).await
-        })
+        let existing_rows = Self::load_active_telemetry_manifests_tx(&tx, metadata_schema).await?;
+        let existing: Vec<TelemetryColumnsManifest> =
+            existing_rows.iter().map(|(_, m)| m.clone()).collect();
+        // Validate the original live active set under lock BEFORE merging (R3 P1-09).
+        crate::promotion::validate_active_telemetry_manifests_consistent(&existing)
+            .map_err(anyhow::Error::new)?;
+        let merged = if strict_delta {
+            crate::promotion::merge_telemetry_promotion_delta(&existing, spec)
+                .map_err(anyhow::Error::new)?
+        } else {
+            crate::promotion::merge_telemetry_promotion_preserving_custom(&existing, spec)
+                .map_err(anyhow::Error::new)?
+        };
+        let merged_yaml = crate::promotion::telemetry_columns_manifest_to_yaml(&merged);
+        let activation = telemetry_spec_activation(&merged_yaml, target_tables);
+        let canonical_merged_family =
+            crate::promotion::canonicalize_telemetry_tables(&merged.target.tables);
+        let superseded_spec_ids: Vec<String> = existing_rows
+            .iter()
+            .filter(|(sid, m)| {
+                sid != &activation.spec_id
+                    && crate::promotion::canonicalize_telemetry_tables(&m.target.tables)
+                        == canonical_merged_family
+            })
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        let merged_for_ddl = merged.clone();
+        let spec_id = run_telemetry_apply(
+            || apply_ddl(merged_for_ddl),
+            || async {
+                Self::activate_spec_tx(
+                    &tx,
+                    metadata_schema,
+                    &merged_yaml,
+                    &activation,
+                    &superseded_spec_ids,
+                )
+                .await
+            },
+        )
         .await?;
+        // Re-load and validate the ACTUAL resulting active manifest set inside `tx` before COMMIT (R3 P1-09).
+        let final_rows = Self::load_active_telemetry_manifests_tx(&tx, metadata_schema).await?;
+        let final_manifests: Vec<TelemetryColumnsManifest> =
+            final_rows.into_iter().map(|(_, m)| m).collect();
+        crate::promotion::validate_active_telemetry_manifests_consistent(&final_manifests)
+            .map_err(anyhow::Error::new)?;
         tx.commit().await?;
         Ok(spec_id)
     }
@@ -463,7 +572,7 @@ impl MetadataStore for PostgresMetadataStore {
             || async { Self::load_business_manifest_tx(&tx, metadata_schema, table_name).await },
             apply_ddl,
             || async {
-                Self::activate_spec_tx(&tx, metadata_schema, manifest_yaml, &activation).await
+                Self::activate_spec_tx(&tx, metadata_schema, manifest_yaml, &activation, &[]).await
             },
         )
         .await?;

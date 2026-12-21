@@ -173,15 +173,22 @@ fn ensure_one_fact_scan_uses_timestamp_pruning(
     // as separate structured nodes, avoiding fragile associations in the
     // human-readable plan text.
     let explain = format!("EXPLAIN (FORMAT JSON) {query}");
-    let mut stmt = conn
-        .prepare(&explain)
-        .map_err(|e| anyhow::anyhow!("could not plan fact scan: {e}"))?;
+    let mut stmt = conn.prepare(&explain).map_err(|e| {
+        let msg = e.to_string();
+        anyhow::Error::new(e).context(format!("could not plan fact scan: {msg}"))
+    })?;
     let rows = stmt
         .query_map([], |row| row.get::<_, String>(1))
-        .map_err(|e| anyhow::anyhow!("could not read fact scan plan: {e}"))?;
+        .map_err(|e| {
+            let msg = e.to_string();
+            anyhow::Error::new(e).context(format!("could not read fact scan plan: {msg}"))
+        })?;
     let plan = rows
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| anyhow::anyhow!("could not read fact scan plan: {e}"))?
+        .map_err(|e| {
+            let msg = e.to_string();
+            anyhow::Error::new(e).context(format!("could not read fact scan plan: {msg}"))
+        })?
         .join("\n");
 
     let plan: serde_json::Value = serde_json::from_str(&plan)
@@ -1155,8 +1162,10 @@ fn sql_is_mutating_fact_ddl(sql: &str) -> bool {
 /// Shared checked `execute_batch` for paths that hold a raw `Connection`.
 pub(crate) fn execute_batch_checked(conn: &duckdb::Connection, sql: &str) -> anyhow::Result<()> {
     ensure_fact_scan_uses_timestamp_pruning(conn, sql)?;
-    conn.execute_batch(sql)
-        .map_err(|e| anyhow::anyhow!("execute_batch failed: {e}"))
+    conn.execute_batch(sql).map_err(|e| {
+        let msg = e.to_string();
+        anyhow::Error::new(e).context(format!("execute_batch failed: {msg}"))
+    })
 }
 
 /// Execute the repository-owned, fixed maintenance script as one trusted batch.
@@ -1177,8 +1186,23 @@ pub(crate) fn execute_batch_for_parquet_ingest(
     sql: &str,
 ) -> anyhow::Result<()> {
     ensure_fact_scan_uses_timestamp_pruning_for_ingest(conn, sql)?;
-    conn.execute_batch(sql)
-        .map_err(|e| anyhow::anyhow!("execute_batch failed: {e}"))
+    conn.execute_batch(sql).map_err(|e| {
+        let msg = e.to_string();
+        anyhow::Error::new(e).context(format!("execute_batch failed: {msg}"))
+    })
+}
+
+/// Writer-only checked `prepare` for statements scanning a temporary Parquet
+/// ingest input alongside a timestamp-bounded DuckLake fact table.
+pub(crate) fn prepare_for_parquet_ingest<'a>(
+    conn: &'a duckdb::Connection,
+    sql: &str,
+) -> anyhow::Result<duckdb::Statement<'a>> {
+    ensure_fact_scan_uses_timestamp_pruning_for_ingest(conn, sql)?;
+    conn.prepare(sql).map_err(|e| {
+        let msg = e.to_string();
+        anyhow::Error::new(e).context(format!("prepare failed: {msg}"))
+    })
 }
 
 /// Shared checked `prepare` so raw `Connection` callers cannot bypass D12.
@@ -1187,8 +1211,10 @@ pub(crate) fn prepare_checked<'a>(
     sql: &str,
 ) -> anyhow::Result<duckdb::Statement<'a>> {
     ensure_fact_scan_uses_timestamp_pruning(conn, sql)?;
-    conn.prepare(sql)
-        .map_err(|e| anyhow::anyhow!("prepare failed: {e}"))
+    conn.prepare(sql).map_err(|e| {
+        let msg = e.to_string();
+        anyhow::Error::new(e).context(format!("prepare failed: {msg}"))
+    })
 }
 
 #[cfg(test)]
@@ -1284,6 +1310,8 @@ mod tests {
         conn.execute_batch(
             "ALTER TABLE traces ADD COLUMN trace_id VARCHAR;\
              ALTER TABLE traces ADD COLUMN span_id VARCHAR;\
+             ALTER TABLE traces ADD COLUMN attributes VARIANT;\
+             ALTER TABLE traces ADD COLUMN resource_attributes VARIANT;\
              ALTER TABLE scores ADD COLUMN score_id VARCHAR;\
              ALTER TABLE scores ADD COLUMN trace_id VARCHAR;\
              ALTER TABLE scores ADD COLUMN span_id VARCHAR;\

@@ -9,44 +9,214 @@ pub const LINKS_ATTRIBUTE: &str = "__softprobe.links";
 /// Namespace prefix reserved for internal carriers; client telemetry must not use it.
 pub const RESERVED_ATTRIBUTE_PREFIX: &str = "__softprobe.";
 pub const RESERVED_PROMOTED_ATTRIBUTE_PREFIX: &str = "__softprobe.promoted.";
+/// Transient in-memory carrier carrying Step 3 pre-truncation MQ first-message (`index == 0`)
+/// eligibility into Step 5 telemetry & business promotions (R9 P1-20a/b). Stripped from untrusted
+/// OTLP input, stripped before Arrow/Parquet serialization (never persisted), and scrubbed on read.
+pub const MQ_FIRST_MESSAGE_ELIGIBILITY_ATTRIBUTE: &str = "__softprobe.mq_first_message_eligibility";
+/// Internal persisted Event-omission flags stored inside `traces.attributes` so TraceQL HTTP/DB/RPC/MQ
+/// and Resource-scoped suppression checks execute with ZERO `events` scans (§1.1, R5 P0-07/P1-21).
+/// Always stripped from user-facing API/Tempo responses and blocked from `tag_index`.
+pub const RESERVED_OMITTED_ATTRIBUTE_PREFIX: &str = "__softprobe.omitted.";
+pub const OMITTED_HTTP_REQ_BODY_ATTRIBUTE: &str = "__softprobe.omitted.http_req_body";
+pub const OMITTED_HTTP_RESP_BODY_ATTRIBUTE: &str = "__softprobe.omitted.http_resp_body";
+pub const OMITTED_HTTP_REQ_HEADERS_ATTRIBUTE: &str = "__softprobe.omitted.http_req_headers";
+pub const OMITTED_HTTP_RESP_HEADERS_ATTRIBUTE: &str = "__softprobe.omitted.http_resp_headers";
+pub const OMITTED_DB_BODY_ATTRIBUTE: &str = "__softprobe.omitted.db_body";
+pub const OMITTED_RPC_REQ_BODY_ATTRIBUTE: &str = "__softprobe.omitted.rpc_req_body";
+pub const OMITTED_RPC_RESP_BODY_ATTRIBUTE: &str = "__softprobe.omitted.rpc_resp_body";
+pub const OMITTED_MQ_BODY_ATTRIBUTE: &str = "__softprobe.omitted.mq_body";
+
+pub fn is_persisted_omission_attribute(key: &str) -> bool {
+    key.starts_with(RESERVED_OMITTED_ATTRIBUTE_PREFIX)
+}
+
+/// Derive the exact set of persisted `__softprobe.omitted.*` boolean keys from a Span's `events`
+/// so both SQL (`attributes['__softprobe.omitted.*']`) and summary-row Rust readers know
+/// side-specific Event omission state WITHOUT scanning `events` (R5 P0-07, R5 P1-21).
+pub fn compute_event_omission_flags(events: &[SpanEvent]) -> Vec<&'static str> {
+    use crate::payload_policy::{canonical_events, status_keys};
+    let mut req_body = false;
+    let mut req_hdr = false;
+    let mut resp_body = false;
+    let mut resp_hdr = false;
+    let mut db_body = false;
+    let mut rpc_req = false;
+    let mut rpc_resp = false;
+    let mut mq_total = 0usize;
+    let mut mq_omitted = 0usize;
+
+    for ev in events {
+        let body_omitted = ev
+            .attributes
+            .get(status_keys::PAYLOAD_OMITTED_REASON)
+            .is_some_and(|v| !v.trim().is_empty());
+        let hdr_omitted = ev
+            .attributes
+            .get(status_keys::PAYLOAD_HEADERS_OMITTED_REASON)
+            .is_some_and(|v| !v.trim().is_empty());
+        match ev.name.as_str() {
+            canonical_events::HTTP_REQUEST => {
+                req_body |= body_omitted;
+                req_hdr |= hdr_omitted;
+            }
+            canonical_events::HTTP_RESPONSE => {
+                resp_body |= body_omitted;
+                resp_hdr |= hdr_omitted;
+            }
+            canonical_events::DB_QUERY => db_body |= body_omitted,
+            canonical_events::RPC_REQUEST => rpc_req |= body_omitted,
+            canonical_events::RPC_RESPONSE => rpc_resp |= body_omitted,
+            canonical_events::MESSAGING_MESSAGE => {
+                mq_total += 1;
+                if body_omitted {
+                    mq_omitted += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    if req_body {
+        out.push(OMITTED_HTTP_REQ_BODY_ATTRIBUTE);
+    }
+    if req_hdr {
+        out.push(OMITTED_HTTP_REQ_HEADERS_ATTRIBUTE);
+    }
+    if resp_body {
+        out.push(OMITTED_HTTP_RESP_BODY_ATTRIBUTE);
+    }
+    if resp_hdr {
+        out.push(OMITTED_HTTP_RESP_HEADERS_ATTRIBUTE);
+    }
+    if db_body {
+        out.push(OMITTED_DB_BODY_ATTRIBUTE);
+    }
+    if rpc_req {
+        out.push(OMITTED_RPC_REQ_BODY_ATTRIBUTE);
+    }
+    if rpc_resp {
+        out.push(OMITTED_RPC_RESP_BODY_ATTRIBUTE);
+    }
+    if mq_total > 0 && mq_omitted == mq_total {
+        out.push(OMITTED_MQ_BODY_ATTRIBUTE);
+    }
+    out
+}
+
+/// Stamp trusted `__softprobe.omitted.*` internal flags into `span.attributes` from `span.events`
+/// (clearing any prior/untrusted `__softprobe.omitted.*` entries first) (R5 P0-07, R5 P1-21).
+pub fn stamp_event_omission_flags(span: &mut Span) {
+    span.attributes
+        .retain(|k, _| !is_persisted_omission_attribute(k));
+    for key in compute_event_omission_flags(&span.events) {
+        span.attributes.insert(key.to_string(), "true".to_string());
+    }
+}
 
 pub fn encode_instrumentation_scope(
     scope: &opentelemetry_proto::tonic::common::v1::InstrumentationScope,
 ) -> String {
-    let attributes = crate::models::key_values_to_map(&scope.attributes)
+    encode_instrumentation_scope_with_provenance(
+        scope,
+        crate::payload_policy::IngestProvenance::AuthorizedRecording,
+    )
+}
+
+pub fn encode_instrumentation_scope_with_provenance(
+    scope: &opentelemetry_proto::tonic::common::v1::InstrumentationScope,
+    provenance: crate::payload_policy::IngestProvenance,
+) -> String {
+    use crate::payload_policy::budgets;
+    let (name, version, attr_map) = if provenance.is_observation() {
+        let (name_b, _) = crate::ingest::normalize::truncate_utf8_bytes(
+            &scope.name,
+            budgets::NORMALIZED_DEFAULT_VALUE_MAX_BYTES,
+        );
+        let (ver_b, _) = crate::ingest::normalize::truncate_utf8_bytes(
+            &scope.version,
+            budgets::NORMALIZED_DEFAULT_VALUE_MAX_BYTES,
+        );
+        let (attrs, _) = crate::ingest::normalize::decode_otlp_key_values_bounded(
+            &scope.attributes,
+            budgets::NORMALIZED_MAX_ATTRIBUTES,
+            budgets::NORMALIZED_DEFAULT_VALUE_MAX_BYTES,
+        );
+        (name_b.to_string(), ver_b.to_string(), attrs)
+    } else {
+        (
+            scope.name.clone(),
+            scope.version.clone(),
+            crate::models::key_values_to_map(&scope.attributes),
+        )
+    };
+    let attributes = attr_map
         .into_iter()
         .map(|(key, value)| {
             serde_json::json!({
                 "key": key,
-                "value": {"stringValue": value},
+                "value": {"stringValue": crate::models::decode_stored_text(&value)},
             })
         })
         .collect::<Vec<_>>();
     serde_json::json!({
-        "name": scope.name,
-        "version": scope.version,
+        "name": name,
+        "version": version,
         "attributes": attributes,
     })
     .to_string()
 }
 
 pub fn encode_links(links: &[opentelemetry_proto::tonic::trace::v1::span::Link]) -> String {
-    serde_json::json!(links
+    encode_links_with_provenance(
+        links,
+        crate::payload_policy::IngestProvenance::AuthorizedRecording,
+    )
+}
+
+pub fn encode_links_with_provenance(
+    links: &[opentelemetry_proto::tonic::trace::v1::span::Link],
+    provenance: crate::payload_policy::IngestProvenance,
+) -> String {
+    use crate::payload_policy::budgets;
+    let slice = if provenance.is_observation() && links.len() > budgets::NORMALIZED_MAX_EVENTS {
+        &links[..budgets::NORMALIZED_MAX_EVENTS]
+    } else {
+        links
+    };
+    serde_json::json!(slice
         .iter()
         .map(|link| {
-            let attributes = crate::models::key_values_to_map(&link.attributes)
+            let (trace_state, attr_map) = if provenance.is_observation() {
+                let (ts_b, _) = crate::ingest::normalize::truncate_utf8_bytes(
+                    &link.trace_state,
+                    budgets::NORMALIZED_DEFAULT_VALUE_MAX_BYTES,
+                );
+                let (attrs, _) = crate::ingest::normalize::decode_otlp_key_values_bounded(
+                    &link.attributes,
+                    budgets::NORMALIZED_MAX_ATTRIBUTES,
+                    budgets::NORMALIZED_DEFAULT_VALUE_MAX_BYTES,
+                );
+                (ts_b.to_string(), attrs)
+            } else {
+                (
+                    link.trace_state.clone(),
+                    crate::models::key_values_to_map(&link.attributes),
+                )
+            };
+            let attributes = attr_map
                 .into_iter()
                 .map(|(key, value)| {
                     serde_json::json!({
                         "key": key,
-                        "value": {"stringValue": value},
+                        "value": {"stringValue": crate::models::decode_stored_text(&value)},
                     })
                 })
                 .collect::<Vec<_>>();
             serde_json::json!({
                 "traceId": hex::encode(&link.trace_id),
                 "spanId": hex::encode(&link.span_id),
-                "traceState": link.trace_state,
+                "traceState": trace_state,
                 "attributes": attributes,
                 "flags": link.flags,
             })
@@ -111,6 +281,10 @@ pub struct Span {
     pub http_response_status_code: Option<i32>,
     pub http_response_headers: Option<String>,
     pub http_response_body: Option<String>,
+    /// Infrastructure-owned physical ingest provenance (`traces.ingest_provenance VARCHAR NOT NULL`).
+    /// Never sourced from caller OTLP attributes or custom promotions (§1.2, §5.2.1).
+    #[serde(default)]
+    pub ingest_provenance: crate::payload_policy::IngestProvenance,
     // Partition day is derived from `timestamp` at write (year/month/day hive keys).
 }
 
@@ -165,11 +339,33 @@ impl Span {
         crate::storage::schema::arrow::spans_to_variant_record_batches_by_date(spans, schema)
     }
 
-    /// Create a Span from an OTLP span and resource attributes
+    /// Create a Span from an OTLP span and resource attributes (defaults to `Observation` provenance).
     pub fn from_otlp(
         otlp_span: opentelemetry_proto::tonic::trace::v1::Span,
         resource_attributes: &HashMap<String, String>,
     ) -> Result<Self> {
+        let (span, _) = Self::from_otlp_with_provenance(
+            otlp_span,
+            resource_attributes,
+            crate::payload_policy::IngestProvenance::Observation,
+        )?;
+        Ok(span)
+    }
+
+    /// Create a Span from an OTLP span under an explicit trusted [`IngestProvenance`].
+    ///
+    /// For `Observation`, enforces §4.1.A Step 1 raw decode anti-OOM caps (`512` attrs, `256` events,
+    /// `1 MiB` raw value with UTF-8 boundary truncation) and returns the set of span attribute keys
+    /// truncated during Step 1 so Step 3 can stamp `payload.truncated = "true"` when migrating them.
+    /// For `AuthorizedRecording` (§4.1.B), skips Step 1 observation truncation completely so >1 MiB
+    /// Target payloads stay 100% lossless.
+    pub fn from_otlp_with_provenance(
+        otlp_span: opentelemetry_proto::tonic::trace::v1::Span,
+        resource_attributes: &HashMap<String, String>,
+        provenance: crate::payload_policy::IngestProvenance,
+    ) -> Result<(Self, std::collections::HashSet<String>)> {
+        use crate::payload_policy::{budgets, status_keys, INGEST_PROVENANCE_COLUMN};
+
         // Reject timestamps outside the signed-nanosecond range so they can
         // never silently persist as epoch/null downstream.
         for label in [
@@ -190,15 +386,35 @@ impl Span {
                 event.time_unix_nano
             );
         }
-        let mut attributes = crate::models::key_values_to_map(&otlp_span.attributes);
+        let (mut attributes, truncated_span_attrs) = if provenance.is_observation() {
+            crate::ingest::normalize::decode_otlp_key_values_bounded(
+                &otlp_span.attributes,
+                budgets::RAW_DECODE_MAX_ATTRIBUTES,
+                budgets::RAW_DECODE_MAX_VALUE_BYTES,
+            )
+        } else {
+            (
+                crate::models::key_values_to_map(&otlp_span.attributes),
+                std::collections::HashSet::new(),
+            )
+        };
+        // Strip spoofed caller `ingest_provenance` attribute unconditionally.
+        attributes.retain(|k, _| !k.eq_ignore_ascii_case(INGEST_PROVENANCE_COLUMN));
+        let mut clean_resource_attributes = resource_attributes.clone();
+        clean_resource_attributes.retain(|k, _| !k.eq_ignore_ascii_case(INGEST_PROVENANCE_COLUMN));
+
         let canonical = canonicalize_multi_standard_llm_attributes(
             &otlp_span.name,
             &mut attributes,
-            resource_attributes,
+            &clean_resource_attributes,
         );
 
-        let events = otlp_span
-            .events
+        let raw_events = if provenance.is_observation() {
+            &otlp_span.events[..otlp_span.events.len().min(budgets::RAW_DECODE_MAX_EVENTS)]
+        } else {
+            &otlp_span.events[..]
+        };
+        let events = raw_events
             .iter()
             .map(|event| {
                 let event_timestamp = if event.time_unix_nano > 0 {
@@ -211,10 +427,29 @@ impl Span {
                     chrono::Utc::now()
                 };
 
+                let mut ev_attrs = if provenance.is_observation() {
+                    let (mut decoded, truncated_ev) =
+                        crate::ingest::normalize::decode_otlp_key_values_bounded(
+                            &event.attributes,
+                            budgets::RAW_DECODE_MAX_ATTRIBUTES,
+                            budgets::RAW_DECODE_MAX_VALUE_BYTES,
+                        );
+                    if !truncated_ev.is_empty() {
+                        decoded.insert(
+                            status_keys::PAYLOAD_TRUNCATED.to_string(),
+                            "true".to_string(),
+                        );
+                    }
+                    decoded
+                } else {
+                    crate::models::key_values_to_map(&event.attributes)
+                };
+                ev_attrs.retain(|k, _| !k.eq_ignore_ascii_case(INGEST_PROVENANCE_COLUMN));
+
                 SpanEvent {
                     name: event.name.clone(),
                     timestamp: event_timestamp,
-                    attributes: crate::models::key_values_to_map(&event.attributes),
+                    attributes: ev_attrs,
                 }
             })
             .collect();
@@ -249,16 +484,16 @@ impl Span {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         };
-        let app_id = non_empty(resource_attributes.get("sp.app.id"))
-            .or_else(|| non_empty(resource_attributes.get("sp_app_id")))
+        let app_id = non_empty(clean_resource_attributes.get("sp.app.id"))
+            .or_else(|| non_empty(clean_resource_attributes.get("sp_app_id")))
             .or_else(|| non_empty(attributes.get("sp_app_id")))
             .or_else(|| non_empty(attributes.get("sp.app.id")))
-            .or_else(|| non_empty(resource_attributes.get("service.name")))
-            .or_else(|| non_empty(resource_attributes.get("service_name")))
+            .or_else(|| non_empty(clean_resource_attributes.get("service.name")))
+            .or_else(|| non_empty(clean_resource_attributes.get("service_name")))
             .or_else(|| non_empty(attributes.get("service.name")))
             .or_else(|| non_empty(attributes.get("service_name")))
-            .or_else(|| non_empty(resource_attributes.get("appId")))
-            .or_else(|| non_empty(resource_attributes.get("app_id")))
+            .or_else(|| non_empty(clean_resource_attributes.get("appId")))
+            .or_else(|| non_empty(clean_resource_attributes.get("app_id")))
             .or_else(|| non_empty(attributes.get("appId")))
             .or_else(|| non_empty(attributes.get("app_id")))
             .unwrap_or_else(|| "unknown".to_string());
@@ -277,8 +512,8 @@ impl Span {
                 Some(hex::encode(&otlp_span.parent_span_id))
             },
             app_id,
-            organization_id: resource_attributes.get("sp.organization.id").cloned(),
-            workspace_id: resource_attributes.get("sp.tenant.id").cloned(),
+            organization_id: clean_resource_attributes.get("sp.organization.id").cloned(),
+            workspace_id: clean_resource_attributes.get("sp.tenant.id").cloned(),
             agent_id: None,
             agent_name: canonical.agent_name,
             message_type: otlp_span.name.clone(),
@@ -286,9 +521,9 @@ impl Span {
             timestamp,
             end_timestamp,
             attributes,
-            resource_attributes: resource_attributes.clone(),
+            resource_attributes: clean_resource_attributes,
             events,
-            // HTTP fields will be populated by extract_http_data_from_events()
+            // HTTP fields will be populated by extract_http_data_from_events() (and refined in Step 3-4)
             http_request_method: None,
             http_request_path: None,
             http_request_headers: None,
@@ -296,6 +531,7 @@ impl Span {
             http_response_status_code: None,
             http_response_headers: None,
             http_response_body: None,
+            ingest_provenance: provenance,
             status_code: otlp_span
                 .status
                 .as_ref()
@@ -312,82 +548,136 @@ impl Span {
         // Extract HTTP data from span events and attributes
         span.extract_http_data_from_events();
 
-        Ok(span)
+        Ok((span, truncated_span_attrs))
     }
 
-    /// Extract resource attributes from OTLP ResourceSpans
+    /// Extract resource attributes from OTLP ResourceSpans (unrestricted compatibility wrapper).
     pub fn extract_resource_attributes(
         resource_spans: &opentelemetry_proto::tonic::trace::v1::ResourceSpans,
     ) -> HashMap<String, String> {
-        match &resource_spans.resource {
-            Some(resource) => crate::models::key_values_to_map(&resource.attributes),
-            None => HashMap::new(),
-        }
+        Self::extract_resource_attributes_with_provenance(
+            resource_spans,
+            crate::payload_policy::IngestProvenance::AuthorizedRecording,
+        )
     }
 
-    /// Extract HTTP data from span events
-    /// Looks for `http.request` / `http.response` events and span-attribute fallbacks.
-    /// Request/response bodies accept the proxy/SDK keys (`http.request.body`, `http.response.body`)
-    /// and the OBI eBPF convention (`http.request.body.content`, `http.response.body.content`);
-    /// when both are present, the shorter legacy keys win.
-    fn extract_http_data_from_events(&mut self) {
-        // Find http.request event
-        if let Some(request_event) = self.events.iter().find(|e| e.name == "http.request") {
-            self.http_request_headers = request_event
-                .attributes
-                .get("http.request.headers")
-                .cloned();
-            self.http_request_body = request_event
-                .attributes
-                .get("http.request.body")
-                .or_else(|| request_event.attributes.get("http.request.body.content"))
-                .cloned();
-        }
+    /// Extract resource attributes with provenance-aware raw OTLP anti-OOM limits (§4.1.A Step 1):
+    /// `Observation` enforces raw decode caps (`512` attrs, `1 MiB` value); `AuthorizedRecording`
+    /// remains 100% lossless. Spoofed `ingest_provenance` is always stripped.
+    pub fn extract_resource_attributes_with_provenance(
+        resource_spans: &opentelemetry_proto::tonic::trace::v1::ResourceSpans,
+        provenance: crate::payload_policy::IngestProvenance,
+    ) -> HashMap<String, String> {
+        use crate::payload_policy::{budgets, IngestProvenance};
 
-        // Find http.response event
-        if let Some(response_event) = self.events.iter().find(|e| e.name == "http.response") {
-            self.http_response_headers = response_event
-                .attributes
-                .get("http.response.headers")
-                .cloned();
-            self.http_response_body = response_event
-                .attributes
-                .get("http.response.body")
-                .or_else(|| response_event.attributes.get("http.response.body.content"))
-                .cloned();
-        }
+        let mut map = match (&resource_spans.resource, provenance) {
+            (Some(resource), IngestProvenance::Observation) => {
+                let (decoded, _) = crate::ingest::normalize::decode_otlp_key_values_bounded(
+                    &resource.attributes,
+                    budgets::RAW_DECODE_MAX_ATTRIBUTES,
+                    budgets::RAW_DECODE_MAX_VALUE_BYTES,
+                );
+                decoded
+            }
+            (Some(resource), IngestProvenance::AuthorizedRecording) => {
+                crate::models::key_values_to_map(&resource.attributes)
+            }
+            (None, _) => HashMap::new(),
+        };
+        map.retain(|k, _| !k.eq_ignore_ascii_case(crate::payload_policy::INGEST_PROVENANCE_COLUMN));
+        map
+    }
 
-        // Fall back to span attributes when events do not carry HTTP payload fields.
-        if self.http_request_headers.is_none() {
-            self.http_request_headers = self.attributes.get("http.request.headers").cloned();
+    /// Extract HTTP data across ALL same-side `http.request` / `http.response` Events and attribute
+    /// aliases (all 8 shared HTTP body aliases) for `AuthorizedRecording` (§4.1.B, P0-04).
+    ///
+    /// - Resolves request and response bodies independently across every same-side Event (so a
+    ///   headers-only first Event never masks a body-bearing second Event with >1 MiB Target).
+    /// - If >1 same-side Events carry a body, leaves the physical body column `None` while retaining
+    ///   all original Events intact so downstream `MockerRowMapper` detects `UNKNOWN_OR_AMBIGUOUS`.
+    pub(crate) fn extract_http_data_from_events(&mut self) {
+        use crate::payload_policy::{canonical_events, PayloadPolicy};
+
+        // Request side: scan ALL `http.request` events independently.
+        let mut req_bodies: Vec<String> = Vec::new();
+        let mut req_headers: Option<String> = None;
+        for ev in self
+            .events
+            .iter()
+            .filter(|e| e.name == canonical_events::HTTP_REQUEST)
+        {
+            if req_headers.is_none() {
+                if let Some(h) = ev.attributes.get(canonical_events::HTTP_REQUEST_HEADERS) {
+                    req_headers = Some(crate::models::decode_stored_text(h).to_owned());
+                }
+            }
+            if let Some(body) = PayloadPolicy::HTTP_REQUEST_BODY_ALIASES
+                .iter()
+                .find_map(|alias| ev.attributes.get(*alias))
+            {
+                req_bodies.push(crate::models::decode_stored_text(body).to_owned());
+            }
         }
-        if self.http_request_body.is_none() {
-            self.http_request_body = self
-                .attributes
-                .get("http.request.body")
-                .or_else(|| self.attributes.get("http.request.body.content"))
-                .cloned();
+        self.http_request_headers = req_headers.or_else(|| {
+            self.attributes
+                .get(canonical_events::HTTP_REQUEST_HEADERS)
+                .map(|v| crate::models::decode_stored_text(v).to_owned())
+        });
+        self.http_request_body = match req_bodies.len() {
+            1 => req_bodies.into_iter().next(),
+            0 => PayloadPolicy::HTTP_REQUEST_BODY_ALIASES
+                .iter()
+                .find_map(|alias| self.attributes.get(*alias))
+                .map(|v| crate::models::decode_stored_text(v).to_owned()),
+            _ => None, // Preserve Backend UNKNOWN_OR_AMBIGUOUS detection for competing same-side bodies.
+        };
+
+        // Response side: scan ALL `http.response` events independently.
+        let mut resp_bodies: Vec<String> = Vec::new();
+        let mut resp_headers: Option<String> = None;
+        for ev in self
+            .events
+            .iter()
+            .filter(|e| e.name == canonical_events::HTTP_RESPONSE)
+        {
+            if resp_headers.is_none() {
+                if let Some(h) = ev.attributes.get(canonical_events::HTTP_RESPONSE_HEADERS) {
+                    resp_headers = Some(crate::models::decode_stored_text(h).to_owned());
+                }
+            }
+            if let Some(body) = PayloadPolicy::HTTP_RESPONSE_BODY_ALIASES
+                .iter()
+                .find_map(|alias| ev.attributes.get(*alias))
+            {
+                resp_bodies.push(crate::models::decode_stored_text(body).to_owned());
+            }
         }
-        if self.http_response_headers.is_none() {
-            self.http_response_headers = self.attributes.get("http.response.headers").cloned();
-        }
-        if self.http_response_body.is_none() {
-            self.http_response_body = self
-                .attributes
-                .get("http.response.body")
-                .or_else(|| self.attributes.get("http.response.body.content"))
-                .cloned();
-        }
+        self.http_response_headers = resp_headers.or_else(|| {
+            self.attributes
+                .get(canonical_events::HTTP_RESPONSE_HEADERS)
+                .map(|v| crate::models::decode_stored_text(v).to_owned())
+        });
+        self.http_response_body = match resp_bodies.len() {
+            1 => resp_bodies.into_iter().next(),
+            0 => PayloadPolicy::HTTP_RESPONSE_BODY_ALIASES
+                .iter()
+                .find_map(|alias| self.attributes.get(*alias))
+                .map(|v| crate::models::decode_stored_text(v).to_owned()),
+            _ => None, // Preserve Backend UNKNOWN_OR_AMBIGUOUS detection for competing same-side bodies.
+        };
 
         // Extract standard HTTP attributes from span attributes
-        self.http_request_method = self.attributes.get("http.request.method").cloned();
+        self.http_request_method = self
+            .attributes
+            .get("http.request.method")
+            .map(|v| crate::models::decode_stored_text(v).to_owned());
         self.http_request_path = self
             .attributes
             .get("http.request.path")
             .or_else(|| self.attributes.get("http.target"))
             .or_else(|| self.attributes.get("url.path"))
             .or_else(|| self.attributes.get("http.route"))
-            .cloned();
+            .map(|v| crate::models::decode_stored_text(v).to_owned());
 
         // Extract response status code from span attributes
         if let Some(status_code_str) = self.attributes.get("http.response.status_code") {
@@ -532,21 +822,27 @@ fn canonicalize_multi_standard_llm_attributes(
         }),
     };
 
+    // Strict raw `session.id` extraction without pre-validation trimming (§2, P1-02).
     let session_id = if is_recording {
-        first_non_empty(
-            attrs,
-            &[
-                sp::SESSION_ID,
-                sp::SESSION_ID_UNDERSCORE,
-                crate::models::attr_keys::otel::SESSION_ID,
-            ],
-        )
-        .map(str::to_owned)
+        [
+            sp::SESSION_ID,
+            sp::SESSION_ID_UNDERSCORE,
+            crate::models::attr_keys::otel::SESSION_ID,
+        ]
+        .iter()
+        .find_map(|key| attrs.get(*key).filter(|val| is_valid_session_id(val)))
+        .cloned()
     } else {
-        first_non_empty(attrs, SESSION_ID_PRECEDENCE).map(str::to_owned)
+        SESSION_ID_PRECEDENCE
+            .iter()
+            .find_map(|key| attrs.get(*key).filter(|val| is_valid_session_id(val)))
+            .cloned()
     };
     if let Some(ref sid) = session_id {
-        if first_non_empty(attrs, &[sp::SESSION_ID]).is_none() {
+        if attrs
+            .get(sp::SESSION_ID)
+            .is_none_or(|val| !is_valid_session_id(val))
+        {
             attrs.insert(sp::SESSION_ID.to_string(), sid.clone());
         }
     }
@@ -586,11 +882,17 @@ impl std::fmt::Display for SpanValidationError {
 
 impl std::error::Error for SpanValidationError {}
 
+/// Validate raw `session.id` against the frozen §2 cross-repo syntax WITHOUT trimming:
+/// exact `1..=128` bytes, every byte in printable non-whitespace ASCII `0x21..=0x7E`.
 pub fn is_valid_session_id(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    !trimmed.is_empty()
-        && trimmed.len() <= 128
-        && trimmed.bytes().all(|b| (b'!'..=b'~').contains(&b))
+    use crate::payload_policy::{
+        SESSION_ID_ASCII_MAX, SESSION_ID_ASCII_MIN, SESSION_ID_MAX_BYTES, SESSION_ID_MIN_BYTES,
+    };
+    let bytes = raw.as_bytes();
+    (SESSION_ID_MIN_BYTES..=SESSION_ID_MAX_BYTES).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|&b| (SESSION_ID_ASCII_MIN..=SESSION_ID_ASCII_MAX).contains(&b))
 }
 
 pub fn is_recording_span(span: &Span) -> bool {
@@ -599,6 +901,93 @@ pub fn is_recording_span(span: &Span) -> bool {
         .get(sp::OBSERVATION_TYPE)
         .or_else(|| span.resource_attributes.get(sp::OBSERVATION_TYPE))
         .is_some_and(|v| v.trim() == "recording")
+}
+
+/// Unified §1.2 `isObservationVisible` predicate (fail-closed across all observation readers &
+/// materializers).
+///
+/// A span is observation-visible iff:
+/// 1. `sp.obs.mode` is absent or exact `"legacy"` (checked on both Span and Resource attributes), AND
+/// 2. No replay ID is non-empty across all 6 replay ID keys (Span/Resource/promoted carrier), AND
+/// 3. No replay environment equals `2` across all 4 replay env keys (Span/Resource/promoted carrier), AND
+/// 4. No replay mode (`sp.mode` OR `sp_mode`, trimmed & case-insensitive) is in `{"replay", "full-replay"}`
+///    across both Span and Resource attributes.
+pub fn is_observation_visible_span(span: &Span) -> bool {
+    use crate::payload_policy::visibility;
+
+    // 1) sp.obs.mode must be absent or exact "legacy".
+    if let Some(mode) = span.attributes.get(visibility::OBS_MODE_KEY) {
+        if mode != visibility::OBS_MODE_ALLOWED_VISIBLE {
+            return false;
+        }
+    }
+    if let Some(mode) = span.resource_attributes.get(visibility::OBS_MODE_KEY) {
+        if mode != visibility::OBS_MODE_ALLOWED_VISIBLE {
+            return false;
+        }
+    }
+
+    // 2) Replay ID keys (all 6) on Span, Resource, or promoted carrier.
+    for key in visibility::REPLAY_ID_KEYS {
+        if span
+            .attributes
+            .get(*key)
+            .is_some_and(|v| !v.trim().is_empty())
+            || span
+                .resource_attributes
+                .get(*key)
+                .is_some_and(|v| !v.trim().is_empty())
+        {
+            return false;
+        }
+    }
+    let promoted_replay_id = format!("{RESERVED_PROMOTED_ATTRIBUTE_PREFIX}record_replay_id");
+    if span
+        .attributes
+        .get(&promoted_replay_id)
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return false;
+    }
+
+    // 3) Replay environment == 2 (all 4 keys) on Span, Resource, or promoted carrier.
+    // Use numeric parsing matching SQL `TRY_CAST(trimmed AS BIGINT) = 2` (covers `"2"`, `"02"`, `"\r2\n"`).
+    let is_replay_env_two = |raw: &str| raw.trim().parse::<i64>().ok() == Some(2);
+    for key in visibility::REPLAY_ENVIRONMENT_KEYS {
+        if span
+            .attributes
+            .get(*key)
+            .is_some_and(|v| is_replay_env_two(v))
+            || span
+                .resource_attributes
+                .get(*key)
+                .is_some_and(|v| is_replay_env_two(v))
+        {
+            return false;
+        }
+    }
+    let promoted_env = format!("{RESERVED_PROMOTED_ATTRIBUTE_PREFIX}record_environment");
+    if span
+        .attributes
+        .get(&promoted_env)
+        .is_some_and(|v| is_replay_env_two(v))
+    {
+        return false;
+    }
+
+    // 4) Replay mode (BOTH `sp.mode` and `sp_mode`, trimmed case-insensitive) IN ('replay', 'full-replay').
+    for key in visibility::REPLAY_MODE_KEYS {
+        for map in [&span.attributes, &span.resource_attributes] {
+            if let Some(raw) = map.get(*key) {
+                let norm = raw.trim().to_ascii_lowercase();
+                if visibility::REPLAY_MODE_VALUES.contains(&norm.as_str()) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    true
 }
 
 fn recording_span_session_id(span: &Span) -> Option<String> {
@@ -610,7 +999,7 @@ fn recording_span_session_id(span: &Span) -> Option<String> {
                 .get(key)
                 .filter(|val| is_valid_session_id(val))
         })
-        .map(|val| val.trim().to_owned())
+        .cloned()
 }
 
 fn strip_invalid_session_aliases(attrs: &mut std::collections::HashMap<String, String>) {
@@ -672,13 +1061,13 @@ fn parse_baggage_header_pair(header: &str) -> (Option<String>, Option<String>) {
         if key != "sp.session.id" && key != "session.id" {
             continue;
         }
-        let Some(decoded) = percent_decode_strict(raw_v.trim()) else {
+        let Some(decoded) = percent_decode_strict(raw_v) else {
             continue;
         };
         if !is_valid_session_id(&decoded) {
             continue;
         }
-        let sid = decoded.trim().to_string();
+        let sid = decoded;
         if key == "sp.session.id" {
             return (Some(sid), fallback);
         }
@@ -707,7 +1096,7 @@ where
 }
 
 fn extract_baggage_from_raw_value(raw: &str) -> (Option<String>, Option<String>) {
-    let stripped = crate::models::strip_nested_json_prefix(raw).unwrap_or(raw);
+    let stripped = crate::models::decode_stored_text(raw);
     if stripped.trim_start().starts_with('[') {
         if let Ok(items) = serde_json::from_str::<Vec<String>>(stripped) {
             let mut fallback: Option<String> = None;
@@ -740,7 +1129,7 @@ fn extract_baggage_from_map(attrs: &HashMap<String, String>) -> Option<String> {
         }
     }
     if let Some(raw_headers) = attrs.get("http.request.headers") {
-        let stripped = crate::models::strip_nested_json_prefix(raw_headers).unwrap_or(raw_headers);
+        let stripped = crate::models::decode_stored_text(raw_headers);
         if let Ok(obj) = serde_json::from_str::<HashMap<String, serde_json::Value>>(stripped) {
             for (k, v) in obj {
                 if !k.eq_ignore_ascii_case("baggage") {
@@ -841,7 +1230,7 @@ pub fn validate_and_normalize_ingest_batch_with_baggage(
                         .filter(|val| is_valid_session_id(val))
                 })
             })
-            .map(|val| val.trim().to_owned());
+            .cloned();
 
         strip_invalid_session_aliases(&mut span.attributes);
         strip_invalid_session_aliases(&mut span.resource_attributes);
@@ -929,6 +1318,7 @@ mod tests {
             http_response_status_code: None,
             http_response_headers: None,
             http_response_body: None,
+            ingest_provenance: crate::payload_policy::IngestProvenance::Observation,
         }
     }
 
@@ -1931,8 +2321,10 @@ mod tests {
         };
         use chrono::Utc;
 
-        assert!(is_valid_session_id("sess-123_ABC:ok+plus"));
-        assert!(is_valid_session_id("  trimmed-ok  "));
+        assert!(is_valid_session_id("sess-123_ABC:ok+plus=eq"));
+        assert!(!is_valid_session_id("  trimmed-ok  "));
+        assert!(!is_valid_session_id(" abc "));
+        assert!(!is_valid_session_id("\tabc\n"));
         assert!(!is_valid_session_id(""));
         assert!(!is_valid_session_id("   "));
         assert!(!is_valid_session_id("has space"));
@@ -1946,8 +2338,10 @@ mod tests {
         slice_baggage_span.span_id = "02".to_string();
         slice_baggage_span.attributes.insert(
             "http.request.header.baggage".to_string(),
-            r#"sp.json:["other=1","sp.session.id=sess%3Aslice+ok;ttl=30,session.id=fallback"]"#
-                .to_string(),
+            format!(
+                r#"{}["other=1","sp.session.id=sess%3Aslice+ok;ttl=30,session.id=fallback"]"#,
+                crate::models::NESTED_JSON_PREFIX
+            ),
         );
 
         let mut headers_baggage_span = base_span();
@@ -1956,7 +2350,10 @@ mod tests {
         headers_baggage_span.span_id = "03".to_string();
         headers_baggage_span.attributes.insert(
             "http.request.headers".to_string(),
-            r#"sp.json:{"Baggage":["foo=bar","session.id=sess-from-json;p=1"]}"#.to_string(),
+            format!(
+                r#"{}{{"Baggage":["foo=bar","session.id=sess-from-json;p=1"]}}"#,
+                crate::models::NESTED_JSON_PREFIX
+            ),
         );
 
         let mut event_baggage_span = base_span();

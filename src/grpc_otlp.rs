@@ -17,6 +17,15 @@ use tonic::codec::CompressionEncoding;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
 
+/// Optional pre-ingest validator executed on the decoded OTLP/gRPC [`ExportTraceServiceRequest`]
+/// before [`process_traces_with_baggage`]. Allows embedding hosts (e.g. Blackbox) to enforce
+/// identical observation reserved-attribute guards and promotion readiness across HTTP and gRPC.
+pub type OtlpTracePreIngestHook = std::sync::Arc<
+    dyn Fn(&ExportTraceServiceRequest, &tonic::metadata::MetadataMap) -> Result<(), Status>
+        + Send
+        + Sync,
+>;
+
 /// gRPC [`TraceService`] implementation; exposed for `integration-e2e` tests that assert OTLP/gRPC parity with HTTP ingest.
 pub struct GrpcTraceService {
     pub state: AppState,
@@ -28,28 +37,36 @@ impl TraceService for GrpcTraceService {
         &self,
         request: Request<ExportTraceServiceRequest>,
     ) -> Result<Response<ExportTraceServiceResponse>, Status> {
-        export_traces(&self.state, None, request).await
+        export_traces(&self.state, None, None, request).await
     }
 }
 
-struct LocalTraceService {
+struct HookedTraceService {
     state: AppState,
-    auth: crate::authn::WorkspaceAuth,
+    local_auth: Option<crate::authn::WorkspaceAuth>,
+    pre_ingest: Option<OtlpTracePreIngestHook>,
 }
 
 #[tonic::async_trait]
-impl TraceService for LocalTraceService {
+impl TraceService for HookedTraceService {
     async fn export(
         &self,
         request: Request<ExportTraceServiceRequest>,
     ) -> Result<Response<ExportTraceServiceResponse>, Status> {
-        export_traces(&self.state, Some(&self.auth), request).await
+        export_traces(
+            &self.state,
+            self.local_auth.as_ref(),
+            self.pre_ingest.as_ref(),
+            request,
+        )
+        .await
     }
 }
 
 async fn export_traces(
     state: &AppState,
     local_auth: Option<&crate::authn::WorkspaceAuth>,
+    pre_ingest: Option<&OtlpTracePreIngestHook>,
     request: Request<ExportTraceServiceRequest>,
 ) -> Result<Response<ExportTraceServiceResponse>, Status> {
     let metadata = request.metadata().clone();
@@ -65,12 +82,16 @@ async fn export_traces(
         Some(auth) => auth.clone(),
         None => extract_grpc_workspace_auth(state, &metadata).await?,
     };
+    if let Some(hook) = pre_ingest {
+        hook(&inner, &metadata)?;
+    }
     process_traces_with_baggage(
         state.clone(),
         inner,
         body_size,
         Some(auth),
         &baggage_headers,
+        crate::payload_policy::IngestProvenance::Observation,
     )
     .await
     .map_err(|e| {
@@ -199,10 +220,27 @@ pub async fn run_trace_grpc_server_with_shutdown<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    run_trace_grpc_server_with_hook(addr, state, None, shutdown).await
+}
+
+/// Serve authenticated OTLP/gRPC with an optional pre-ingest observation validator hook.
+pub async fn run_trace_grpc_server_with_hook<F>(
+    addr: std::net::SocketAddr,
+    state: AppState,
+    pre_ingest: Option<OtlpTracePreIngestHook>,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     if state.workspaces.control_plane().is_none() {
         anyhow::bail!("gRPC ingest requires control-plane runtime");
     }
-    let svc = GrpcTraceService { state };
+    let svc = HookedTraceService {
+        state,
+        local_auth: None,
+        pre_ingest,
+    };
     Server::builder()
         .add_service(grpc_trace_service(svc))
         .serve_with_shutdown(addr, shutdown)
@@ -216,9 +254,25 @@ pub async fn run_trace_grpc_server_local(
     state: AppState,
     auth: crate::authn::WorkspaceAuth,
 ) -> anyhow::Result<()> {
+    run_trace_grpc_server_local_with_hook(listener, state, auth, None).await
+}
+
+/// Serve OTLP/gRPC for a single local workspace on a prebound listener with an optional
+/// pre-ingest observation validator hook.
+pub async fn run_trace_grpc_server_local_with_hook(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+    auth: crate::authn::WorkspaceAuth,
+    pre_ingest: Option<OtlpTracePreIngestHook>,
+) -> anyhow::Result<()> {
     let incoming = tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));
+    let svc = HookedTraceService {
+        state,
+        local_auth: Some(auth),
+        pre_ingest,
+    };
     Server::builder()
-        .add_service(grpc_trace_service(LocalTraceService { state, auth }))
+        .add_service(grpc_trace_service(svc))
         .serve_with_incoming(incoming)
         .await?;
     Ok(())

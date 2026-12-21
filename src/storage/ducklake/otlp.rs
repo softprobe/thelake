@@ -12,6 +12,17 @@ use std::sync::Arc;
 
 use super::DuckLakeWriter;
 
+pub(crate) type BrowserSpanKey = (Option<String>, i64, String, String);
+
+pub(super) fn browser_span_key(span: &Span) -> BrowserSpanKey {
+    (
+        span.workspace_id.clone(),
+        crate::models::event_time::to_ns(span.timestamp),
+        span.trace_id.clone(),
+        span.span_id.clone(),
+    )
+}
+
 fn is_browser_span(span: &Span) -> bool {
     #[derive(serde::Deserialize)]
     struct InstrumentationScope<'a> {
@@ -29,28 +40,31 @@ fn is_browser_span(span: &Span) -> bool {
         })
 }
 
+fn dedupe_browser_spans(spans: Vec<Span>) -> Vec<Span> {
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::with_capacity(spans.len());
+    for span in spans {
+        if seen.insert(browser_span_key(&span)) {
+            deduped.push(span);
+        }
+    }
+    deduped
+}
+
 fn browser_span_batches(
-    spans: Vec<Span>,
+    spans: &[Span],
     schema: &::arrow::datatypes::Schema,
 ) -> Result<Vec<(crate::sql::QueryWindow, ::arrow::record_batch::RecordBatch)>> {
     let mut days = BTreeMap::<_, Vec<Span>>::new();
-    let mut seen = HashSet::new();
     for span in spans {
-        if seen.insert((
-            span.workspace_id.clone(),
-            span.timestamp,
-            span.trace_id.clone(),
-            span.span_id.clone(),
-        )) {
-            days.entry(span.timestamp.date_naive())
-                .or_default()
-                .push(span);
-        }
+        days.entry(span.timestamp.date_naive())
+            .or_default()
+            .push(span.clone());
     }
     days.into_values()
-        .map(|spans| {
-            let from = spans.iter().map(|span| span.timestamp).min().unwrap();
-            let to = spans.iter().map(|span| span.timestamp).max().unwrap();
+        .map(|day_spans| {
+            let from = day_spans.iter().map(|span| span.timestamp).min().unwrap();
+            let to = day_spans.iter().map(|span| span.timestamp).max().unwrap();
             // DuckDB folds identical bounds into equality. Keep an interval so
             // the fact-scan gate can verify both bounds in the optimized plan.
             let from = if from == to {
@@ -59,7 +73,7 @@ fn browser_span_batches(
                 from
             };
             let window = crate::sql::QueryWindow { from, to };
-            Span::to_record_batch(&spans, schema).map(|batch| (window, batch))
+            Span::to_record_batch(&day_spans, schema).map(|batch| (window, batch))
         })
         .collect()
 }
@@ -73,7 +87,7 @@ impl DuckLakeWriter {
         batches.into_iter().flatten().collect()
     }
 
-    pub(super) fn telemetry_columns_for_table(
+    pub(crate) fn telemetry_columns_for_table(
         manifests: &[TelemetryColumnsManifest],
         table: TelemetryTable,
     ) -> Vec<PromotionColumn> {
@@ -86,7 +100,7 @@ impl DuckLakeWriter {
             .collect()
     }
 
-    pub(super) fn apply_span_promotions(
+    pub(crate) fn apply_span_promotions(
         spans: &mut [Span],
         columns: &[PromotionColumn],
     ) -> Result<()> {
@@ -104,7 +118,10 @@ impl DuckLakeWriter {
                 attributes: &span.attributes,
                 events: &events,
                 http_request_body: span.http_request_body.as_deref(),
+                http_request_headers: span.http_request_headers.as_deref(),
                 http_response_body: span.http_response_body.as_deref(),
+                http_response_headers: span.http_response_headers.as_deref(),
+                provenance: span.ingest_provenance,
             };
             let mut promoted = Vec::new();
             for column in columns {
@@ -130,7 +147,10 @@ impl DuckLakeWriter {
                 attributes: &log.attributes,
                 events: &[],
                 http_request_body: None,
+                http_request_headers: None,
                 http_response_body: None,
+                http_response_headers: None,
+                provenance: crate::payload_policy::IngestProvenance::Observation,
             };
             let mut promoted = Vec::new();
             for column in columns {
@@ -146,9 +166,38 @@ impl DuckLakeWriter {
         Ok(())
     }
 
-    pub(crate) async fn write_span_batches(
+    pub(crate) fn is_browser_span(span: &Span) -> bool {
+        is_browser_span(span)
+    }
+
+    /// Deduplicate browser spans within the batch AND against already-committed rows in DuckLake
+    /// under the exclusive browser-span write lock, prepare `PostCommitHooks` strictly BEFORE
+    /// DuckLake `COMMIT` on the accepted subset (§4.1.A Steps 7–8, R12 P1-02), and bind post-commit
+    /// delivery to the owned commit task so a caller timeout cannot orphan committed hooks (R12 P1-03).
+    pub(crate) async fn write_browser_spans_with_hooks(
         &self,
-        manifests: &[TelemetryColumnsManifest],
+        columns: &[PromotionColumn],
+        browser_spans: Vec<Span>,
+        post_commit: crate::ingest::PostCommitHooks,
+        tenant: String,
+        commit_started: std::time::Instant,
+    ) -> Result<Option<tokio::task::JoinHandle<()>>> {
+        if browser_spans.is_empty() {
+            return Ok(None);
+        }
+        for span in &browser_spans {
+            self.validate_shared_ownership(span.workspace_id.as_deref(), "span")?;
+        }
+        let deduped = dedupe_browser_spans(browser_spans);
+        let schema = TraceTable::schema_with_promoted_columns(columns);
+        let daily_batches = browser_span_batches(&deduped, &schema)?;
+        self.write_browser_span_batches(daily_batches, deduped, post_commit, tenant, commit_started)
+            .await
+    }
+
+    pub(crate) async fn write_non_browser_span_batches(
+        &self,
+        columns: &[PromotionColumn],
         batches: Vec<Vec<Span>>,
     ) -> Result<()> {
         if batches.is_empty() {
@@ -159,20 +208,12 @@ impl DuckLakeWriter {
                 self.validate_shared_ownership(span.workspace_id.as_deref(), "span")?;
             }
         }
-        let mut spans = Self::flatten_spans(batches);
+        let spans = Self::flatten_spans(batches);
         if spans.is_empty() {
             return Ok(());
         }
-        let columns = Self::telemetry_columns_for_table(manifests, TelemetryTable::Traces);
-        Self::apply_span_promotions(&mut spans, &columns)?;
-        let schema = TraceTable::schema_with_promoted_columns(&columns);
-        let (browser_spans, other_spans): (Vec<_>, Vec<_>) =
-            spans.into_iter().partition(is_browser_span);
-        // Commit retries separately first. If the regular append fails, a
-        // subsequent attempt can safely re-submit the browser spans.
-        self.write_browser_span_batches(browser_span_batches(browser_spans, &schema)?)
-            .await?;
-        let record_batches = Span::to_variant_record_batches_by_date(other_spans, &schema)?;
+        let schema = TraceTable::schema_with_promoted_columns(columns);
+        let record_batches = Span::to_variant_record_batches_by_date(spans, &schema)?;
         self.write_record_batches_internal_with_ducklake(
             self.physical_scope(),
             "traces",
@@ -180,6 +221,35 @@ impl DuckLakeWriter {
             None,
         )
         .await
+    }
+
+    pub(crate) async fn write_promoted_span_batches(
+        &self,
+        columns: &[PromotionColumn],
+        batches: Vec<Vec<Span>>,
+    ) -> Result<()> {
+        if batches.is_empty() {
+            return Ok(());
+        }
+        let spans = Self::flatten_spans(batches);
+        if spans.is_empty() {
+            return Ok(());
+        }
+        let (browser_spans, other_spans): (Vec<_>, Vec<_>) =
+            spans.into_iter().partition(is_browser_span);
+        // Commit retries separately first. If the regular append fails, a
+        // subsequent attempt can safely re-submit the browser spans.
+        let _ = self
+            .write_browser_spans_with_hooks(
+                columns,
+                browser_spans,
+                crate::ingest::PostCommitHooks::default(),
+                String::new(),
+                std::time::Instant::now(),
+            )
+            .await?;
+        self.write_non_browser_span_batches(columns, vec![other_spans])
+            .await
     }
 
     pub(crate) async fn write_log_batches(

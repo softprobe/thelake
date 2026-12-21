@@ -66,6 +66,24 @@ impl TagFlushThrottle {
         }
     }
 
+    /// Read-only check whether at least one entry would be due right now (never mutates throttle state).
+    pub fn has_due(&self, entries: &[TagEntry], now: Instant) -> bool {
+        if entries.is_empty() {
+            return false;
+        }
+        let guard = self.last_flushed.lock().expect("tag flush throttle lock");
+        let window_ns = i64::try_from(self.window.as_nanos()).unwrap_or(i64::MAX);
+        entries.iter().any(|entry| match guard.get(&entry.tag) {
+            Some(&(prev_at, prev_mask, prev_ts)) => {
+                let window_elapsed = now.saturating_duration_since(prev_at) >= self.window;
+                let new_source_bit = (entry.source_mask & !prev_mask) != 0;
+                let newer_event_time = entry.last_seen_ns > prev_ts.saturating_add(window_ns);
+                window_elapsed || new_source_bit || newer_event_time
+            }
+            None => true,
+        })
+    }
+
     pub fn filter_due(&self, entries: Vec<TagEntry>, now: Instant) -> Vec<TagEntry> {
         let mut guard = self.last_flushed.lock().expect("tag flush throttle lock");
         let window_ns = i64::try_from(self.window.as_nanos()).unwrap_or(i64::MAX);
@@ -122,17 +140,30 @@ fn record_tag(map: &mut HashMap<String, (i64, i16)>, key: &str, ts_ns: i64, sour
 }
 
 /// Fold distinct tag keys, max span timestamp (ns), and source bitmask from committed batches.
+///
+/// Enforces §1.2 `isObservationVisible` and §4.2 Gate 1 `PayloadPolicy` across Span, Resource,
+/// Event (explicit low-cardinality whitelist), and Link attributes.
 pub fn fold_tag_entries(batches: &[Vec<Span>]) -> Vec<TagEntry> {
+    use crate::payload_policy::{PayloadPolicy, TagSource};
+
     let mut map: HashMap<String, (i64, i16)> = HashMap::new();
     for span in batches.iter().flatten() {
+        if !crate::models::span::is_observation_visible_span(span) {
+            continue;
+        }
         let ts_ns = crate::models::event_time::to_ns(span.timestamp);
         for key in span.attributes.keys() {
-            if key != INSTRUMENTATION_SCOPE_ATTRIBUTE && key != LINKS_ATTRIBUTE {
+            if key != INSTRUMENTATION_SCOPE_ATTRIBUTE
+                && key != LINKS_ATTRIBUTE
+                && PayloadPolicy::allow_tag_key(TagSource::Span, key)
+            {
                 record_tag(&mut map, key, ts_ns, TAG_SOURCE_SPAN_OR_RESOURCE);
             }
         }
         for key in span.resource_attributes.keys() {
-            record_tag(&mut map, key, ts_ns, TAG_SOURCE_SPAN_OR_RESOURCE);
+            if PayloadPolicy::allow_tag_key(TagSource::Resource, key) {
+                record_tag(&mut map, key, ts_ns, TAG_SOURCE_SPAN_OR_RESOURCE);
+            }
         }
         if !span.app_id.is_empty() {
             record_tag(&mut map, "service.name", ts_ns, TAG_SOURCE_SPAN_OR_RESOURCE);
@@ -146,13 +177,17 @@ pub fn fold_tag_entries(batches: &[Vec<Span>]) -> Vec<TagEntry> {
         }
         for event in &span.events {
             for key in event.attributes.keys() {
-                record_tag(&mut map, key, ts_ns, TAG_SOURCE_EVENT_OR_LINK);
+                if PayloadPolicy::allow_tag_key(TagSource::Event, key) {
+                    record_tag(&mut map, key, ts_ns, TAG_SOURCE_EVENT_OR_LINK);
+                }
             }
         }
         if let Some(raw_links) = span.attributes.get(LINKS_ATTRIBUTE) {
             if let Ok(Value::Array(links)) = serde_json::from_str::<Value>(raw_links) {
                 for key in project_tempo_link_attributes(&links).keys() {
-                    record_tag(&mut map, key, ts_ns, TAG_SOURCE_EVENT_OR_LINK);
+                    if PayloadPolicy::allow_tag_key(TagSource::Link, key) {
+                        record_tag(&mut map, key, ts_ns, TAG_SOURCE_EVENT_OR_LINK);
+                    }
                 }
             }
         }
@@ -221,16 +256,27 @@ fn record_value(
 /// Each attribute is stored under its own key. The canonical `agent_name`
 /// column is also recorded as `agent.name`, matching tag-name discovery.
 pub fn fold_tag_values(batches: &[Vec<Span>]) -> Vec<TagValueEntry> {
+    use crate::payload_policy::{PayloadPolicy, TagSource};
+
     let mut map: HashMap<(String, String), (i64, i16)> = HashMap::new();
     for span in batches.iter().flatten() {
+        if !crate::models::span::is_observation_visible_span(span) {
+            continue;
+        }
         let ts_ns = crate::models::event_time::to_ns(span.timestamp);
         for (key, value) in &span.attributes {
-            if key != INSTRUMENTATION_SCOPE_ATTRIBUTE && key != LINKS_ATTRIBUTE {
+            if key != INSTRUMENTATION_SCOPE_ATTRIBUTE
+                && key != LINKS_ATTRIBUTE
+                && PayloadPolicy::allow_tag_value(TagSource::Span, key, value, MAX_TAG_VALUE_BYTES)
+            {
                 record_value(&mut map, key, value, ts_ns, TAG_SOURCE_SPAN_OR_RESOURCE);
             }
         }
         for (key, value) in &span.resource_attributes {
-            record_value(&mut map, key, value, ts_ns, TAG_SOURCE_SPAN_OR_RESOURCE);
+            if PayloadPolicy::allow_tag_value(TagSource::Resource, key, value, MAX_TAG_VALUE_BYTES)
+            {
+                record_value(&mut map, key, value, ts_ns, TAG_SOURCE_SPAN_OR_RESOURCE);
+            }
         }
         if let Some(agent) = span.agent_name.as_deref() {
             record_value(
@@ -315,13 +361,23 @@ pub fn fold_tag_values(batches: &[Vec<Span>]) -> Vec<TagValueEntry> {
         }
         for event in &span.events {
             for (key, value) in &event.attributes {
-                record_value(&mut map, key, value, ts_ns, TAG_SOURCE_EVENT_OR_LINK);
+                if PayloadPolicy::allow_tag_value(TagSource::Event, key, value, MAX_TAG_VALUE_BYTES)
+                {
+                    record_value(&mut map, key, value, ts_ns, TAG_SOURCE_EVENT_OR_LINK);
+                }
             }
         }
         if let Some(raw_links) = span.attributes.get(LINKS_ATTRIBUTE) {
             if let Ok(Value::Array(links)) = serde_json::from_str::<Value>(raw_links) {
                 for (key, value) in project_tempo_link_attributes(&links) {
-                    record_value(&mut map, &key, &value, ts_ns, TAG_SOURCE_EVENT_OR_LINK);
+                    if PayloadPolicy::allow_tag_value(
+                        TagSource::Link,
+                        &key,
+                        &value,
+                        MAX_TAG_VALUE_BYTES,
+                    ) {
+                        record_value(&mut map, &key, &value, ts_ns, TAG_SOURCE_EVENT_OR_LINK);
+                    }
                 }
             }
         }
@@ -377,6 +433,30 @@ impl TagValueGate {
             tags: Mutex::new(HashMap::new()),
             other_rows: Mutex::new(0),
         }
+    }
+
+    /// Read-only check whether at least one value entry would be due (never mutates gate state).
+    pub fn has_due(&self, entries: &[TagValueEntry]) -> bool {
+        if entries.is_empty() {
+            return false;
+        }
+        let window_ns = i64::try_from(self.window.as_nanos()).unwrap_or(i64::MAX);
+        let tags = self.tags.lock().expect("tag value gate lock");
+        let other_rows = *self.other_rows.lock().expect("tag value row lock");
+        entries.iter().any(|entry| {
+            if let Some(seen) = tags
+                .get(&entry.tag)
+                .and_then(|values| values.get(&entry.value))
+            {
+                let new_source_bit = (entry.source_mask & !seen.source_mask) != 0;
+                let jumped = entry.last_seen_ns > seen.written_ns.saturating_add(window_ns);
+                new_source_bit || jumped
+            } else {
+                let promoted = tag_value_always_tracked(&entry.tag);
+                let held = tags.get(&entry.tag).map(|values| values.len()).unwrap_or(0);
+                held < self.max_per_tag && (promoted || other_rows < self.max_other_rows)
+            }
+        })
     }
 
     pub fn due(&self, entries: Vec<TagValueEntry>) -> Vec<TagValueEntry> {
@@ -460,6 +540,7 @@ pub async fn list_tags(
     Ok(rows
         .into_iter()
         .map(|row| row.get::<_, String>(0))
+        .filter(|tag| crate::payload_policy::PayloadPolicy::allow_read_tag_key(tag))
         .collect())
 }
 
@@ -524,6 +605,7 @@ impl TagIndexReader {
         let tags = rows
             .into_iter()
             .filter_map(|row| row.get::<_, Option<String>>(1))
+            .filter(|tag| crate::payload_policy::PayloadPolicy::allow_read_tag_key(tag))
             .collect();
         Ok(Some(tags))
     }
@@ -553,7 +635,10 @@ impl TagIndexReader {
         min_last_seen_ns: i64,
         limit: usize,
     ) -> Result<Vec<String>> {
-        if limit == 0 || tag.is_empty() {
+        if limit == 0
+            || tag.is_empty()
+            || !crate::payload_policy::PayloadPolicy::allow_read_tag_key(tag)
+        {
             return Ok(Vec::new());
         }
         let client = self
@@ -578,6 +663,7 @@ impl TagIndexReader {
         Ok(rows
             .into_iter()
             .map(|row| row.get::<_, String>(0))
+            .filter(|value| crate::payload_policy::PayloadPolicy::allow_read_tag_value(tag, value))
             .collect())
     }
 }
@@ -700,14 +786,18 @@ impl TagIndexWriter {
 
 impl SpanCommitHook for TagIndexWriter {
     fn prepare(&self, batches: &[Vec<Span>]) -> Option<CommitWrite> {
+        let entries = fold_tag_entries(batches);
+        let values = fold_tag_values(batches);
         let now = Instant::now();
-        let due_tags = self.throttle.filter_due(fold_tag_entries(batches), now);
-        let due_values = self.value_gate.due(fold_tag_values(batches));
-        if due_tags.is_empty() && due_values.is_empty() {
+        // Step 7: memory-only preparation — do NOT mutate throttle/gate state or publish to PG
+        // until Step 8 confirms the DuckLake batch commit succeeded.
+        if !self.throttle.has_due(&entries, now) && !self.value_gate.has_due(&values) {
             return None;
         }
         let writer = self.clone();
         Some(Box::pin(async move {
+            let due_tags = writer.throttle.filter_due(entries, Instant::now());
+            let due_values = writer.value_gate.due(values);
             if !due_tags.is_empty() {
                 writer.apply_entries(&due_tags).await;
             }
@@ -1115,14 +1205,16 @@ mod tests {
         let mut s = span_at("s1", 10);
         s.app_id = String::new();
         s.attributes.insert("span.only".into(), "1".into());
-        s.attributes.insert("shared.attr".into(), "1".into());
+        s.attributes.insert("error.type".into(), "1".into());
         s.resource_attributes.insert("res.only".into(), "1".into());
         s.events.push(SpanEvent {
             name: "evt".into(),
             timestamp: Utc.timestamp_opt(10, 0).unwrap(),
             attributes: [
-                ("evt.only".into(), "1".into()),
-                ("shared.attr".into(), "2".into()),
+                ("exception.type".into(), "Timeout".into()),
+                ("error.type".into(), "Timeout".into()),
+                ("http.request.body".into(), r#"{"code":"E4012"}"#.into()),
+                ("payload.omitted_reason".into(), "binary".into()),
             ]
             .into(),
         });
@@ -1145,7 +1237,7 @@ mod tests {
             Some(&(expected_ts, TAG_SOURCE_SPAN_OR_RESOURCE))
         );
         assert_eq!(
-            entries.get("evt.only"),
+            entries.get("exception.type"),
             Some(&(expected_ts, TAG_SOURCE_EVENT_OR_LINK))
         );
         assert_eq!(
@@ -1153,12 +1245,14 @@ mod tests {
             Some(&(expected_ts, TAG_SOURCE_EVENT_OR_LINK))
         );
         assert_eq!(
-            entries.get("shared.attr"),
+            entries.get("error.type"),
             Some(&(
                 expected_ts,
                 TAG_SOURCE_SPAN_OR_RESOURCE | TAG_SOURCE_EVENT_OR_LINK
             ))
         );
+        assert!(!entries.contains_key("http.request.body"));
+        assert!(!entries.contains_key("payload.omitted_reason"));
     }
 
     #[test]
@@ -1306,5 +1400,61 @@ mod tests {
             .unwrap();
         let refreshed = reader.list_values("custom.tag", 10_000, 10).await.unwrap();
         assert_eq!(refreshed, vec![listed[0].clone()]);
+    }
+
+    #[test]
+    fn fold_tag_entries_and_values_enforce_three_state_sp_obs_mode_isolation() {
+        let make_span = |id: &str, mode: Option<&str>, secret_key: &str, secret_val: &str| {
+            let mut s = span_at(id, 100);
+            s.app_id = format!("svc-{id}");
+            s.attributes
+                .insert(secret_key.to_string(), secret_val.to_string());
+            if let Some(m) = mode {
+                s.attributes
+                    .insert("sp.obs.mode".to_string(), m.to_string());
+            }
+            s
+        };
+
+        let batch = vec![
+            make_span("obs", None, "visible.obs.tag", "obs-val"),
+            make_span("legacy", Some("legacy"), "visible.legacy.tag", "legacy-val"),
+            make_span(
+                "direct",
+                Some("direct_obs"),
+                "hidden.direct.tag",
+                "direct-val",
+            ),
+            make_span(
+                "disabled",
+                Some("obs_disabled"),
+                "hidden.disabled.tag",
+                "disabled-val",
+            ),
+            make_span("empty", Some(""), "hidden.empty.tag", "empty-val"),
+            make_span("upper", Some("LEGACY"), "hidden.upper.tag", "upper-val"),
+        ];
+
+        let tag_names: Vec<String> = fold_tag_entries(std::slice::from_ref(&batch))
+            .into_iter()
+            .map(|e| e.tag)
+            .collect();
+        assert!(tag_names.contains(&"visible.obs.tag".to_string()));
+        assert!(tag_names.contains(&"visible.legacy.tag".to_string()));
+        assert!(!tag_names.contains(&"hidden.direct.tag".to_string()));
+        assert!(!tag_names.contains(&"hidden.disabled.tag".to_string()));
+        assert!(!tag_names.contains(&"hidden.empty.tag".to_string()));
+        assert!(!tag_names.contains(&"hidden.upper.tag".to_string()));
+
+        let tag_vals: Vec<(String, String)> = fold_tag_values(&[batch])
+            .into_iter()
+            .map(|e| (e.tag, e.value))
+            .collect();
+        assert!(tag_vals.contains(&("visible.obs.tag".to_string(), "obs-val".to_string())));
+        assert!(tag_vals.contains(&("visible.legacy.tag".to_string(), "legacy-val".to_string())));
+        assert!(!tag_vals.iter().any(|(k, _)| k.starts_with("hidden.")));
+        assert!(!tag_vals
+            .iter()
+            .any(|(k, v)| k == "service.name" && (v == "svc-direct" || v == "svc-disabled")));
     }
 }

@@ -20,6 +20,7 @@ WITH window_spans AS (
     FROM traces
     WHERE {{where_prefix}}{{timestamp_filter}}
       AND COALESCE({{observation_type}}, '') <> 'recording'
+      AND {{obs_isolation_filter}}
 ),
 grouped_traces AS (
     SELECT

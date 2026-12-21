@@ -37,6 +37,7 @@ fn make_span(session_id: &str, span_id: &str, ts_secs: i64, method: &str) -> Spa
         http_response_status_code: Some(200),
         http_response_headers: None,
         http_response_body: Some("y".repeat(128)),
+        ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
         agent_id: None,
         agent_name: None,
     }

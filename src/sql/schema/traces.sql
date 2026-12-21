@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS traces (
     http_response_status_code INTEGER,
     http_response_headers VARCHAR,
     http_response_body VARCHAR,
+    ingest_provenance VARCHAR NOT NULL,
     observation_type VARCHAR,
     model_name VARCHAR,
     model_provider VARCHAR,

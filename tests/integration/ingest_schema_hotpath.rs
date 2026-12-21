@@ -44,6 +44,7 @@ fn sample_span(i: usize, workspace_id: Option<&str>) -> SpanData {
         http_response_status_code: None,
         http_response_headers: None,
         http_response_body: None,
+        ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
         status_code: Some("OK".to_string()),
         status_message: None,
     }

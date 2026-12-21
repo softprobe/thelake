@@ -258,15 +258,31 @@ fn poison_kind(message: &str) -> Poison {
     if head.starts_with("INTERNAL Error") {
         return Poison::Triggered;
     }
-    // Stale ATTACH after inlined catalog table rename (e.g. optional external
-    // flush). Rebuild + retry picks up the new name — required now that default
-    // inlining is 500.
-    if head.starts_with("Catalog Error: Failed to read inlined data from DuckLake")
-        || head.starts_with("Invalid Error: Failed to read inlined data from DuckLake")
-    {
+    // Stale ATTACH after inlined catalog table drop/rename (e.g. concurrent
+    // maintenance flush/expire). Shared exact signature validator with WriterPool (R15 P1-01).
+    if crate::storage::ducklake::is_stale_ducklake_inlined_data_message(message) {
         return Poison::Collateral;
     }
     Poison::None
+}
+
+/// Strictly typed `duckdb::Error`-only runtime poison classifier (R15 P1-01).
+/// Never classifies untyped `anyhow` strings or misleading context wrappers.
+fn poison_kind_err(err: &anyhow::Error) -> Poison {
+    for cause in err.chain() {
+        if let Some(ddb) = cause.downcast_ref::<duckdb::Error>() {
+            let k = poison_kind(&ddb.to_string());
+            if k != Poison::None {
+                return k;
+            }
+        }
+    }
+    Poison::None
+}
+
+fn wrap_sql_gate_error(e: anyhow::Error) -> anyhow::Error {
+    let msg = e.to_string();
+    e.context(format!("SQL gate: {msg}"))
 }
 
 fn recover_slot(core: &DuckDBCore, slot: &mut QuerySlot, caller: &QueryCaller) -> bool {
@@ -686,6 +702,104 @@ impl QueryEngineInner {
     }
 }
 
+/// Returns true ONLY for read-only statements that are known to be side-effect free
+/// and safe to replay automatically on a rebuilt connection after a collateral poison
+/// or stale DuckLake inlined-table failure (R16 P1-02).
+fn sql_is_replay_safe(sql: &str, _read_only: bool) -> bool {
+    !sql_is_ducklake_mutating(sql)
+        && !sql_needs_softprobe_txn_wrap(sql)
+        && crate::sql::validate_read_only_sql(sql).is_ok()
+}
+
+fn run_once_with_snapshot_retry<S>(
+    state: &mut S,
+    replay_safe: bool,
+    cancel_token: &QueryCancelToken,
+    retry_delay: std::time::Duration,
+    mut run_once: impl FnMut(&mut S) -> Result<QueryResult>,
+) -> Result<QueryResult> {
+    match run_once(state) {
+        Ok(result) => Ok(result),
+        Err(err) => {
+            let message = err.to_string();
+            if cancel_token.is_cancelled() || message.starts_with("Interrupt Error") {
+                Err(anyhow!(QUERY_CANCELLED_MESSAGE))
+            } else if replay_safe && message.contains("No snapshot found in DuckLake") {
+                warn!(
+                    "DuckLake snapshot not visible yet; retrying query once: {}",
+                    message
+                );
+                if !retry_delay.is_zero() {
+                    std::thread::sleep(retry_delay);
+                }
+                run_once(state)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn run_with_poison_recovery<S>(
+    slot: &mut S,
+    replay_safe: bool,
+    cancel_token: &QueryCancelToken,
+    mut execute: impl FnMut(&mut S) -> TimedExecute,
+    mut recover: impl FnMut(&mut S) -> bool,
+) -> TimedExecute {
+    let mut timed = execute(slot);
+    if let Err(err) = &timed.result {
+        let kind = poison_kind_err(err);
+        if kind != Poison::None {
+            // This slot's in-memory database is dead or its DuckLake catalog attachment
+            // points at a superseded inlined-data table. Rebuild before retrying or handing
+            // the slot to the next request.
+            //
+            // Never automatically replay non-idempotent / mutating SQL (DML, DDL, CALL, etc.):
+            // still rebuild the affected slot so the next caller gets a healthy session, then
+            // return the original error immediately (R16 P1-02).
+            if !replay_safe || kind != Poison::Collateral {
+                let _ = recover(slot);
+                return timed;
+            }
+            let max_collateral_retries =
+                if crate::storage::ducklake::is_stale_ducklake_inlined_data_error(err) {
+                    3
+                } else {
+                    1
+                };
+            for attempt in 0..max_collateral_retries {
+                if !recover(slot) || cancel_token.is_cancelled() {
+                    break;
+                }
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(25 * attempt as u64));
+                    if cancel_token.is_cancelled() {
+                        break;
+                    }
+                }
+                timed = execute(slot);
+                match &timed.result {
+                    Ok(_) => break,
+                    Err(retry_err) => {
+                        let retry_kind = poison_kind_err(retry_err);
+                        if retry_kind == Poison::None {
+                            break;
+                        }
+                        if attempt + 1 >= max_collateral_retries || retry_kind != Poison::Collateral
+                        {
+                            // Rebuild so the next request does not inherit a poisoned slot.
+                            let _ = recover(slot);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    timed
+}
+
 /// Run one request on a slot already bound to `caller`, rebuilding the slot
 /// when the engine reports a poisoned database.
 fn run_query_job(
@@ -713,34 +827,17 @@ fn run_query_job(
     }
     crate::self_monitoring::gauge_store::QUERY_WORKERS_BUSY.fetch_add(1, Ordering::Relaxed);
     let exec_start = std::time::Instant::now();
-    let mut timed = core.execute_on_slot_cancellable(slot, sql, read_only, cancel_token);
-    let mut result = timed.result;
-    let mut gate_elapsed = timed.gate_elapsed;
-    let mut run_elapsed = timed.run_elapsed;
-    if let Err(err) = &result {
-        let kind = poison_kind(&err.to_string());
-        if kind != Poison::None {
-            // This slot's in-memory database is dead; every future statement
-            // would fail with the same FATAL error. Rebuild before touching
-            // the next request.
-            if recover_slot(core, slot, caller)
-                && kind == Poison::Collateral
-                && !cancel_token.is_cancelled()
-            {
-                timed = core.execute_on_slot_cancellable(slot, sql, read_only, cancel_token);
-                result = timed.result;
-                gate_elapsed = timed.gate_elapsed;
-                run_elapsed = timed.run_elapsed;
-                if let Err(retry_err) = &result {
-                    if poison_kind(&retry_err.to_string()) != Poison::None {
-                        // The retry poisoned the fresh connection too; rebuild
-                        // again so the next request does not inherit a dead one.
-                        recover_slot(core, slot, caller);
-                    }
-                }
-            }
-        }
-    }
+    let replay_safe = sql_is_replay_safe(sql, read_only);
+    let timed = run_with_poison_recovery(
+        slot,
+        replay_safe,
+        cancel_token,
+        |slot| core.execute_on_slot_cancellable(slot, sql, read_only, cancel_token),
+        |slot| recover_slot(core, slot, caller),
+    );
+    let result = timed.result;
+    let gate_elapsed = timed.gate_elapsed;
+    let run_elapsed = timed.run_elapsed;
     let exec_elapsed = exec_start.elapsed();
     crate::self_monitoring::gauge_store::QUERY_WORKERS_BUSY.fetch_sub(1, Ordering::Relaxed);
     if core.counts_toward_liveness {
@@ -1187,6 +1284,34 @@ impl DuckDBCore {
             None
         };
 
+        // Schema-aware §1.2 `isObservationVisible` specialization (P0-02): when an internal lake
+        // recipe filters via the unified observation visibility predicate, inspect live `traces`
+        // columns (using the qualified table ref in Isolated mode and logical view in Shared mode)
+        // and enforce physical `record_replay_id` / `record_environment` if present.
+        let mut query_run = query_run;
+        if !read_only && crate::sql::sql_contains_observation_visibility_predicate(&query_run) {
+            let traces_ref =
+                if self.config.ducklake.workspace_scope_mode == WorkspaceScopeMode::Shared {
+                    "traces".to_string()
+                } else {
+                    self.ducklake_qualified_table("traces")
+                };
+            let vis_cols =
+                match crate::sql::probe_traces_visibility_columns(&state.conn, &traces_ref) {
+                    Ok(cols) => cols,
+                    Err(err) => {
+                        return TimedExecute {
+                            result: Err(err),
+                            gate_elapsed: std::time::Duration::ZERO,
+                            run_elapsed: std::time::Duration::ZERO,
+                        };
+                    }
+                };
+            if vis_cols.has_any_promoted_replay_col() {
+                query_run = crate::sql::specialize_observation_visibility_sql(&query_run, vis_cols);
+            }
+        }
+
         // Optional query-worker fact-scan gate (`query.sql_gate`, default off)
         // plus strict DuckDB parser verification for read-only `/v1/query/sql`.
         let gate_start = std::time::Instant::now();
@@ -1226,7 +1351,7 @@ impl DuckDBCore {
                 let err = if cancel_token.is_cancelled() {
                     anyhow!(QUERY_CANCELLED_MESSAGE)
                 } else {
-                    anyhow!("SQL gate: {e}")
+                    wrap_sql_gate_error(e)
                 };
                 return TimedExecute {
                     result: Err(err),
@@ -1252,7 +1377,10 @@ impl DuckDBCore {
             let result = state
                 .conn
                 .execute_batch(&batch)
-                .map_err(|e| anyhow!("DuckLake mutating SQL failed: {e}"))
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    anyhow::Error::new(e).context(format!("DuckLake mutating SQL failed: {msg}"))
+                })
                 .map(|_| QueryResult {
                     columns: Vec::new(),
                     rows: Vec::new(),
@@ -1275,7 +1403,11 @@ impl DuckDBCore {
             let result = state
                 .conn
                 .execute_batch(trimmed)
-                .map_err(|e| anyhow!("DuckLake CALL/mutating SQL failed: {e}"))
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    anyhow::Error::new(e)
+                        .context(format!("DuckLake CALL/mutating SQL failed: {msg}"))
+                })
                 .map(|_| QueryResult {
                     columns: Vec::new(),
                     rows: Vec::new(),
@@ -1338,24 +1470,15 @@ impl DuckDBCore {
         };
 
         let run_start = std::time::Instant::now();
-        let result = match run_once(state) {
-            Ok(result) => Ok(result),
-            Err(err) => {
-                let message = err.to_string();
-                if cancel_token.is_cancelled() || message.starts_with("Interrupt Error") {
-                    Err(anyhow!(QUERY_CANCELLED_MESSAGE))
-                } else if message.contains("No snapshot found in DuckLake") {
-                    warn!(
-                        "DuckLake snapshot not visible yet; retrying query once: {}",
-                        message
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    run_once(state)
-                } else {
-                    Err(err)
-                }
-            }
-        };
+        let replay_safe =
+            sql_is_replay_safe(query, read_only) && sql_is_replay_safe(&query_run, read_only);
+        let result = run_once_with_snapshot_retry(
+            state,
+            replay_safe,
+            cancel_token,
+            std::time::Duration::from_millis(50),
+            run_once,
+        );
         TimedExecute {
             result,
             gate_elapsed,
@@ -1912,10 +2035,19 @@ mod tests {
         );
         assert_eq!(
             poison_kind(
+                "Invalid Error: Failed to read inlined data from DuckLake: Failed to prepare COPY:\n\
+                 ERROR: relation \"softprobe.ducklake_inlined_data_8_8\" does not exist"
+            ),
+            Poison::Collateral
+        );
+        // Bare COPY failure echoing an inlined table name WITHOUT missing-relation diagnostic
+        // MUST NOT qualify as a disappeared-table error (R16 P1-01).
+        assert_eq!(
+            poison_kind(
                 "Invalid Error: Failed to read inlined data from DuckLake: Failed to prepare COPY \
                  \"COPY (SELECT ... FROM \\\"__ducklake_metadata_softprobe\\\".\\\"ducklake_inlined_data_8_8\\\") TO STDOUT\""
             ),
-            Poison::Collateral
+            Poison::None
         );
     }
 
@@ -1933,6 +2065,298 @@ mod tests {
             poison_kind("Binder Error: column x not found"),
             Poison::None
         );
+    }
+
+    #[test]
+    fn poison_kind_err_requires_typed_duckdb_cause_and_survives_sql_gate_wrapping() {
+        let untyped = anyhow!(
+            "Invalid Error: Failed to read inlined data from DuckLake: Failed to prepare COPY:\n\
+             ERROR: relation \"softprobe.ducklake_inlined_data_2_2\" does not exist"
+        );
+        assert_eq!(
+            poison_kind_err(&untyped),
+            Poison::None,
+            "untyped anyhow error MUST NOT trigger query slot rebuild"
+        );
+
+        let typed_stale = duckdb::Error::DuckDBFailure(
+            duckdb::ffi::Error {
+                code: duckdb::ffi::ErrorCode::Unknown,
+                extended_code: 1,
+            },
+            Some(
+                "Catalog Error: Failed to read inlined data from DuckLake: Table with name ducklake_inlined_data_28_28 does not exist!"
+                    .to_string(),
+            ),
+        );
+        let plan_err =
+            anyhow::Error::new(typed_stale).context("could not plan fact scan: Catalog Error");
+        let gate_err = wrap_sql_gate_error(plan_err);
+        assert!(gate_err.to_string().starts_with("SQL gate:"));
+        assert_eq!(
+            poison_kind_err(&gate_err),
+            Poison::Collateral,
+            "typed DuckDB stale-inlined cause must survive SQL gate wrapping"
+        );
+        assert!(
+            crate::storage::ducklake::is_stale_ducklake_inlined_data_error(&gate_err),
+            "shared stale-inlined classifier must recognize SQL-gate-wrapped typed DuckDB cause"
+        );
+
+        // R16 P1-01 negative typed DuckDB cases: permission denied, unrelated missing table with
+        // SQL echo mentioning `ducklake_inlined_data_*`, and bare COPY without missing relation.
+        let copy_perm_denied = anyhow::Error::new(duckdb::Error::DuckDBFailure(
+            duckdb::ffi::Error {
+                code: duckdb::ffi::ErrorCode::Unknown,
+                extended_code: 1,
+            },
+            Some(
+                "Invalid Error: Failed to read inlined data from DuckLake: Failed to prepare COPY:\n\
+                 ERROR: permission denied for table ducklake_inlined_data_2_2"
+                    .to_string(),
+            ),
+        ));
+        assert_eq!(
+            poison_kind_err(&copy_perm_denied),
+            Poison::None,
+            "PG COPY permission denied must not trigger stale-table slot recovery"
+        );
+
+        let unrelated_missing = anyhow::Error::new(duckdb::Error::DuckDBFailure(
+            duckdb::ffi::Error {
+                code: duckdb::ffi::ErrorCode::Unknown,
+                extended_code: 1,
+            },
+            Some(
+                "Catalog Error: Failed to read inlined data from DuckLake: Table with name other_table does not exist!\n\
+                 LINE 1: ... ducklake_inlined_data_2_2"
+                    .to_string(),
+            ),
+        ));
+        assert_eq!(
+            poison_kind_err(&unrelated_missing),
+            Poison::None,
+            "unrelated missing relation with SQL echo mentioning ducklake_inlined_data must not trigger recovery"
+        );
+    }
+
+    #[test]
+    fn poison_recovery_never_replays_mutating_sql_or_call_while_rebuilding_slot() {
+        let stale_ddb = || {
+            duckdb::Error::DuckDBFailure(
+                duckdb::ffi::Error {
+                    code: duckdb::ffi::ErrorCode::Unknown,
+                    extended_code: 1,
+                },
+                Some(
+                    "Invalid Error: Failed to read inlined data from DuckLake: Failed to prepare COPY:\n\
+                     ERROR: relation \"softprobe.ducklake_inlined_data_2_2\" does not exist"
+                        .to_string(),
+                ),
+            )
+        };
+        let fatal_ddb = || {
+            duckdb::Error::DuckDBFailure(
+                duckdb::ffi::Error {
+                    code: duckdb::ffi::ErrorCode::Unknown,
+                    extended_code: 1,
+                },
+                Some("FATAL Error: Failed: database has been invalidated!".to_string()),
+            )
+        };
+        let cancel = QueryCancelToken::new();
+
+        // 1) Mutating DML (direct and with leading comment) MUST NEVER replay (exec_calls == 1),
+        //    while STILL rebuilding the poisoned slot (recover_calls == 1).
+        let insert_sql =
+            crate::sql::writer::insert_batch_sql("softprobe.softprobe.traces", "*", None, "");
+        let commented_insert_sql = format!("-- leading comment\n{insert_sql}");
+        for dml_sql in [&insert_sql, &commented_insert_sql] {
+            assert!(
+                !sql_is_replay_safe(dml_sql, false),
+                "DML must not be classified as replay-safe: {dml_sql}"
+            );
+            for err_factory in [stale_ddb as fn() -> duckdb::Error, fatal_ddb] {
+                let mut exec_calls = 0usize;
+                let mut recover_calls = 0usize;
+                let mut dummy_slot = ();
+                let out = run_with_poison_recovery(
+                    &mut dummy_slot,
+                    sql_is_replay_safe(dml_sql, false),
+                    &cancel,
+                    |_| {
+                        exec_calls += 1;
+                        let e = err_factory();
+                        let msg = e.to_string();
+                        TimedExecute {
+                            result: Err(anyhow::Error::new(e)
+                                .context(format!("DuckLake mutating SQL failed: {msg}"))),
+                            gate_elapsed: std::time::Duration::ZERO,
+                            run_elapsed: std::time::Duration::ZERO,
+                        }
+                    },
+                    |_| {
+                        recover_calls += 1;
+                        true
+                    },
+                );
+                assert!(out.result.is_err(), "DML must return original error");
+                assert_eq!(exec_calls, 1, "DML must execute strictly once (0 replays)");
+                assert_eq!(recover_calls, 1, "affected slot must still be rebuilt once");
+            }
+        }
+
+        // 2) Self-managed DuckLake CALL MUST NEVER replay (exec_calls == 1), while rebuilding slot.
+        let call_sql = "CALL ducklake_merge_adjacent_files('softprobe')";
+        assert!(!sql_is_replay_safe(call_sql, false));
+        let mut call_execs = 0usize;
+        let mut call_recovers = 0usize;
+        let mut call_slot = ();
+        let call_out = run_with_poison_recovery(
+            &mut call_slot,
+            sql_is_replay_safe(call_sql, false),
+            &cancel,
+            |_| {
+                call_execs += 1;
+                let e = stale_ddb();
+                let msg = e.to_string();
+                TimedExecute {
+                    result: Err(anyhow::Error::new(e)
+                        .context(format!("DuckLake CALL/mutating SQL failed: {msg}"))),
+                    gate_elapsed: std::time::Duration::ZERO,
+                    run_elapsed: std::time::Duration::ZERO,
+                }
+            },
+            |_| {
+                call_recovers += 1;
+                true
+            },
+        );
+        assert!(call_out.result.is_err(), "CALL must return original error");
+        assert_eq!(call_execs, 1, "CALL must execute strictly once (0 replays)");
+        assert_eq!(call_recovers, 1, "affected slot must still be rebuilt once");
+
+        // 3) Read-only SELECT IS replay-safe (both read_only=true and trusted read_only=false).
+        let read_sql = "SELECT 1";
+        assert!(sql_is_replay_safe(read_sql, true));
+        assert!(sql_is_replay_safe(read_sql, false));
+        let mut read_execs = 0usize;
+        let mut read_recovers = 0usize;
+        let mut read_slot = ();
+        let read_out = run_with_poison_recovery(
+            &mut read_slot,
+            sql_is_replay_safe(read_sql, true),
+            &cancel,
+            |_| {
+                read_execs += 1;
+                if read_execs == 1 {
+                    TimedExecute {
+                        result: Err(anyhow::Error::new(stale_ddb())),
+                        gate_elapsed: std::time::Duration::ZERO,
+                        run_elapsed: std::time::Duration::ZERO,
+                    }
+                } else {
+                    TimedExecute {
+                        result: Ok(QueryResult {
+                            columns: vec!["one".to_string()],
+                            rows: vec![vec![serde_json::json!(1)]],
+                            row_count: 1,
+                        }),
+                        gate_elapsed: std::time::Duration::ZERO,
+                        run_elapsed: std::time::Duration::ZERO,
+                    }
+                }
+            },
+            |_| {
+                read_recovers += 1;
+                true
+            },
+        );
+        assert!(read_out.result.is_ok(), "read-only SELECT must recover");
+        assert_eq!(read_execs, 2, "read-only SELECT retries once after rebuild");
+        assert_eq!(read_recovers, 1, "slot rebuilt once");
+    }
+
+    #[test]
+    fn snapshot_retry_never_replays_commented_dml_ddl_or_call() {
+        let cancel = QueryCancelToken::new();
+        let snapshot_err = || anyhow!("Catalog Error: No snapshot found in DuckLake");
+
+        let insert_sql =
+            crate::sql::writer::insert_batch_sql("softprobe.softprobe.traces", "*", None, "");
+        let block_commented_dml = format!("/* comment */ {insert_sql}");
+        let line_commented_dml = format!("-- leading comment\n{insert_sql}");
+        let ddl_sql =
+            crate::sql::writer::add_column_sql("softprobe.softprobe.traces", "x", "VARCHAR");
+        let commented_ddl = format!("/* ddl */ {ddl_sql}");
+        let call_sql = "CALL ducklake_merge_adjacent_files('softprobe')".to_string();
+        let commented_call = format!("/* call */ {call_sql}");
+
+        for unsafe_sql in [
+            &block_commented_dml,
+            &line_commented_dml,
+            &ddl_sql,
+            &commented_ddl,
+            &call_sql,
+            &commented_call,
+        ] {
+            let replay_safe = sql_is_replay_safe(unsafe_sql, false);
+            assert!(
+                !replay_safe,
+                "mutating/DDL/CALL statement must not be replay-safe: {unsafe_sql}"
+            );
+            let mut exec_calls = 0usize;
+            let mut dummy_state = ();
+            let res = run_once_with_snapshot_retry(
+                &mut dummy_state,
+                replay_safe,
+                &cancel,
+                std::time::Duration::ZERO,
+                |_| {
+                    exec_calls += 1;
+                    Err(snapshot_err())
+                },
+            );
+            let Err(err) = res else {
+                panic!("unsafe statement must return original snapshot error");
+            };
+            assert!(
+                err.to_string().contains("No snapshot found in DuckLake"),
+                "unsafe statement must return original snapshot error: {err}"
+            );
+            assert_eq!(
+                exec_calls, 1,
+                "unsafe statement must execute strictly once at inner snapshot-retry boundary: {unsafe_sql}"
+            );
+        }
+
+        // Positive read-only SELECT case retries once and succeeds.
+        let read_sql = "SELECT 1";
+        assert!(sql_is_replay_safe(read_sql, true));
+        assert!(sql_is_replay_safe(read_sql, false));
+        let mut read_calls = 0usize;
+        let mut dummy_state = ();
+        let ok = run_once_with_snapshot_retry(
+            &mut dummy_state,
+            sql_is_replay_safe(read_sql, false),
+            &cancel,
+            std::time::Duration::ZERO,
+            |_| {
+                read_calls += 1;
+                if read_calls == 1 {
+                    Err(snapshot_err())
+                } else {
+                    Ok(QueryResult {
+                        columns: vec!["one".to_string()],
+                        rows: vec![vec![serde_json::json!(1)]],
+                        row_count: 1,
+                    })
+                }
+            },
+        )
+        .expect("read-only SELECT should succeed on snapshot retry");
+        assert_eq!(ok.row_count, 1);
+        assert_eq!(read_calls, 2, "read-only SELECT retries once");
     }
 
     #[test]

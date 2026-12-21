@@ -279,6 +279,10 @@ pub(crate) fn session_traces(
             .trim()
             .replace("{{session_id}}", &sql_string_literal(session_id))
             .replace("{{timestamp_filter}}", timestamp_filter)
+            .replace(
+                "{{obs_isolation_filter}}",
+                crate::sql::observation_visible_base_sql(),
+            )
     });
     approved_query(sql.into_sql())
 }

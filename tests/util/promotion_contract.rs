@@ -275,17 +275,28 @@ pub async fn contract_apply_ingest_query<B: PromotionContractBackend + Sync>(bac
 }
 
 pub async fn contract_update_and_idempotency<B: PromotionContractBackend + Sync>(backend: &B) {
-    // Postgres may already have product hot-attrs active (session_summary always on).
+    // Postgres may already have product hot-attrs active (which includes `service_name`
+    // on `[traces]`). Under softprobe.telemetry.v1 §4.1.A Step 5, applying a same-family
+    // manifest merges and preserves compatible existing workspace/seeded columns rather
+    // than wiping them out: re-applying an already-satisfied subset (`MANIFEST_V1`) is an
+    // idempotent no-op, whereas adding a new column (`MANIFEST_V2` -> `division_name`)
+    // activates a single merged spec and retires the prior active spec cleanly.
     let inactive_before = backend.inactive_telemetry_count().await;
-    let active_before = backend.active_telemetry_count().await;
 
     assert_eq!(apply_manifest(backend, MANIFEST_V1).await.0, StatusCode::OK);
+    let inactive_after_v1_first = backend.inactive_telemetry_count().await;
+    assert_eq!(backend.active_telemetry_count().await, 1);
+    assert!(
+        inactive_after_v1_first >= inactive_before,
+        "inactive telemetry spec count must be monotonic"
+    );
+
+    // Repeating MANIFEST_V1 is strictly idempotent (zero new retired rows).
     assert_eq!(apply_manifest(backend, MANIFEST_V1).await.0, StatusCode::OK);
     assert_eq!(backend.active_telemetry_count().await, 1);
-    // First V1 retires any prior active telemetry_columns (e.g. hot-attrs seed).
     assert_eq!(
         backend.inactive_telemetry_count().await,
-        inactive_before + active_before
+        inactive_after_v1_first
     );
 
     assert_eq!(apply_manifest(backend, MANIFEST_V2).await.0, StatusCode::OK);
@@ -294,7 +305,7 @@ pub async fn contract_update_and_idempotency<B: PromotionContractBackend + Sync>
     assert_eq!(backend.active_telemetry_count().await, 1);
     assert_eq!(
         backend.inactive_telemetry_count().await,
-        inactive_before + active_before + 1
+        inactive_after_v1_first + 1
     );
 
     let session = format!("contract-v2-{}", Uuid::new_v4());
@@ -312,11 +323,14 @@ pub async fn contract_update_and_idempotency<B: PromotionContractBackend + Sync>
     assert_eq!(backend.active_telemetry_count().await, 1);
     assert_eq!(
         backend.inactive_telemetry_count().await,
-        inactive_before + active_before + 1
+        inactive_after_v1_first + 1
     );
 }
 
 pub async fn contract_shrink_safe<B: PromotionContractBackend + Sync>(backend: &B) {
+    // Under softprobe.telemetry.v1 §4.1.A Step 5, applying a narrower same-family manifest
+    // (`MANIFEST_V1` after `MANIFEST_V2`) is safe and preserves compatible existing custom
+    // workspace promotions (`division_name`) rather than dropping or stopping them.
     assert_eq!(apply_manifest(backend, MANIFEST_V2).await.0, StatusCode::OK);
     assert_eq!(
         ingest_otlp(backend, "contract-wide", "checkout-api", Some("payments")).await,
@@ -332,7 +346,7 @@ pub async fn contract_shrink_safe<B: PromotionContractBackend + Sync>(backend: &
         .query_promoted(&narrow, &["service_name", "division_name"])
         .await;
     assert_eq!(values[0].as_deref(), Some("checkout-api"));
-    assert_eq!(values[1], None);
+    assert_eq!(values[1].as_deref(), Some("payments"));
 }
 
 pub async fn contract_business_compatibility<B: PromotionContractBackend + Sync>(backend: &B) {

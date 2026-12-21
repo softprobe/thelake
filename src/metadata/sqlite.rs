@@ -1,9 +1,10 @@
-use super::{ApplyDdlFn, MetadataFuture, MetadataStore};
+use super::{ApplyDdlFn, ApplyTelemetryDdlFn, MetadataFuture, MetadataStore};
 use crate::async_jobs::{LeaseStore, MemoryLeaseStore};
 use crate::promotion::{
-    business_manifest_from_row, business_spec_activation, run_business_apply, run_telemetry_apply,
+    business_manifest_from_row, business_spec_activation, run_business_apply,
     telemetry_manifest_from_row, telemetry_spec_activation, BusinessApplyError,
-    BusinessTableManifest, PromotionSpecLoadError, TelemetryColumnsManifest,
+    BusinessTableManifest, PromotionSpecActivation, PromotionSpecLoadError,
+    TelemetryColumnsManifest,
 };
 use crate::session_summary::list_query::{
     build_session_search_response, validate_session_search, SessionOrderBy, SessionSearchRequest,
@@ -52,6 +53,8 @@ const PROMOTION_LOAD_BUSINESS_BY_TABLE_SQL: &str =
     include_str!("../sql/metadata_sqlite/promotion_load_business_by_table.sql");
 const PROMOTION_DEACTIVATE_SQL: &str =
     include_str!("../sql/metadata_sqlite/promotion_deactivate.sql");
+const PROMOTION_DEACTIVATE_BY_ID_SQL: &str =
+    include_str!("../sql/metadata_sqlite/promotion_deactivate_by_id.sql");
 const PROMOTION_UPSERT_SQL: &str = include_str!("../sql/metadata_sqlite/promotion_upsert.sql");
 
 const DIRTY_UPSERT_SQL: &str = include_str!("../sql/metadata_sqlite/dirty_upsert.sql");
@@ -91,6 +94,31 @@ pub struct SqliteMetadataStore {
     write_lock: Mutex<()>,
     init_lock: Mutex<()>,
     promotion_lock: Mutex<()>,
+}
+
+const MAX_SQLITE_PROMOTION_ATTEMPTS: usize = 8;
+
+enum ActivateSpecError {
+    StaleSnapshot,
+    IncompatibleBusiness(crate::promotion::PromotionValidationError),
+    Other(anyhow::Error),
+}
+
+impl From<anyhow::Error> for ActivateSpecError {
+    fn from(err: anyhow::Error) -> Self {
+        Self::Other(err)
+    }
+}
+
+impl From<sqlx::Error> for ActivateSpecError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::Other(err.into())
+    }
+}
+
+fn canonical_snapshot_from_raw(mut rows: Vec<(String, String)>) -> Vec<(String, String)> {
+    rows.sort();
+    rows
 }
 
 impl SqliteMetadataStore {
@@ -149,41 +177,187 @@ impl SqliteMetadataStore {
         business_manifest_from_row(&spec_id, &manifest_json).map_err(map_spec_load_error)
     }
 
+    async fn load_active_telemetry_rows_with_snapshot(
+        &self,
+    ) -> Result<(
+        Vec<(String, TelemetryColumnsManifest)>,
+        Vec<(String, String)>,
+    )> {
+        let rows = sqlx::query(PROMOTION_LOAD_ACTIVE_SQL)
+            .bind("telemetry_columns")
+            .fetch_all(&self.pool)
+            .await
+            .context("sqlite load active telemetry promotions")?;
+        let mut out = Vec::with_capacity(rows.len());
+        let mut snapshot = Vec::with_capacity(rows.len());
+        for row in rows {
+            let spec_id: String = row.try_get(0)?;
+            let manifest_json: String = row.try_get(1)?;
+            snapshot.push((spec_id.clone(), manifest_json.clone()));
+            if let Some(m) = telemetry_manifest_from_row(&spec_id, &manifest_json)
+                .map_err(map_spec_load_error)?
+            {
+                out.push((spec_id, m));
+            }
+        }
+        Ok((out, canonical_snapshot_from_raw(snapshot)))
+    }
+
+    async fn load_active_telemetry_snapshot_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ) -> Result<Vec<(String, String)>> {
+        let rows = sqlx::query(PROMOTION_LOAD_ACTIVE_SQL)
+            .bind("telemetry_columns")
+            .fetch_all(&mut **tx)
+            .await
+            .context("sqlite reload active telemetry snapshot inside tx")?;
+        let mut snapshot = Vec::with_capacity(rows.len());
+        for row in rows {
+            snapshot.push((row.try_get::<String, _>(0)?, row.try_get::<String, _>(1)?));
+        }
+        Ok(canonical_snapshot_from_raw(snapshot))
+    }
+
     async fn activate_spec(
         &self,
         manifest_yaml: &str,
-        spec_id: &str,
-        target_kind: &str,
-        target_tables: &str,
-        manifest_hash: &str,
-    ) -> Result<String> {
+        activation: &PromotionSpecActivation,
+        superseded_spec_ids: &[String],
+        expected_telemetry_snapshot: Option<&[(String, String)]>,
+        expected_business_table: Option<(&str, &BusinessTableManifest)>,
+    ) -> std::result::Result<String, ActivateSpecError> {
         let _write_guard = self.write_lock.lock().await;
         let mut tx = self
             .begin_immediate()
             .await
             .context("sqlite activate spec tx")?;
+        if let Some(expected) = expected_telemetry_snapshot {
+            let current = Self::load_active_telemetry_snapshot_in_tx(&mut tx).await?;
+            if current.as_slice() != expected {
+                return Err(ActivateSpecError::StaleSnapshot);
+            }
+        }
+        if let Some((table_name, incoming_spec)) = expected_business_table {
+            if let Some(row) = sqlx::query(PROMOTION_LOAD_BUSINESS_BY_TABLE_SQL)
+                .bind(table_name)
+                .fetch_optional(&mut *tx)
+                .await
+                .context("sqlite recheck active business manifest inside tx")?
+            {
+                let sid: String = row.try_get(0)?;
+                let mjson: String = row.try_get(1)?;
+                if let Some(current) =
+                    business_manifest_from_row(&sid, &mjson).map_err(map_spec_load_error)?
+                {
+                    crate::promotion::validate_business_table_compatible(&current, incoming_spec)
+                        .map_err(ActivateSpecError::IncompatibleBusiness)?;
+                }
+            }
+        }
         let now_ms = Utc::now().timestamp_millis();
+        for superseded_id in superseded_spec_ids {
+            sqlx::query(PROMOTION_DEACTIVATE_BY_ID_SQL)
+                .bind(activation.target_kind)
+                .bind(superseded_id)
+                .bind(&activation.spec_id)
+                .execute(&mut *tx)
+                .await
+                .context("sqlite deactivate superseded promotion by id")?;
+        }
         sqlx::query(PROMOTION_DEACTIVATE_SQL)
-            .bind(target_kind)
-            .bind(target_tables)
-            .bind(spec_id)
+            .bind(activation.target_kind)
+            .bind(&activation.target_tables)
+            .bind(&activation.spec_id)
             .execute(&mut *tx)
             .await
             .context("sqlite deactivate superseded promotions")?;
         sqlx::query(PROMOTION_UPSERT_SQL)
-            .bind(spec_id)
-            .bind(target_kind)
-            .bind(target_tables)
+            .bind(&activation.spec_id)
+            .bind(activation.target_kind)
+            .bind(&activation.target_tables)
             .bind(manifest_yaml)
-            .bind(manifest_hash)
+            .bind(&activation.manifest_hash)
             .bind(now_ms)
             .execute(&mut *tx)
             .await
             .context("sqlite upsert active promotion")?;
+        if expected_telemetry_snapshot.is_some() {
+            let final_rows = sqlx::query(PROMOTION_LOAD_ACTIVE_SQL)
+                .bind("telemetry_columns")
+                .fetch_all(&mut *tx)
+                .await
+                .context("sqlite reload active telemetry promotions before commit")?;
+            let mut final_manifests = Vec::with_capacity(final_rows.len());
+            for row in final_rows {
+                let sid: String = row.try_get(0)?;
+                let mjson: String = row.try_get(1)?;
+                if let Some(m) =
+                    telemetry_manifest_from_row(&sid, &mjson).map_err(map_spec_load_error)?
+                {
+                    final_manifests.push(m);
+                }
+            }
+            crate::promotion::validate_active_telemetry_manifests_consistent(&final_manifests)
+                .map_err(anyhow::Error::new)?;
+        }
         tx.commit()
             .await
             .context("sqlite commit active promotion")?;
-        Ok(spec_id.to_string())
+        Ok(activation.spec_id.clone())
+    }
+    async fn record_active_telemetry_promotion_spec_with_hook<F, Fut>(
+        &self,
+        manifest_yaml: &str,
+        target_tables: &[String],
+        mut before_activate: F,
+    ) -> Result<String>
+    where
+        F: FnMut(usize) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let _promo_guard = self.promotion_lock.lock().await;
+        for attempt in 0..MAX_SQLITE_PROMOTION_ATTEMPTS {
+            let (existing_rows, expected_snapshot) =
+                self.load_active_telemetry_rows_with_snapshot().await?;
+            let (merged_yaml, activation, superseded_spec_ids) =
+                match super::plan_telemetry_seed_activation(
+                    &existing_rows,
+                    manifest_yaml,
+                    target_tables,
+                )? {
+                    super::TelemetrySeedPlan::AlreadySatisfied(spec_id) => return Ok(spec_id),
+                    super::TelemetrySeedPlan::Activate {
+                        merged_yaml,
+                        activation,
+                        superseded_spec_ids,
+                    } => (merged_yaml, activation, superseded_spec_ids),
+                };
+            before_activate(attempt).await;
+            match self
+                .activate_spec(
+                    &merged_yaml,
+                    &activation,
+                    &superseded_spec_ids,
+                    Some(&expected_snapshot),
+                    None,
+                )
+                .await
+            {
+                Ok(spec_id) => return Ok(spec_id),
+                Err(ActivateSpecError::StaleSnapshot) => continue,
+                Err(ActivateSpecError::IncompatibleBusiness(err)) => {
+                    return Err(anyhow::Error::new(err));
+                }
+                Err(ActivateSpecError::Other(err)) => return Err(err),
+            }
+        }
+        Err(anyhow::Error::new(
+            crate::promotion::PromotionValidationError::new(
+                "concurrent_promotion_conflict",
+                "target",
+                "concurrent telemetry promotion update conflicted across retries; please retry",
+            ),
+        ))
     }
 }
 
@@ -396,22 +570,16 @@ impl MetadataStore for SqliteMetadataStore {
         &self,
         _metadata_schema: &str,
     ) -> Result<Vec<TelemetryColumnsManifest>> {
-        let rows = sqlx::query(PROMOTION_LOAD_ACTIVE_SQL)
-            .bind("telemetry_columns")
-            .fetch_all(&self.pool)
-            .await
-            .context("sqlite load active telemetry promotions")?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let spec_id: String = row.try_get(0)?;
-            let manifest_json: String = row.try_get(1)?;
-            if let Some(m) = telemetry_manifest_from_row(&spec_id, &manifest_json)
-                .map_err(map_spec_load_error)?
-            {
-                out.push(m);
-            }
-        }
-        Ok(out)
+        let manifests: Vec<TelemetryColumnsManifest> = self
+            .load_active_telemetry_rows_with_snapshot()
+            .await?
+            .0
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect();
+        crate::promotion::validate_active_telemetry_manifests_consistent(&manifests)
+            .map_err(anyhow::Error::new)?;
+        Ok(manifests)
     }
 
     async fn load_active_business_table_manifests(
@@ -442,14 +610,10 @@ impl MetadataStore for SqliteMetadataStore {
         manifest_yaml: &str,
         target_tables: &[String],
     ) -> Result<String> {
-        let _promo_guard = self.promotion_lock.lock().await;
-        let activation = telemetry_spec_activation(manifest_yaml, target_tables);
-        self.activate_spec(
+        self.record_active_telemetry_promotion_spec_with_hook(
             manifest_yaml,
-            &activation.spec_id,
-            activation.target_kind,
-            &activation.target_tables,
-            &activation.manifest_hash,
+            target_tables,
+            |_| async {},
         )
         .await
     }
@@ -457,23 +621,68 @@ impl MetadataStore for SqliteMetadataStore {
     async fn apply_telemetry_promotion_guarded(
         &self,
         _metadata_schema: &str,
-        manifest_yaml: &str,
+        spec: &TelemetryColumnsManifest,
         target_tables: &[String],
-        apply_ddl: ApplyDdlFn,
+        strict_delta: bool,
+        apply_ddl: ApplyTelemetryDdlFn,
     ) -> Result<String> {
         let _promo_guard = self.promotion_lock.lock().await;
-        let activation = telemetry_spec_activation(manifest_yaml, target_tables);
-        run_telemetry_apply(apply_ddl, || async {
-            self.activate_spec(
-                manifest_yaml,
-                &activation.spec_id,
-                activation.target_kind,
-                &activation.target_tables,
-                &activation.manifest_hash,
-            )
-            .await
-        })
-        .await
+        // R11 P1-02: Optimistic snapshot verification inside SQLite `BEGIN IMMEDIATE` prevents
+        // two independent `SqliteMetadataStore` instances from reading the same live snapshot `S`,
+        // racing through DDL, and silently overwriting `S+A` with `S+B`.
+        for _ in 0..MAX_SQLITE_PROMOTION_ATTEMPTS {
+            let (existing_rows, expected_snapshot) =
+                self.load_active_telemetry_rows_with_snapshot().await?;
+            let existing: Vec<TelemetryColumnsManifest> =
+                existing_rows.iter().map(|(_, m)| m.clone()).collect();
+            crate::promotion::validate_active_telemetry_manifests_consistent(&existing)
+                .map_err(anyhow::Error::new)?;
+            let merged = if strict_delta {
+                crate::promotion::merge_telemetry_promotion_delta(&existing, spec)
+                    .map_err(anyhow::Error::new)?
+            } else {
+                crate::promotion::merge_telemetry_promotion_preserving_custom(&existing, spec)
+                    .map_err(anyhow::Error::new)?
+            };
+            let merged_yaml = crate::promotion::telemetry_columns_manifest_to_yaml(&merged);
+            let activation = telemetry_spec_activation(&merged_yaml, target_tables);
+            let canonical_merged_family =
+                crate::promotion::canonicalize_telemetry_tables(&merged.target.tables);
+            let superseded_spec_ids: Vec<String> = existing_rows
+                .iter()
+                .filter(|(sid, m)| {
+                    sid != &activation.spec_id
+                        && crate::promotion::canonicalize_telemetry_tables(&m.target.tables)
+                            == canonical_merged_family
+                })
+                .map(|(sid, _)| sid.clone())
+                .collect();
+            apply_ddl(merged).await?;
+            match self
+                .activate_spec(
+                    &merged_yaml,
+                    &activation,
+                    &superseded_spec_ids,
+                    Some(&expected_snapshot),
+                    None,
+                )
+                .await
+            {
+                Ok(spec_id) => return Ok(spec_id),
+                Err(ActivateSpecError::StaleSnapshot) => continue,
+                Err(ActivateSpecError::IncompatibleBusiness(err)) => {
+                    return Err(anyhow::Error::new(err));
+                }
+                Err(ActivateSpecError::Other(err)) => return Err(err),
+            }
+        }
+        Err(anyhow::Error::new(
+            crate::promotion::PromotionValidationError::new(
+                "concurrent_promotion_conflict",
+                "columns",
+                "concurrent telemetry promotion update conflicted across retries; please retry",
+            ),
+        ))
     }
 
     async fn apply_business_promotion_guarded(
@@ -493,15 +702,31 @@ impl MetadataStore for SqliteMetadataStore {
             || async {
                 self.activate_spec(
                     manifest_yaml,
-                    &activation.spec_id,
-                    activation.target_kind,
-                    &activation.target_tables,
-                    &activation.manifest_hash,
+                    &activation,
+                    &[],
+                    None,
+                    Some((table_name, spec)),
                 )
                 .await
+                .map_err(|err| match err {
+                    ActivateSpecError::IncompatibleBusiness(v) => anyhow::Error::new(v),
+                    ActivateSpecError::StaleSnapshot => {
+                        anyhow!("unexpected stale telemetry snapshot during business promotion")
+                    }
+                    ActivateSpecError::Other(e) => e,
+                })
             },
         )
         .await
+        .map_err(|err| match err {
+            BusinessApplyError::Incompatible(v) => BusinessApplyError::Incompatible(v),
+            BusinessApplyError::Other(e) => {
+                match e.downcast::<crate::promotion::PromotionValidationError>() {
+                    Ok(v) => BusinessApplyError::Incompatible(v),
+                    Err(e) => BusinessApplyError::Other(e),
+                }
+            }
+        })
     }
 
     async fn upsert_dirty(
@@ -1077,21 +1302,33 @@ columns:
       from: attribute
       key: cust.tag.v2
 "#;
+        let PromotionManifest::TelemetryColumns(spec_t1) =
+            parse_promotion_manifest(t1).expect("parse t1")
+        else {
+            panic!("expected telemetry manifest t1");
+        };
+        let PromotionManifest::TelemetryColumns(spec_t2) =
+            parse_promotion_manifest(t2).expect("parse t2")
+        else {
+            panic!("expected telemetry manifest t2");
+        };
         store
             .apply_telemetry_promotion_guarded(
                 "main",
-                t1,
+                &spec_t1,
                 &["traces".into()],
-                Box::new(|| Box::pin(async { Ok(()) })),
+                false,
+                Box::new(|_| Box::pin(async { Ok(()) })),
             )
             .await
             .expect("apply t1");
         store
             .apply_telemetry_promotion_guarded(
                 "main",
-                t2,
+                &spec_t2,
                 &["traces".into()],
-                Box::new(|| Box::pin(async { Ok(()) })),
+                false,
+                Box::new(|_| Box::pin(async { Ok(()) })),
             )
             .await
             .expect("apply t2");
@@ -1100,7 +1337,12 @@ columns:
             .await
             .expect("load active telemetry");
         assert_eq!(active_t.len(), 1);
-        assert_eq!(active_t[0].columns[0].name, "cust_tag_v2");
+        let col_names: Vec<&str> = active_t[0]
+            .columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(col_names, vec!["cust_tag", "cust_tag_v2"]);
 
         let b1 = r#"
 specVersion: softprobe.promotion.v1
@@ -1349,5 +1591,519 @@ columns:
             .expect("filtered");
         assert_eq!(res.items.len(), 1);
         assert_eq!(res.items[0].session_id, "s1");
+    }
+
+    #[tokio::test]
+    async fn sqlite_two_stores_preserve_concurrent_promotions_and_reject_delta_conflicts() {
+        use crate::promotion::{parse_promotion_manifest, PromotionManifest};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::{Barrier, Notify};
+
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("concurrent.meta.sqlite");
+        let store_a = Arc::new(
+            SqliteMetadataStore::open(&db_path, "main")
+                .await
+                .expect("open store A"),
+        );
+        let store_b = Arc::new(
+            SqliteMetadataStore::open(&db_path, "main")
+                .await
+                .expect("open store B"),
+        );
+
+        let parse_tel = |yaml: &str| match parse_promotion_manifest(yaml).expect("parse yaml") {
+            PromotionManifest::TelemetryColumns(spec) => spec,
+            _ => panic!("expected telemetry_columns"),
+        };
+
+        let base_spec = parse_tel(
+            r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [traces]
+columns:
+  - name: col_base
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: custom.base
+"#,
+        );
+        let spec_a = parse_tel(
+            r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [traces]
+columns:
+  - name: col_a
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: custom.a
+"#,
+        );
+        let spec_b = parse_tel(
+            r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [traces]
+columns:
+  - name: col_b
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: custom.b
+"#,
+        );
+
+        store_a
+            .apply_telemetry_promotion_guarded(
+                "main",
+                &base_spec,
+                &["traces".into()],
+                false,
+                Box::new(|_| Box::pin(async { Ok(()) })),
+            )
+            .await
+            .expect("seed base S");
+
+        // Force Store A and Store B to BOTH read the exact same initial snapshot `S` before either commits:
+        // - Both arrive at `both_read_s` barrier inside their first `apply_ddl` call.
+        // - Store A proceeds immediately to commit `S + A`, then notifies `a_committed`.
+        // - Store B waits for `a_committed` before attempting activation of its stale `S + B` snapshot,
+        //   detects StaleSnapshot inside `BEGIN IMMEDIATE`, retries against `S + A`, and commits `S + A + B`!
+        let both_read_s = Arc::new(Barrier::new(2));
+        let a_committed = Arc::new(Notify::new());
+        let b_ddl_calls = Arc::new(AtomicUsize::new(0));
+
+        let store_a_task = {
+            let store = Arc::clone(&store_a);
+            let barrier = Arc::clone(&both_read_s);
+            let notify = Arc::clone(&a_committed);
+            let spec = spec_a.clone();
+            tokio::spawn(async move {
+                let barrier_ddl = Arc::clone(&barrier);
+                let res = store
+                    .apply_telemetry_promotion_guarded(
+                        "main",
+                        &spec,
+                        &["traces".into()],
+                        false,
+                        Box::new(move |_| {
+                            let b = Arc::clone(&barrier_ddl);
+                            Box::pin(async move {
+                                b.wait().await;
+                                Ok(())
+                            })
+                        }),
+                    )
+                    .await;
+                notify.notify_one();
+                res
+            })
+        };
+
+        let store_b_task = {
+            let store = Arc::clone(&store_b);
+            let barrier = Arc::clone(&both_read_s);
+            let notify = Arc::clone(&a_committed);
+            let calls = Arc::clone(&b_ddl_calls);
+            let spec = spec_b.clone();
+            tokio::spawn(async move {
+                store
+                    .apply_telemetry_promotion_guarded(
+                        "main",
+                        &spec,
+                        &["traces".into()],
+                        false,
+                        Box::new(move |_| {
+                            let b = Arc::clone(&barrier);
+                            let n = Arc::clone(&notify);
+                            let c = Arc::clone(&calls);
+                            Box::pin(async move {
+                                if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                                    b.wait().await;
+                                    n.notified().await;
+                                }
+                                Ok(())
+                            })
+                        }),
+                    )
+                    .await
+            })
+        };
+
+        store_a_task
+            .await
+            .expect("join A")
+            .expect("store A apply S+A");
+        store_b_task
+            .await
+            .expect("join B")
+            .expect("store B retry-merge S+A+B");
+        assert!(
+            b_ddl_calls.load(Ordering::SeqCst) >= 2,
+            "store B must observe StaleSnapshot and retry against S+A"
+        );
+
+        let active = store_a
+            .load_active_telemetry_columns_manifests("main")
+            .await
+            .expect("reload final active manifest");
+        assert_eq!(active.len(), 1);
+        let mut names: Vec<&str> = active[0].columns.iter().map(|c| c.name.as_str()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["col_a", "col_b", "col_base"],
+            "concurrent two-store activations MUST preserve S, A, and B without losing A"
+        );
+
+        // Second check: strict_delta conflict across two independent stores on the same new column
+        // name with different sources -> Store A commits `col_x -> src.a`, Store B detects stale
+        // snapshot, retries against live `S+A+B+col_x(src.a)`, and rejects with conflict leaving
+        // Store A's mapping intact!
+        let delta_a = parse_tel(
+            r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [traces]
+columns:
+  - name: col_x
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: src.a
+"#,
+        );
+        let delta_b = parse_tel(
+            r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [traces]
+columns:
+  - name: col_x
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: src.b
+"#,
+        );
+
+        let both_read_delta = Arc::new(Barrier::new(2));
+        let delta_a_done = Arc::new(Notify::new());
+        let delta_b_calls = Arc::new(AtomicUsize::new(0));
+
+        let da_task = {
+            let store = Arc::clone(&store_a);
+            let barrier = Arc::clone(&both_read_delta);
+            let notify = Arc::clone(&delta_a_done);
+            tokio::spawn(async move {
+                let res = store
+                    .apply_telemetry_promotion_guarded(
+                        "main",
+                        &delta_a,
+                        &["traces".into()],
+                        true,
+                        Box::new(move |_| {
+                            let b = Arc::clone(&barrier);
+                            Box::pin(async move {
+                                b.wait().await;
+                                Ok(())
+                            })
+                        }),
+                    )
+                    .await;
+                notify.notify_one();
+                res
+            })
+        };
+        let db_task = {
+            let store = Arc::clone(&store_b);
+            let barrier = Arc::clone(&both_read_delta);
+            let notify = Arc::clone(&delta_a_done);
+            let calls = Arc::clone(&delta_b_calls);
+            tokio::spawn(async move {
+                store
+                    .apply_telemetry_promotion_guarded(
+                        "main",
+                        &delta_b,
+                        &["traces".into()],
+                        true,
+                        Box::new(move |_| {
+                            let b = Arc::clone(&barrier);
+                            let n = Arc::clone(&notify);
+                            let c = Arc::clone(&calls);
+                            Box::pin(async move {
+                                if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                                    b.wait().await;
+                                    n.notified().await;
+                                }
+                                Ok(())
+                            })
+                        }),
+                    )
+                    .await
+            })
+        };
+
+        da_task
+            .await
+            .expect("join delta A")
+            .expect("delta A commits col_x -> src.a");
+        let db_err = db_task
+            .await
+            .expect("join delta B")
+            .expect_err("delta B must fail closed on conflicting col_x source after stale retry");
+        assert!(
+            format!("{db_err:#}").contains("already declared with a different source"),
+            "unexpected delta conflict error: {db_err:#}"
+        );
+
+        let final_active = store_b
+            .load_active_telemetry_columns_manifests("main")
+            .await
+            .expect("reload after delta conflict");
+        let col_x = final_active[0]
+            .columns
+            .iter()
+            .find(|c| c.name == "col_x")
+            .expect("col_x preserved");
+        assert_eq!(
+            col_x.source,
+            crate::promotion::PromotionSource::Attribute {
+                key: "src.a".to_string()
+            },
+            "Store A's committed mapping must remain intact after Store B's stale conflict"
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_startup_seed_retry_preserves_concurrently_approved_custom_columns_and_rejects_conflicts(
+    ) {
+        use crate::promotion::{parse_promotion_manifest, PromotionManifest};
+        use tokio::sync::Barrier;
+
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("startup_seed_race.meta.sqlite");
+        let store_a = Arc::new(
+            SqliteMetadataStore::open(&db_path, "main")
+                .await
+                .expect("open store A"),
+        );
+        let store_b = Arc::new(
+            SqliteMetadataStore::open(&db_path, "main")
+                .await
+                .expect("open store B"),
+        );
+
+        let seed_yaml = include_str!("../../docs/promotion/traces-query-hot-attrs.yaml");
+        let custom_spec = match parse_promotion_manifest(
+            r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [traces]
+columns:
+  - name: col_a
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: custom.a
+"#,
+        )
+        .expect("parse col_a")
+        {
+            PromotionManifest::TelemetryColumns(spec) => spec,
+            _ => panic!("expected telemetry manifest"),
+        };
+
+        // Case 1: Store B reads empty initial snapshot `[]`, pauses before activate;
+        // Store A commits canonical seed + approves `col_a`;
+        // Store B resumes -> hits `StaleSnapshot`, re-evaluates live active manifest,
+        // sees canonical seed is already satisfied, and exits as a no-op preserving `col_a`!
+        let b_read_empty = Arc::new(Barrier::new(2));
+        let a_finished = Arc::new(Barrier::new(2));
+
+        let b_task = {
+            let store = Arc::clone(&store_b);
+            let read_bar = Arc::clone(&b_read_empty);
+            let done_bar = Arc::clone(&a_finished);
+            tokio::spawn(async move {
+                store
+                    .record_active_telemetry_promotion_spec_with_hook(
+                        seed_yaml,
+                        &["traces".into()],
+                        move |attempt| {
+                            let rb = Arc::clone(&read_bar);
+                            let db = Arc::clone(&done_bar);
+                            async move {
+                                if attempt == 0 {
+                                    rb.wait().await;
+                                    db.wait().await;
+                                }
+                            }
+                        },
+                    )
+                    .await
+            })
+        };
+
+        b_read_empty.wait().await;
+        store_a
+            .record_active_telemetry_promotion_spec("main", seed_yaml, &["traces".into()])
+            .await
+            .expect("Store A seeds canonical hot attrs");
+        store_a
+            .apply_telemetry_promotion_guarded(
+                "main",
+                &custom_spec,
+                &["traces".into()],
+                false,
+                Box::new(|_| Box::pin(async { Ok(()) })),
+            )
+            .await
+            .expect("Store A approves custom col_a");
+        a_finished.wait().await;
+
+        b_task
+            .await
+            .expect("join Store B")
+            .expect("Store B startup seed converges without overwriting col_a");
+
+        let active = store_a
+            .load_active_telemetry_columns_manifests("main")
+            .await
+            .expect("load active after startup seed race");
+        assert_eq!(active.len(), 1);
+        assert!(
+            active[0].columns.iter().any(|c| c.name == "col_a"),
+            "concurrently approved custom column `col_a` MUST survive Store B's startup seed retry: {:?}",
+            active[0].columns.iter().map(|c| &c.name).collect::<Vec<_>>()
+        );
+        assert!(
+            active[0].columns.iter().any(|c| c.name == "model_name"),
+            "canonical hot attr columns must also remain active"
+        );
+
+        // Case 2: Fresh store where Store A only approved custom `col_only` (without hot attrs)
+        // while Store B paused on empty snapshot -> Store B retries, merges `col_only + seed`,
+        // preserving `col_only` AND activating canonical hot attrs!
+        let db_path2 = dir.path().join("startup_seed_merge.meta.sqlite");
+        let store_a2 = Arc::new(SqliteMetadataStore::open(&db_path2, "main").await.unwrap());
+        let store_b2 = Arc::new(SqliteMetadataStore::open(&db_path2, "main").await.unwrap());
+        let b2_read = Arc::new(Barrier::new(2));
+        let a2_done = Arc::new(Barrier::new(2));
+        let b2_task = {
+            let store = Arc::clone(&store_b2);
+            let rb = Arc::clone(&b2_read);
+            let db = Arc::clone(&a2_done);
+            tokio::spawn(async move {
+                store
+                    .record_active_telemetry_promotion_spec_with_hook(
+                        seed_yaml,
+                        &["traces".into()],
+                        move |attempt| {
+                            let rb = Arc::clone(&rb);
+                            let db = Arc::clone(&db);
+                            async move {
+                                if attempt == 0 {
+                                    rb.wait().await;
+                                    db.wait().await;
+                                }
+                            }
+                        },
+                    )
+                    .await
+            })
+        };
+        b2_read.wait().await;
+        store_a2
+            .apply_telemetry_promotion_guarded(
+                "main",
+                &custom_spec,
+                &["traces".into()],
+                false,
+                Box::new(|_| Box::pin(async { Ok(()) })),
+            )
+            .await
+            .expect("Store A2 approves col_a before seed");
+        a2_done.wait().await;
+        b2_task
+            .await
+            .expect("join B2")
+            .expect("Store B2 merges seed while preserving col_a");
+        let active2 = store_a2
+            .load_active_telemetry_columns_manifests("main")
+            .await
+            .unwrap();
+        assert_eq!(active2.len(), 1);
+        assert!(active2[0].columns.iter().any(|c| c.name == "col_a"));
+        assert!(active2[0].columns.iter().any(|c| c.name == "model_name"));
+
+        // Case 3: Operator approved a conflicting source for a seed column (`model_name`) ->
+        // startup seed MUST fail closed instead of overwriting operator mapping!
+        let db_path3 = dir.path().join("startup_seed_conflict.meta.sqlite");
+        let store_c = SqliteMetadataStore::open(&db_path3, "main").await.unwrap();
+        let conflicting_operator = match parse_promotion_manifest(
+            r#"
+specVersion: softprobe.promotion.v1
+target:
+  kind: telemetry_columns
+  tables: [traces]
+columns:
+  - name: model_name
+    type: string
+    nullable: true
+    source:
+      from: attribute
+      key: operator.custom.model
+"#,
+        )
+        .unwrap()
+        {
+            PromotionManifest::TelemetryColumns(spec) => spec,
+            _ => panic!("expected telemetry manifest"),
+        };
+        store_c
+            .apply_telemetry_promotion_guarded(
+                "main",
+                &conflicting_operator,
+                &["traces".into()],
+                false,
+                Box::new(|_| Box::pin(async { Ok(()) })),
+            )
+            .await
+            .unwrap();
+        let err = store_c
+            .record_active_telemetry_promotion_spec("main", seed_yaml, &["traces".into()])
+            .await
+            .expect_err("startup seed must fail closed on conflicting operator source");
+        assert!(
+            format!("{err:#}").contains("already declared with a different source"),
+            "unexpected conflict error: {err:#}"
+        );
+        let after_conflict = store_c
+            .load_active_telemetry_columns_manifests("main")
+            .await
+            .unwrap();
+        assert_eq!(
+            after_conflict[0].columns[0].source,
+            crate::promotion::PromotionSource::Attribute {
+                key: "operator.custom.model".to_string()
+            }
+        );
     }
 }

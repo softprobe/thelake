@@ -10,9 +10,19 @@ session_scores AS MATERIALIZED (
     SELECT {{score_columns}}
     FROM scores
     WHERE {{score_timestamp_filter}}
-      AND (session_id = {{session_id_literal}}
-        OR trace_id IN (SELECT DISTINCT trace_id FROM deduped_spans)
-        OR span_id IN (SELECT span_id FROM deduped_spans))
+      AND (
+        (
+          (session_id = {{session_id_literal}}
+            OR trace_id IN (SELECT DISTINCT trace_id FROM deduped_spans))
+          AND (span_id IS NULL OR span_id = '')
+        )
+        OR EXISTS (
+          SELECT 1
+          FROM deduped_spans AS ds
+          WHERE ds.span_id = scores.span_id
+            AND (scores.trace_id IS NULL OR scores.trace_id = '' OR scores.trace_id = ds.trace_id)
+        )
+      )
 ),
 score_aggregate AS (
     SELECT COALESCE(to_json(list(struct_pack(

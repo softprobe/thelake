@@ -368,6 +368,21 @@ pub struct MaintenanceConfig {
     /// Retain expired snapshots and scheduled deletions while existing readers finish.
     #[serde(default = "default_reader_safety_grace_seconds")]
     pub reader_safety_grace_seconds: u64,
+    /// Enable replay-aware daily partition row-level TTL before snapshot expiration (Spec B §6.1).
+    #[serde(default = "default_false")]
+    pub daily_partition_ttl_enabled: bool,
+    /// Retention window in days for daily partition row-level TTL.
+    #[serde(default = "default_daily_partition_ttl_days")]
+    pub daily_partition_ttl_days: u64,
+    /// Qualified attached PG `rolling_case_index` table (required fail-closed for `traces` TTL).
+    #[serde(default)]
+    pub rolling_case_index_table: Option<String>,
+    /// Qualified attached PG `pinned_mocker` table (required fail-closed for `traces` TTL).
+    #[serde(default)]
+    pub pinned_mocker_table: Option<String>,
+    /// Qualified attached PG active replay traces table/view (required fail-closed for `traces` TTL).
+    #[serde(default)]
+    pub active_replay_traces_table: Option<String>,
 }
 
 impl Default for MaintenanceConfig {
@@ -377,8 +392,17 @@ impl Default for MaintenanceConfig {
             interval_seconds: default_interval_seconds(),
             metadata_enabled: true,
             reader_safety_grace_seconds: default_reader_safety_grace_seconds(),
+            daily_partition_ttl_enabled: false,
+            daily_partition_ttl_days: default_daily_partition_ttl_days(),
+            rolling_case_index_table: None,
+            pinned_mocker_table: None,
+            active_replay_traces_table: None,
         }
     }
+}
+
+fn default_daily_partition_ttl_days() -> u64 {
+    30
 }
 
 fn default_interval_seconds() -> u64 {
