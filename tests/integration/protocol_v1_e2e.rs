@@ -114,11 +114,37 @@ mod protocol_v1_e2e_tests {
             .unwrap_or_else(|e| panic!("invalid json ({e}): {}", String::from_utf8_lossy(&bytes)))
     }
 
+    /// E2E CI sets `SPLAKE_RESET_DUCKLAKE=1` globally; cold-reopen and preflight tests must
+    /// unset it so reopening an existing/corrupted catalog validates rather than drops tables.
+    struct UnsetEnvGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl UnsetEnvGuard {
+        fn new(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for UnsetEnvGuard {
+        fn drop(&mut self) {
+            if let Some(val) = self.previous.take() {
+                std::env::set_var(self.key, val);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
     async fn open_fresh_workspace_expect_err(
         config: &Config,
         workspace_id: &str,
         expected_substring: &str,
     ) {
+        let _no_reset = UnsetEnvGuard::new("SPLAKE_RESET_DUCKLAKE");
         let mgr = WorkspaceManager::connect(Arc::new(config.clone()), None)
             .await
             .expect("connect workspace manager");
@@ -148,6 +174,7 @@ mod protocol_v1_e2e_tests {
     /// across BOTH `Isolated` and `Shared` physical catalog modes.
     #[tokio::test]
     async fn g2_clean_catalog_preflight_isolated_and_shared_fail_closed_matrix() {
+        let _no_reset = UnsetEnvGuard::new("SPLAKE_RESET_DUCKLAKE");
         let pg = pg_connect().await;
 
         for mode in [WorkspaceScopeMode::Isolated, WorkspaceScopeMode::Shared] {
@@ -386,6 +413,7 @@ mod protocol_v1_e2e_tests {
     /// workspace promotions are preserved across telemetry manifest updates.
     #[tokio::test]
     async fn g2_pre_activation_describe_conflict_409_and_custom_promotion_preservation() {
+        let _no_reset = UnsetEnvGuard::new("SPLAKE_RESET_DUCKLAKE");
         let suffix = Uuid::new_v4().simple().to_string();
         let schema = format!("v1_promo_g2_{}", &suffix[..8]);
         let temp = TempDir::new().expect("tempdir");
@@ -1286,6 +1314,7 @@ columns:
     /// `Isolated` and `Shared` catalog modes.
     #[tokio::test]
     async fn codex_p0_03_atomic_fresh_catalog_init_and_pg_commit_failure_isolated_and_shared() {
+        let _no_reset = UnsetEnvGuard::new("SPLAKE_RESET_DUCKLAKE");
         let pg = pg_connect().await;
 
         // Boundary A: Real Postgres COMMIT failure on marker transaction (via DEFERRABLE INITIALLY
@@ -1481,6 +1510,7 @@ CREATE CONSTRAINT TRIGGER trg_fail_marker_commit
     /// `2262-04-11 23:47:16.854775806`!
     #[tokio::test]
     async fn codex_p1_08_preflight_catches_invalid_provenance_at_timestamp_ns_extremes() {
+        let _no_reset = UnsetEnvGuard::new("SPLAKE_RESET_DUCKLAKE");
         for (label, ts_sql_expr) in [
             ("repro_2262_noon", "TIMESTAMP_NS '2262-04-11 12:00:00'"),
             (
@@ -3543,6 +3573,7 @@ CREATE TRIGGER trg_fail_catalog_register
 
     #[tokio::test]
     async fn promotion_apply_with_writer_pool_4_and_concurrent_inlined_flush_never_returns_503() {
+        let _no_reset = UnsetEnvGuard::new("SPLAKE_RESET_DUCKLAKE");
         let pg = pg_connect().await;
         let suffix = Uuid::new_v4().simple().to_string();
         let schema = format!("v1_inlined_{}", &suffix[..8]);

@@ -343,29 +343,21 @@ async fn sql_maintenance_merge_preserves_ducklake_layout() {
          schema => '{schema}', table_name => 'traces');"
     ))
     .expect("disable inlining for merge fixtures");
+    let day_fixture = include_str!("../fixtures/maintenance_merge_day_fixture.sql");
     for (offset, day) in [(7503, 1), (5002, 1), (2501, 1)] {
-        let sql = format!(
-            "INSERT INTO {catalog}.{schema}.traces \
-             (session_id, trace_id, span_id, app_id, message_type, timestamp, resource_attributes) \
-             SELECT 'session-' || lpad(({} - i)::VARCHAR, 4, '0'), \
-                    'trace-' || ({} - i)::VARCHAR, 'span-' || ({} - i)::VARCHAR, \
-                    'maintenance-layout', 'INTERNAL', \
-                    TIMESTAMP_NS '2026-01-{day:02} 12:00:00', \
-                    MAP {{'wide_payload': repeat(md5((i + {offset})::VARCHAR), 128)}} \
-             FROM range(2501) AS rows(i);",
-            offset, offset, offset,
-        );
+        let sql = day_fixture
+            .replace("{{catalog}}", catalog)
+            .replace("{{schema}}", schema)
+            .replace("{{offset}}", &offset.to_string())
+            .replace("{{day}}", &format!("{day:02}"));
         conn.execute_batch(&sql)
             .unwrap_or_else(|error| panic!("write merge fixture for day {day}: {error}"));
     }
-    conn.execute_batch(&format!(
-        "INSERT INTO {catalog}.{schema}.traces \
-         (session_id, trace_id, span_id, app_id, message_type, timestamp, resource_attributes) \
-         VALUES ('session-next-day', 'trace-next-day', 'span-next-day', \
-                 'maintenance-layout', 'INTERNAL', \
-                 TIMESTAMP_NS '2026-01-02 12:00:00', MAP {{'wide_payload': 'next-day'}});"
-    ))
-    .expect("write separate partition fixture");
+    let next_day_sql = include_str!("../fixtures/maintenance_merge_next_day_fixture.sql")
+        .replace("{{catalog}}", catalog)
+        .replace("{{schema}}", schema);
+    conn.execute_batch(&next_day_sql)
+        .expect("write separate partition fixture");
     maintenance
         .run_pass()
         .await

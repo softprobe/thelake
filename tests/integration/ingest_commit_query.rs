@@ -927,6 +927,7 @@ async fn test_union_read_flushes_spans_to_staged_and_updates_wal_watermark() {
         http_response_body: None,
         status_code: None,
         status_message: None,
+        ingest_provenance: softprobe_runtime::payload_policy::IngestProvenance::Observation,
     };
 
     pipeline

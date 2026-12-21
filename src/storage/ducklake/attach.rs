@@ -69,16 +69,9 @@ enum PgTxCmd {
 }
 
 fn build_postgres_config(dsn: &str) -> Result<tokio_postgres::Config> {
-    let trimmed = dsn.trim();
-    let bare = trimmed.strip_prefix("postgres:").unwrap_or(trimmed);
-    if bare.starts_with("postgres://") || bare.starts_with("postgresql://") {
-        bare.parse::<tokio_postgres::Config>()
-            .context("parse postgres URL catalog DSN")
-    } else {
-        let mut cfg = tokio_postgres::Config::new();
-        super::util::parse_postgres_catalog_config(&mut cfg, bare)?;
-        Ok(cfg)
-    }
+    let mut cfg = tokio_postgres::Config::new();
+    super::util::parse_postgres_catalog_config(&mut cfg, dsn)?;
+    Ok(cfg)
 }
 
 impl PostgresCatalogTx {
@@ -1826,5 +1819,20 @@ mod tests {
             )),
             "echoed SQL after LINE marker must not classify as DDL conflict"
         );
+    }
+
+    #[test]
+    fn build_postgres_config_accepts_uri_and_kv_forms() {
+        for dsn in [
+            "postgres://ducklake:ducklake@localhost:5432/ducklake",
+            "postgresql://ducklake:ducklake@localhost:5432/ducklake",
+            "postgres:host=localhost port=5432 dbname=ducklake user=ducklake password=ducklake",
+            "host=localhost port=5432 dbname=ducklake user=ducklake password=ducklake",
+        ] {
+            let cfg = build_postgres_config(dsn)
+                .unwrap_or_else(|err| panic!("failed to parse DSN {dsn:?}: {err:#}"));
+            assert_eq!(cfg.get_dbname(), Some("ducklake"));
+            assert_eq!(cfg.get_user(), Some("ducklake"));
+        }
     }
 }
