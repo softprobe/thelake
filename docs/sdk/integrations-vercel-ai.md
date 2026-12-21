@@ -16,7 +16,7 @@ Configure the Agent Ingestion Key and OTLP endpoint:
 
 ```bash
 export INGESTION_KEY="<Agent Ingestion Key>"
-export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="https://thelake.softprobe.ai/v1/traces"
+export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="https://blackbox-ingest.softprobe.ai/v1/traces"
 export OTEL_EXPORTER_OTLP_TRACES_HEADERS="Authorization=Bearer ${INGESTION_KEY}"
 export OTEL_EXPORTER_OTLP_TRACES_PROTOCOL="http/protobuf"
 ```

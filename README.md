@@ -298,13 +298,13 @@ layers only — do not deploy `:buildcache` as a runtime image.
 ## Website
 
 The open-source landing page is served at `/` by the runtime (same host as the
-API). Source: [`website/`](website/). Product URL: https://thelake.softprobe.ai/
+API). Source: [`website/`](website/). Hosted Blackbox: https://blackbox.softprobe.ai/
 
 Crawl / LLM discovery surface (also embedded):
 
-- [`/robots.txt`](https://thelake.softprobe.ai/robots.txt)
-- [`/sitemap.xml`](https://thelake.softprobe.ai/sitemap.xml)
-- [`/llms.txt`](https://thelake.softprobe.ai/llms.txt)
+- [`/robots.txt`](https://blackbox.softprobe.ai/robots.txt)
+- [`/sitemap.xml`](https://blackbox.softprobe.ai/sitemap.xml)
+- [`/llms.txt`](https://blackbox.softprobe.ai/llms.txt)
 
 ## License
 
