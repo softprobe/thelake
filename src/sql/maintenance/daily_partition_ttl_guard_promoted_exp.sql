@@ -1,1 +1,0 @@
-  AND NOT (t.record_expiration_time IS NOT NULL AND t.record_expiration_time > {{now_ts}})

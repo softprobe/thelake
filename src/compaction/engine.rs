@@ -537,12 +537,9 @@ impl MaintenanceEngine {
         let maint_enabled = self.config.maintenance.enabled;
         let meta_enabled = self.config.maintenance.metadata_enabled || force_metadata_cleanup;
         let grace_secs = self.config.maintenance.reader_safety_grace_seconds as i64;
-        let maint_config = self.config.maintenance.clone();
-        let registry_schema_owned = self.scope_registry.registry_schema().to_owned();
         let lease_job = lease_token.map(|_| crate::compaction::PHYSICAL_SCOPE_MAINTENANCE_JOB);
         let lease_holder = lease_token.map(|token| token.holder_id.clone());
         let script_lease_lost = lease_lost;
-        let ttl_now = Utc::now();
         let ((), cold, open_elapsed) = self
             .with_maintenance_conn(physical, move |conn| {
                 if !is_sqlite {
@@ -560,24 +557,6 @@ impl MaintenanceEngine {
                             lease_epoch,
                         ],
                     )?;
-                    // Spec B §6.1: run replay-aware daily partition row-level TTL strictly
-                    // BEFORE maintenance.sql's ducklake_expire_snapshots + ducklake_cleanup_old_files.
-                    if maint_config.daily_partition_ttl_enabled {
-                        let ttl_scripts = build_daily_partition_ttl_scripts_for_conn(
-                            conn,
-                            &maint_config,
-                            &registry_schema_owned,
-                            &scope_key_owned,
-                            &attach_alias,
-                            &pg_namespace,
-                            lease_holder.as_deref(),
-                            lease_epoch,
-                            ttl_now,
-                        )?;
-                        for ttl_sql in ttl_scripts {
-                            execute_maintenance_script(conn, &ttl_sql, script_lease_lost.as_ref())?;
-                        }
-                    }
                 }
                 execute_maintenance_script(conn, &sql, script_lease_lost.as_ref())?;
                 Ok(())
@@ -641,123 +620,6 @@ fn execute_maintenance_script(
         anyhow::bail!("maintenance lease lost");
     }
     result
-}
-
-fn quote_duckdb_ident(ident: &str) -> String {
-    format!("\"{}\"", ident.replace('"', "\"\""))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_daily_partition_ttl_scripts_for_conn(
-    conn: &Connection,
-    config: &crate::config::MaintenanceConfig,
-    registry_schema: &str,
-    scope_key: &str,
-    attach_alias: &str,
-    pg_namespace: &str,
-    lease_holder: Option<&str>,
-    lease_epoch: i64,
-    now: chrono::DateTime<Utc>,
-) -> Result<Vec<String>> {
-    if !config.daily_partition_ttl_enabled {
-        return Ok(Vec::new());
-    }
-    let metadata_sql = crate::sql::maintenance::table_ttl_metadata_sql();
-    let mut table_states = Vec::new();
-    for table in maintenance_table_names() {
-        let (exists, has_mocker_cols): (bool, bool) = conn.query_row(
-            metadata_sql,
-            duckdb::params![
-                attach_alias,
-                pg_namespace,
-                table,
-                attach_alias,
-                pg_namespace,
-                table
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        if exists {
-            table_states.push((table, has_mocker_cols));
-        }
-    }
-    build_daily_partition_ttl_scripts(
-        config,
-        registry_schema,
-        scope_key,
-        attach_alias,
-        pg_namespace,
-        lease_holder,
-        lease_epoch,
-        now,
-        &table_states,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_daily_partition_ttl_scripts(
-    config: &crate::config::MaintenanceConfig,
-    registry_schema: &str,
-    scope_key: &str,
-    attach_alias: &str,
-    pg_namespace: &str,
-    lease_holder: Option<&str>,
-    lease_epoch: i64,
-    now: chrono::DateTime<Utc>,
-    existing_tables: &[(&str, bool)],
-) -> Result<Vec<String>> {
-    if !config.daily_partition_ttl_enabled {
-        return Ok(Vec::new());
-    }
-    if config.daily_partition_ttl_days == 0 {
-        anyhow::bail!(
-            "daily_partition_ttl_days must be >= 1 when daily_partition_ttl_enabled is true"
-        );
-    }
-    let days = i64::try_from(config.daily_partition_ttl_days)
-        .map_err(|_| anyhow!("daily_partition_ttl_days overflows i64"))?;
-    let cutoff = now - chrono::Duration::days(days);
-    let replay_retention = config.rolling_case_index_table.as_deref().map(|rolling| {
-        crate::sql::maintenance::ReplayRetentionSources {
-            rolling_case_index_table: rolling,
-            pinned_mocker_table: config.pinned_mocker_table.as_deref(),
-            active_replay_traces_table: config.active_replay_traces_table.as_deref(),
-        }
-    });
-    let fence = Some(crate::sql::maintenance::DailyPartitionTtlFence {
-        registry_schema,
-        scope_key,
-        holder_id: lease_holder,
-        lease_epoch,
-    });
-
-    let mut scripts = Vec::with_capacity(existing_tables.len());
-    for &(table, has_mocker_columns) in existing_tables {
-        let physical_table = format!(
-            "{}.{}.{}",
-            quote_duckdb_ident(attach_alias),
-            quote_duckdb_ident(pg_namespace),
-            quote_duckdb_ident(table),
-        );
-        let sql = crate::sql::maintenance::render_daily_partition_ttl_sql(
-            &crate::sql::maintenance::DailyPartitionTtlParams {
-                physical_table: &physical_table,
-                catalog: attach_alias,
-                schema: pg_namespace,
-                table,
-                cutoff,
-                now,
-                has_mocker_columns,
-                require_replay_reconciliation: true,
-                replay_retention,
-                fence,
-                rewrite_data_files: true,
-            },
-        )
-        .map_err(|e| anyhow!("render daily partition TTL SQL for {table}: {e}"))?;
-        scripts.push(sql);
-    }
-    Ok(scripts)
 }
 
 fn validate_newer_than_extension(conn: &Connection) -> Result<()> {
@@ -1004,120 +866,5 @@ mod tests {
             cold_third,
             "maintenance borrow after eviction must open a fresh session"
         );
-    }
-
-    #[test]
-    fn daily_partition_ttl_maintenance_wiring_respects_config_and_fails_closed() {
-        use chrono::TimeZone;
-
-        let now = chrono::Utc
-            .with_ymd_and_hms(2026, 12, 19, 12, 0, 0)
-            .unwrap();
-        let tables = [("traces", true), ("logs", false), ("scores", false)];
-
-        // Disabled by default -> emits zero scripts
-        let disabled = crate::config::MaintenanceConfig::default();
-        assert!(!disabled.daily_partition_ttl_enabled);
-        let scripts = super::build_daily_partition_ttl_scripts(
-            &disabled,
-            "softprobe",
-            "default",
-            "softprobe",
-            "shared",
-            Some("holder-1"),
-            5,
-            now,
-            &tables,
-        )
-        .expect("disabled TTL must succeed with no scripts");
-        assert!(scripts.is_empty());
-
-        // Enabled without complete PG reconciliation tables -> MUST fail closed
-        let incomplete = crate::config::MaintenanceConfig {
-            daily_partition_ttl_enabled: true,
-            rolling_case_index_table: Some("pg.public.rolling_case_index".to_string()),
-            pinned_mocker_table: None,
-            active_replay_traces_table: Some("pg.public.active_replay_traces".to_string()),
-            ..Default::default()
-        };
-        let err = super::build_daily_partition_ttl_scripts(
-            &incomplete,
-            "softprobe",
-            "default",
-            "softprobe",
-            "shared",
-            Some("holder-1"),
-            5,
-            now,
-            &tables,
-        )
-        .expect_err("incomplete PG reconciliation must fail closed");
-        assert!(err.to_string().contains("pinned_mocker"));
-
-        // Enabled with all 3 PG reconciliation tables -> renders fenced TTL + rewrite scripts
-        let mut complete = incomplete;
-        complete.pinned_mocker_table = Some("pg.public.pinned_mocker".to_string());
-        let rendered = super::build_daily_partition_ttl_scripts(
-            &complete,
-            "softprobe",
-            "default",
-            "softprobe",
-            "shared",
-            Some("holder-1"),
-            5,
-            now,
-            &tables,
-        )
-        .expect("complete TTL config must render scripts");
-        assert_eq!(rendered.len(), 3);
-        assert!(rendered[0].contains("FROM pg.public.rolling_case_index AS r"));
-        assert!(rendered[0].contains("FROM pg.public.pinned_mocker AS p"));
-        assert!(rendered[0].contains("FROM pg.public.active_replay_traces AS p"));
-        assert!(rendered[0].contains("CALL ducklake_rewrite_data_files("));
-        assert_eq!(
-            rendered[0]
-                .matches("error('maintenance lease lost')")
-                .count(),
-            2
-        );
-        assert!(rendered[1].contains("DELETE FROM \"softprobe\".\"shared\".\"logs\""));
-        assert!(rendered[2].contains("DELETE FROM \"softprobe\".\"shared\".\"scores\""));
-
-        // Manual pass (lease_holder: None, lease_epoch: 0) MUST still emit competing-lease fence
-        let manual = super::build_daily_partition_ttl_scripts(
-            &complete,
-            "softprobe",
-            "default",
-            "softprobe",
-            "shared",
-            None,
-            0,
-            now,
-            &[("logs", false)],
-        )
-        .expect("manual TTL pass must still fence");
-        assert_eq!(manual.len(), 1);
-        assert_eq!(
-            manual[0].matches("error('maintenance lease lost')").count(),
-            2
-        );
-        assert!(manual[0].contains("(0 = 0 AND NOT EXISTS"));
-
-        // Logs-only scope MUST also fail closed if any PG reconciliation table is missing
-        let mut logs_only_incomplete = complete;
-        logs_only_incomplete.active_replay_traces_table = None;
-        let logs_err = super::build_daily_partition_ttl_scripts(
-            &logs_only_incomplete,
-            "softprobe",
-            "default",
-            "softprobe",
-            "shared",
-            Some("holder-1"),
-            5,
-            now,
-            &[("logs", false)],
-        )
-        .expect_err("logs-only scope must fail closed without complete PG reconciliation");
-        assert!(logs_err.to_string().contains("active_replay_traces"));
     }
 }
