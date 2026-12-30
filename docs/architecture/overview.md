@@ -343,8 +343,12 @@ GitHub Actions (`.github/workflows/ci.yml`) does **not** invoke `make ci`. It
 runs `make doctor` → `setup` → `check-fmt` / `lint` / `test`, plus separate
 jobs for DuckLake E2E (isolated and shared). The candidate
 HTTP smoke test runs the published TheLake image for the pull request commit
-against disposable PostgreSQL. It checks authenticated OTLP ingestion,
-workspace isolation, and trace and session reads after restarting the container.
+against disposable PostgreSQL. The standalone `/v1/traces` endpoint accepts
+observations. It never grants recording privileges from a span attribute.
+The test submits authenticated observations with HTTP bodies and checks
+the canonical request and response events, suppression when capture is
+disabled by policy, workspace isolation and session summaries. It repeats
+the reads after restarting the container.
 Run it locally with `python3 scripts/test-candidate-http.py <image>`.
 
 Release packaging is `make release` / `release.yml`. Performance suites are manual

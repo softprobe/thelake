@@ -105,7 +105,7 @@ def verify(lake, secret, admin_key):
             return False
 
     poll("TheLake readiness", ready)
-    workspace, peer, session = (str(uuid4()) for _ in range(3))
+    workspace, peer = str(uuid4()), str(uuid4())
     for tenant in (workspace, peer):
         result = call(
             "/v1/workspaces",
@@ -119,7 +119,6 @@ def verify(lake, secret, admin_key):
     agent = assertion(secret, workspace, agent_id=str(uuid4()), capabilities=["ingest"])
     reader = assertion(secret, workspace)
     outsider = assertion(secret, peer)
-    trace_id, span_id = uuid4().hex, uuid4().hex[:16]
     now = datetime.now(UTC)
     window = {
         "from": (now - timedelta(minutes=1)).isoformat(),
@@ -127,41 +126,74 @@ def verify(lake, secret, admin_key):
     }
     now_ns = time.time_ns()
     bodies = {
-        "http.request.body.content": '{"input":"candidate-payload"}',
-        "http.response.body.content": '{"output":"persisted-payload"}',
+        "http.request": '{"input":"candidate-payload"}',
+        "http.response": '{"output":"persisted-payload"}',
     }
-    span = {
-        "traceId": trace_id,
-        "spanId": span_id,
-        "name": "candidate-http-ingest",
-        "kind": 2,
-        "startTimeUnixNano": str(now_ns),
-        "endTimeUnixNano": str(now_ns + 1_000_000),
-        "attributes": [
-            {"key": name, "value": {"stringValue": value}}
-            for name, value in {"sp.session.id": session, **bodies}.items()
-        ],
+    # The standalone OTLP endpoint is observation-only. A caller cannot
+    # grant itself recording privileges or bypass payload suppression.
+    recording_fields = {
+        "ingest_provenance": "AUTHORIZED_RECORDING",
+        "sp_target_req": "recording-only-request",
+        "sp_target_resp": "recording-only-response",
     }
-    packet = {"resourceSpans": [{"scopeSpans": [{"spans": [span]}]}]}
-    call("/v1/traces", body=packet, status=401)
-    accepted = call("/v1/traces", body=packet, headers=agent)
-    assert accepted["ingested_count"] == 1, accepted
-    trace_path = f"/v1/traces/{trace_id}?{urlencode(window)}"
-    call(trace_path, status=401)
-    call(trace_path, headers=agent, status=403)
-    call(trace_path, headers=outsider, status=404)
+    aliases = {f"{name}.body.content": value for name, value in bodies.items()}
+    cases = []
+    for suppressed in (False, True):
+        session, trace_id, span_id = str(uuid4()), uuid4().hex, uuid4().hex[:16]
+        attrs = {"sp.session.id": session, **aliases, **recording_fields}
+        if suppressed:
+            attrs["payload.capture"] = "policy_suppressed"
+        span = {
+            "traceId": trace_id,
+            "spanId": span_id,
+            "name": "candidate-http-ingest",
+            "kind": 2,
+            "startTimeUnixNano": str(now_ns),
+            "endTimeUnixNano": str(now_ns + 1_000_000),
+            "attributes": [
+                {"key": name, "value": {"stringValue": value}}
+                for name, value in attrs.items()
+            ],
+        }
+        packet = {"resourceSpans": [{"scopeSpans": [{"spans": [span]}]}]}
+        call("/v1/traces", body=packet, status=401)
+        accepted = call("/v1/traces", body=packet, headers=agent)
+        assert accepted["ingested_count"] == 1, accepted
+        cases.append((session, trace_id, span_id, suppressed))
 
     def read_back():
-        detail = call(trace_path, headers=reader)
-        (observed,) = detail["spans"]
-        assert observed["span_id"] == span_id, observed
-        assert {key: observed["attributes"][key] for key in bodies} == bodies, observed
+        for session, trace_id, span_id, suppressed in cases:
+            trace_path = f"/v1/traces/{trace_id}?{urlencode(window)}"
+            call(trace_path, status=401)
+            call(trace_path, headers=agent, status=403)
+            call(trace_path, headers=outsider, status=404)
+            detail = call(trace_path, headers=reader)
+            (observed,) = detail["spans"]
+            assert observed["trace_id"] == trace_id and observed["span_id"] == span_id, observed
+            assert observed["session_id"] == session, observed
+            attrs = observed["attributes"]
+            assert not aliases.keys() & attrs.keys(), attrs
+            serialized = json.dumps(detail)
+            for key, value in recording_fields.items():
+                assert key not in serialized and value not in serialized, detail
+            if suppressed:
+                assert attrs["payload.capture"] == "policy_suppressed", attrs
+            for name, body in bodies.items():
+                key = f"{name}.body"
+                assert key not in attrs, attrs
+                if suppressed:
+                    assert key not in serialized and json.dumps(body) not in serialized, detail
+                else:
+                    (event,) = [event for event in observed["events"] if event["name"] == name]
+                    assert event["attributes"][key] == body, event
 
         def session_visible():
             rows = call("/v1/sessions/search", body=window, headers=reader)["items"]
-            return any(row["session_id"] == session and row["span_count"] == 1 for row in rows)
+            counts = {row["session_id"]: row["span_count"] for row in rows}
+            return all(counts.get(case[0]) == 1 for case in cases)
 
-        poll("the persisted session summary", session_visible)
+        poll("the persisted session summaries", session_visible)
+        assert not call("/v1/sessions/search", body=window, headers=outsider)["items"]
 
     read_back()
     docker("restart", lake)
@@ -169,7 +201,7 @@ def verify(lake, secret, admin_key):
     poll("TheLake readiness after restart", ready)
     read_back()
     print(
-        "Authenticated OTLP, workspace isolation, trace payloads, and session summary passed after restart."
+        "Authenticated OTLP, canonical HTTP events, suppression, workspace isolation and sessions passed after restart."
     )
 
 
