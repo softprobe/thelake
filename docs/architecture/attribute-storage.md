@@ -40,3 +40,6 @@ The runtime expects the `VARIANT` schema above; a legacy catalog with `MAP`
 attribute columns requires a clean cutover (re-creating or migrating the catalog
 tables) before the runtime can write to it. The runtime does not drop or
 rewrite existing evidence automatically.
+
+For a shared PostgreSQL catalog without physical trace provenance, follow
+[the telemetry.v1 migration runbook](../how-to/telemetry-v1-migration.md).
