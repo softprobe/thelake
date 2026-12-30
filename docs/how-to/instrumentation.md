@@ -256,7 +256,7 @@ structure:
 | `http_request_method` | Span attribute `http.request.method` | `POST` |
 | `http_request_path` | Span attribute `http.request.path` or `http.target` | `/api/orders` |
 | `http_response_status_code` | Span attribute `http.response.status_code` or `http.status_code` | `201` |
-| `attributes` | All span attributes (`MAP(VARCHAR, VARCHAR)`) | `{"sp.user.id":"user-123","sp.order.id":"ORD-456"}` |
+| `attributes` | Normalized span attributes (`VARIANT`) | `{"sp.user.id":"user-123","sp.order.id":"ORD-456"}` |
 
 ### HTTP payload fallback
 
@@ -270,6 +270,18 @@ runtime falls back to span attributes when an event did not provide a value:
 
 When both event and span-attribute values exist, the event value wins. For
 body keys within the same source, the shorter key without `.content` wins.
+
+When capture is allowed, telemetry.v1 moves the body aliases into the
+`http.request` and `http.response` events. In a trace detail response,
+read `http.request.body` and `http.response.body` in the corresponding
+event's `attributes`. The original span attributes no longer contain the
+body aliases. Setting `payload.capture` to `disabled` or `policy_suppressed`
+suppresses both bodies and headers.
+
+Standalone OTLP ingestion treats spans as observations. Caller-provided
+`ingest_provenance` and recording-only Target attributes cannot enable
+recording. An embedding gateway must authenticate recording credentials
+before using TheLake's authorized recording path.
 
 ## Column promotion (runtime-scoped)
 
